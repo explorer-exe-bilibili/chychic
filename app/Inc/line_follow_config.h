@@ -7,7 +7,7 @@
  * #ifndef 允许主机测试用编译参数覆盖这些配置；实际调参可直接修改默认值。
  */
 #ifndef LINE_FOLLOW_ACTIVE_LOW
-#define LINE_FOLLOW_ACTIVE_LOW 1 /* 1：低电平表示黑线；0：高电平表示黑线。 */
+#define LINE_FOLLOW_ACTIVE_LOW 0 /* 1：低电平表示黑线；0：高电平表示黑线。 */
 #endif
 #ifndef LINE_FOLLOW_REVERSE_SENSOR_ORDER
 #define LINE_FOLLOW_REVERSE_SENSOR_ORDER 0 /* OUT1 在最右侧时改为 1。 */
