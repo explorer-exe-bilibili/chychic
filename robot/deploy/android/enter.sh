@@ -3,7 +3,7 @@
 #
 # 用法（在 MT 管理器的终端里）：
 #     su
-#     sh /data/local/tmp/enter.sh
+#     sh /sdcard/Download/enter.sh
 #
 # 注意四点：
 #   1. 必须先 su —— chroot() 需要 CAP_SYS_CHROOT，
