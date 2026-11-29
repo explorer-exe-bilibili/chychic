@@ -150,6 +150,7 @@ public class MainActivity extends Activity {
             case 3: return "丢线";
             case 4: return "宽线";
             case 5: return "歧义";
+            case 6: return "低速找线";
             default: return "未启用";
         }
     }

@@ -34,6 +34,9 @@ foreach(line_variant IN ITEMS standard high_reverse)
     if(line_variant STREQUAL "high_reverse")
         target_compile_definitions(${line_target} PRIVATE
             LINE_FOLLOW_ACTIVE_LOW=0 LINE_FOLLOW_REVERSE_SENSOR_ORDER=1)
+    else()
+        target_compile_definitions(${line_target} PRIVATE
+            LINE_FOLLOW_ACTIVE_LOW=1 LINE_FOLLOW_REVERSE_SENSOR_ORDER=0)
     endif()
     add_test(NAME ${line_target} COMMAND ${line_target})
 endforeach()
@@ -46,6 +49,7 @@ add_executable(pid_control_tests
 target_include_directories(pid_control_tests PRIVATE stubs ../app/Inc ../bsp/Inc)
 target_compile_options(pid_control_tests PRIVATE -Wall -Wextra -Werror -Wmissing-prototypes -UNDEBUG)
 target_compile_definitions(pid_control_tests PRIVATE
+    LINE_FOLLOW_ACTIVE_LOW=1 LINE_FOLLOW_REVERSE_SENSOR_ORDER=0 LINE_FOLLOW_STABLE_SAMPLES=3
     "MOTOR_LEFT_SPEED_PID_GAINS={.kp=2.0f,.ki=4.0f,.kd=0.5f}"
     "MOTOR_RIGHT_SPEED_PID_GAINS={.kp=1.0f,.ki=2.0f,.kd=0.0f}"
     "LINE_FOLLOW_STEERING_PID_GAINS={.kp=0.2f,.ki=1.0f,.kd=0.06f}")

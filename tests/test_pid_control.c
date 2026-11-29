@@ -148,14 +148,23 @@ static void test_steering_pid(void) {
     }
     assert_close(steering_tick(10U).angular_speed_rad_s, LINE_FOLLOW_MAX_ANGULAR_SPEED_RAD_S);
 
-    test_gpio_b.IDR = sensor_pins;
-    assert(steering_tick(10U).state == LINE_FOLLOW_LOST);
-    for (unsigned int channel = 0; channel < 4U; ++channel) {
-        assert(htim4.Instance->compare[channel] == 0U);
+    /* 侧边偏差已持续超过直角检测窗口，接下来的全白触发普通找线。 */
+    const float previous_turn = steering_tick(LINE_FOLLOW_CORNER_DETECT_MS).angular_speed_rad_s;
+
+    test_gpio_b.IDR = LINE_FOLLOW_ACTIVE_LOW ? sensor_pins : 0U;
+    for (unsigned int sample = 1U; sample < LINE_FOLLOW_LOST_CONFIRM_SAMPLES; ++sample) {
+        line_follow_status_t status = steering_tick(10U);
+        assert(status.state == LINE_FOLLOW_TRACKING);
+        assert_close(status.angular_speed_rad_s, previous_turn);
     }
+    assert(steering_tick(10U).state == LINE_FOLLOW_SEARCHING);
+    line_follow_status_t status = steering_tick(LINE_FOLLOW_SEARCH_TURN_MS);
+    assert(status.state == LINE_FOLLOW_SEARCHING);
+    assert(status.linear_speed_mm_s > 0.0f);
+    assert_close(status.angular_speed_rad_s, 0.0f);
     test_gpio_b.IDR = sensor_pins & ~LINE_OUT4_Pin;
     for (unsigned int sample = 1U; sample < LINE_FOLLOW_STABLE_SAMPLES; ++sample) {
-        assert(steering_tick(10U).state == LINE_FOLLOW_ACQUIRING);
+        assert(steering_tick(10U).state == LINE_FOLLOW_SEARCHING);
     }
     assert_close(steering_tick(10U).angular_speed_rad_s, -0.21f);
 }

@@ -4,14 +4,17 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/** line_follow_state_t：循迹当前状态，用于调试识别结果和停车原因。 */
+/** line_follow_state_t：循迹当前状态，用于调试识别结果和行驶方式。 */
 typedef enum {
     LINE_FOLLOW_DISABLED = 0, /* 未启动；周期采样继续，但不覆盖手动底盘指令。 */
-    LINE_FOLLOW_ACQUIRING,    /* 等待稳定的正常线型，暂不行驶。 */
-    LINE_FOLLOW_TRACKING,     /* 正常循迹，更新速度及转向目标。 */
-    LINE_FOLLOW_LOST,         /* 五路均未识别黑线，清零底盘指令。 */
-    LINE_FOLLOW_WIDE_LINE,    /* 连续黑线过宽，可能是路口，暂不自行选路。 */
-    LINE_FOLLOW_AMBIGUOUS     /* 同时出现多个不相邻黑线段，暂时停车。 */
+    LINE_FOLLOW_ACQUIRING,    /* 低速直行，等待首个稳定线型。 */
+    LINE_FOLLOW_TRACKING,     /* 正常循迹、宽线慢行或短暂丢线时维持上一目标。 */
+    LINE_FOLLOW_LOST,         /* 旧版丢线停车状态，保留协议值。 */
+    LINE_FOLLOW_WIDE_LINE,    /* 旧版宽线等待状态，保留协议值。 */
+    LINE_FOLLOW_AMBIGUOUS,   /* 旧版多线段停车状态，保留协议值。 */
+    LINE_FOLLOW_SEARCHING,   /* 已确认丢线，正在低速找线。 */
+    LINE_FOLLOW_CORNER_APPROACH, /* 检出直角弯候选，低速进弯。 */
+    LINE_FOLLOW_CORNER_TURNING   /* 两轮反向转，等待中心探头重新压线。 */
 } line_follow_state_t;
 
 /** line_follow_status_t：循迹缓存快照；查询返回副本，不触发新的 GPIO 读取。 */
@@ -33,7 +36,7 @@ typedef struct {
 void app_line_follow_init(void);
 
 /**
- * app_line_follow_start：清除旧指令，启动循迹，等待稳定线型再运动。
+ * app_line_follow_start：清除识别历史并低速直行，等待稳定线型。
  * 参数：无。返回：无。调用一次即可；丢线等状态恢复为有效线型后会自动重新捕获。
  */
 void app_line_follow_start(void);
@@ -49,7 +52,11 @@ void app_line_follow_stop(void);
  * dt_ms：本次控制间隔，毫秒，0 时不采样也不更新。返回：无。
  * 在同一主循环先调用本函数，再且仅再调用一次 chassis_update(dt_ms)。
  * 未启动时只更新传感器快照；工作中连续有效新线型确认前保持上一条循迹目标，
- * 丢线、宽线、多线段均立即清零指令；恢复后重新等待稳定样本。
+ * 多个线段分开时，使用最接近上次确认位置的线段；并列时沿用上次偏差。
+ * 行驶中确认单段宽线后慢速直行通过，确认普通线型后恢复转向。
+ * 连续全白达到门槛后低速找线，有历史偏差时先按原方向转向，再直行。
+ * 找线期间保持行驶，稳定线型恢复后自动继续循迹。
+ * 确认单侧直角时按编码器距离进弯、估算转角，中心探头连续压线后恢复循迹。
  */
 void app_line_follow_update(uint32_t dt_ms);
 
