@@ -8,10 +8,11 @@
 typedef enum {
     LINE_FOLLOW_DISABLED = 0, /* 未启动；周期采样继续，但不覆盖手动底盘指令。 */
     LINE_FOLLOW_ACQUIRING,    /* 等待稳定的正常线型，暂不行驶。 */
-    LINE_FOLLOW_TRACKING,     /* 正常循迹，更新速度及转向目标。 */
+    LINE_FOLLOW_TRACKING,     /* 正常循迹、宽线慢行或短暂丢线时维持上一目标。 */
     LINE_FOLLOW_LOST,         /* 五路均未识别黑线，清零底盘指令。 */
-    LINE_FOLLOW_WIDE_LINE,    /* 连续黑线过宽，可能是路口，暂不自行选路。 */
-    LINE_FOLLOW_AMBIGUOUS     /* 同时出现多个不相邻黑线段，暂时停车。 */
+    LINE_FOLLOW_WIDE_LINE,    /* 尚未起步，遇到宽线时等待可确认方向的线型。 */
+    LINE_FOLLOW_AMBIGUOUS,   /* 旧版多线段停车状态，保留协议值。 */
+    LINE_FOLLOW_SEARCHING     /* 已确认丢线，正在低速限时找线。 */
 } line_follow_state_t;
 
 /** line_follow_status_t：循迹缓存快照；查询返回副本，不触发新的 GPIO 读取。 */
@@ -49,7 +50,9 @@ void app_line_follow_stop(void);
  * dt_ms：本次控制间隔，毫秒，0 时不采样也不更新。返回：无。
  * 在同一主循环先调用本函数，再且仅再调用一次 chassis_update(dt_ms)。
  * 未启动时只更新传感器快照；工作中连续有效新线型确认前保持上一条循迹目标，
- * 丢线、宽线、多线段均立即清零指令；恢复后重新等待稳定样本。
+ * 多个线段分开时，使用最接近上次确认位置的线段；并列时沿用上次偏差。
+ * 行驶中确认单段宽线后慢速直行通过，确认普通线型后恢复转向。
+ * 连续全白达到门槛后启动限时找线，超时则停住，等待稳定有效样本。
  */
 void app_line_follow_update(uint32_t dt_ms);
 

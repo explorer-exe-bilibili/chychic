@@ -103,10 +103,13 @@ comm_text_command_t app_comm_text_parse(char *line) {
 }
 
 size_t app_comm_text_plot(char *out, size_t capacity, float left_target, float left_actual,
-                          float right_target, float right_actual) {
+                          float right_target, float right_actual, uint8_t raw_line_levels) {
+    unsigned int levels = raw_line_levels;
     int length = snprintf(out, capacity,
-                          "left_target=%.2f,left_actual=%.2f,right_target=%.2f,right_actual=%.2f\n",
+                          "left_target=%.2f,left_actual=%.2f,right_target=%.2f,right_actual=%.2f,"
+                          "line_out1=%u,line_out2=%u,line_out3=%u,line_out4=%u,line_out5=%u\n",
                           (double)left_target, (double)left_actual, (double)right_target,
-                          (double)right_actual);
+                          (double)right_actual, levels & 1U, (levels >> 1U) & 1U,
+                          (levels >> 2U) & 1U, (levels >> 3U) & 1U, (levels >> 4U) & 1U);
     return length > 0 && (size_t)length < capacity ? (size_t)length : 0U;
 }

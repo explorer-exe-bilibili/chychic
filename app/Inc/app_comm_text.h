@@ -44,10 +44,11 @@ bool app_comm_text_feed(comm_text_rx_t *rx, uint8_t byte, bool at_frame_boundary
 comm_text_command_t app_comm_text_parse(char *line);
 
 /**
- * 将左右轮的目标和实测速度（毫米/秒）格式化为一行。
+ * 将左右轮的目标和实测速度（毫米/秒）与循迹探头电平格式化为一行。
+ * raw_line_levels 的 bit0～bit4 对应 OUT1～OUT5，1 为高电平。
  * out/capacity 为输出缓冲及容量。返回可发送的字节数，容量不足时返回 0。
  */
 size_t app_comm_text_plot(char *out, size_t capacity, float left_target, float left_actual,
-                          float right_target, float right_actual);
+                          float right_target, float right_actual, uint8_t raw_line_levels);
 
 #endif

@@ -27,7 +27,7 @@
 
 /** 接收环形缓冲大小，字节。20Hz × 11 字节远小于此值，留足余量。 */
 #define APP_COMM_RX_BUF 128u
-/* 容纳二进制反馈帧，或四条曲线的一组数据和一行文本应答。 */
+/* 容纳二进制反馈帧，或一组轮速及探头电平数据和一行文本应答。 */
 #define APP_COMM_TX_BUF 384u
 
 static UART_HandleTypeDef *s_huart;              /* 绑定的串口句柄 */
@@ -295,10 +295,14 @@ static uint16_t build_plot_telemetry(const motor_feedback_t *feedback_left,
     float left_target;
     float right_target;
     chassis_get_wheel_targets(&left_target, &right_target);
+    line_follow_status_t line_status = {0};
+    (void)app_line_follow_get_status(&line_status);
+
     char *out = (char *)s_tx_buf;
     size_t length = app_comm_text_plot(out, sizeof(s_tx_buf), left_target,
                                         feedback_left->filtered_speed_mm_s, right_target,
-                                        feedback_right->filtered_speed_mm_s);
+                                        feedback_right->filtered_speed_mm_s,
+                                        line_status.raw_levels);
     if (length == 0U || s_text_reply == TEXT_REPLY_NONE) {
         return (uint16_t)length;
     }
