@@ -27,6 +27,8 @@ from urllib.parse import parse_qs, urlparse
 import link as link_mod
 import params
 import protocol as p
+import zones
+from line_follow import LineConfig, LineFollower
 from mcu import MCU
 
 #: 多久没收到浏览器指令就自动停车（秒）。
@@ -49,6 +51,105 @@ _active = {"cid": "", "t": 0.0}
 
 #: 另一页要接管，必须等当前页静默这么久（秒）
 TAKEOVER_S = 0.5
+
+#: 视觉线程的最新结果。主循环只读，绝不在控制回路里做图像处理。
+_vision = {
+    "line": None,
+    "conf": 0.0,
+    "blocks": [],
+    "rings": [],
+    "seq": 0,
+    "w": 640,
+    "h": 480,
+    "t": 0.0,
+    "err": "",
+}
+_vision_lock = threading.Lock()
+
+#: 区域任务的运行状态。zone_obj 是 zones.Zone 实例。
+_run = {
+    "zone": "",
+    "active": False,
+    "note": "",
+    "t0": 0.0,
+    "task": None,
+    "obj": None,
+    "done": False,
+}
+_run_lock = threading.Lock()
+
+
+def _vision_snapshot() -> dict:
+    """拿一份视觉结果的拷贝，顺带算一下这帧有多旧。"""
+    with _vision_lock:
+        snap = dict(_vision)
+    snap["age"] = time.monotonic() - snap.get("t", 0.0) if snap.get("t") else 1e9
+    return snap
+
+
+def _vision_worker(cam, line_det, block_det, ring_det, stop_evt: threading.Event) -> None:
+    """相机 -> 三种检测，结果写进 _vision。
+
+    单开一个线程是因为一次检测要十几毫秒，放在 50Hz 的控制回路里
+    会把下发节奏拖成 20Hz，下位机看门狗直接刹车。
+    """
+    last_seq = -1
+    while not stop_evt.is_set():
+        try:
+            frame, seq = cam.read()
+            if frame is None or seq == last_seq:
+                time.sleep(0.01)
+                continue
+            last_seq = seq
+            det = line_det.detect(frame)
+            blocks = block_det.detect(frame)
+            rings = ring_det.detect(frame)
+            with _vision_lock:
+                _vision.update(
+                    line=det.offset if det else None,
+                    conf=det.confidence if det else 0.0,
+                    blocks=blocks,
+                    rings=rings,
+                    seq=seq,
+                    h=frame.shape[0],
+                    w=frame.shape[1],
+                    t=time.monotonic(),
+                    err="",
+                )
+        except Exception as exc:  # noqa: BLE001
+            with _vision_lock:
+                _vision["err"] = f"{type(exc).__name__}: {exc}"
+            time.sleep(0.2)
+        time.sleep(0.005)
+
+
+def _run_payload() -> dict:
+    with _run_lock:
+        return {
+            "zone": _run["zone"],
+            "active": _run["active"],
+            "note": _run["note"],
+            "done": _run["done"],
+            "t": round(time.monotonic() - _run["t0"], 1) if _run["active"] else 0.0,
+            "task": _task_text(_run["task"]),
+        }
+
+
+def _task_text(task) -> str:
+    if task is None:
+        return ""
+    colors = "/".join(getattr(task, "colors", []) or [])
+    rings = "".join(str(r) for r in (getattr(task, "rings", []) or []))
+    return f"{colors} → {rings}"
+
+
+def _stop_zone(reason: str = "") -> None:
+    with _run_lock:
+        _run["active"] = False
+        _run["obj"] = None
+        if reason:
+            _run["note"] = reason
+
 
 
 def _lift_payload(mcu: "MCU | None") -> dict | None:
@@ -96,6 +197,14 @@ PAGE = r"""<!DOCTYPE html>
            border-radius:10px;padding:8px 12px;background:#181818}
   #liftbox summary{cursor:pointer;color:#bbb;font-size:15px;outline:none}
   #liftbox summary::-webkit-details-marker{display:none}
+  #runbox{margin-top:1vh;width:min(92vw,520px);border:1px solid #2d4a2d;
+          border-radius:10px;padding:8px 12px;background:#141a14}
+  #runbox summary{cursor:pointer;color:#bbb;font-size:15px;outline:none}
+  #runbox summary::-webkit-details-marker{display:none}
+  .zbtn{padding:8px 14px;font-size:15px}
+  .zbtn.on{background:#1f5f2a;border-color:#3a8f4a;color:#dff}
+  #rstate{color:#888;font-size:14px;margin-left:8px}
+  #rmsg{font-size:13px;color:#8fd18f;margin-top:6px;min-height:16px}
   .lrow{display:flex;gap:8px;margin-top:8px;align-items:center}
   .lrow input{flex:1;min-width:0;background:#111;color:#ddd;border:1px solid #444;
               border-radius:6px;padding:8px;font-size:15px}
@@ -126,6 +235,25 @@ PAGE = r"""<!DOCTYPE html>
       <button data-lift="config">标定</button>
     </div>
     <div id="lmsg"></div>
+  </details>
+  <details id="runbox" open>
+    <summary>区域任务 <span id="rstate">未运行</span></summary>
+    <div class="lrow" id="zrow">
+      <button class="zbtn" data-zone="line">基础</button>
+      <button class="zbtn" data-zone="a">A</button>
+      <button class="zbtn" data-zone="b">B</button>
+      <button class="zbtn" data-zone="c">C</button>
+      <button class="zbtn" data-zone="d">D</button>
+    </div>
+    <div class="lrow">
+      <input id="rcode" placeholder="任务码，例如 123+123" value="__TASK__">
+      <button id="rparse">解析</button>
+    </div>
+    <div class="lrow">
+      <button id="rstart">启动</button>
+      <button id="rstop">停止</button>
+    </div>
+    <div id="rmsg"></div>
   </details>
 <script>
 const pad=document.getElementById('pad'),knob=document.getElementById('knob'),
@@ -205,6 +333,52 @@ document.querySelectorAll('[data-lift]').forEach(b=>{
   };
 });
 
+// ---- 区域任务 ------------------------------------------------------------
+const rstate=document.getElementById('rstate'), rmsg=document.getElementById('rmsg'),
+      rcode=document.getElementById('rcode');
+let curZone='line';
+
+function markZone(name){
+  curZone=name;
+  document.querySelectorAll('[data-zone]').forEach(x=>x.classList.toggle('on', x.dataset.zone===name));
+}
+markZone('line');
+
+document.querySelectorAll('[data-zone]').forEach(b=>{ b.onclick=()=>markZone(b.dataset.zone); });
+
+document.getElementById('rparse').onclick=async()=>{
+  try{
+    const r=await fetch('/task?code='+encodeURIComponent(rcode.value),{method:'POST'});
+    const j=await r.json();
+    rmsg.textContent=j.ok?('任务：'+j.task):('解析失败：'+(j.msg||''));
+  }catch(e){rmsg.textContent='断连';}
+};
+
+document.getElementById('rstart').onclick=async()=>{
+  try{
+    const r=await fetch('/run?zone='+curZone,{method:'POST'});
+    const j=await r.json();
+    rmsg.textContent=j.ok?'已启动':'启动失败：'+(j.msg||'');
+  }catch(e){rmsg.textContent='断连';}
+};
+
+document.getElementById('rstop').onclick=async()=>{
+  try{ await fetch('/stoprun',{method:'POST'}); rmsg.textContent='已停止'; }catch(e){}
+};
+
+function showRun(r){
+  if(!r) return;
+  if(r.active){
+    rstate.textContent='运行中 '+r.zone+' '+r.t.toFixed(1)+'s';
+    rstate.className='ok';
+    rmsg.textContent=r.note||'';
+  }else{
+    rstate.textContent=r.done?'已结束':'未运行';
+    rstate.className=r.done?'ok':'';
+    if(r.note) rmsg.textContent=r.note;
+  }
+}
+
 const hzEl=document.getElementById('hz');
 // 每个页面一个随机 id：服务端据此仲裁，避免两个页面同时上报互相覆盖
 const CID=Math.random().toString(36).slice(2,10);
@@ -238,6 +412,7 @@ async function send(){
     else{linkEl.textContent=s.online?'在线':'离线';linkEl.className=s.online?'ok':'bad';}
     if(!s.ok){linkEl.textContent='下位机无响应';linkEl.className='bad';}
     showLift(s.lift);
+    showRun(s.run);
   }catch(e){linkEl.textContent='断连';linkEl.className='bad';}
 }
 setInterval(send,50);
@@ -259,6 +434,9 @@ class Handler(BaseHTTPRequestHandler):
     max_w = 1.5
     lift_cpm = 0.0
     lift_max = 0
+    task_text = ""
+    follower: LineFollower | None = None
+    zone_params: zones.ZoneParams | None = None
     mcu: MCU | None = None
 
     def log_message(self, *args) -> None:  # 静音，别刷屏
@@ -279,10 +457,12 @@ class Handler(BaseHTTPRequestHandler):
                 .replace("__MAXW__", str(self.max_w))
                 .replace("__LIFTCPM__", f"{self.lift_cpm:g}" if self.lift_cpm else "")
                 .replace("__LIFTMAX__", str(self.lift_max) if self.lift_max else "")
+                .replace("__TASK__", self.task_text)
             )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/state":
             st = self.mcu.state if self.mcu else None
+            snap = _vision_snapshot()
             data = {
                 "online": bool(self.mcu and self.mcu.is_online()),
                 "mode": st.mode if st else -1,
@@ -291,6 +471,15 @@ class Handler(BaseHTTPRequestHandler):
                 "v_r": st.v_r if st else 0,
                 "error": _state.get("error", ""),
                 "lift": _lift_payload(self.mcu),
+                "run": _run_payload(),
+                "vision": {
+                    "line": None if snap["line"] is None else round(snap["line"], 3),
+                    "conf": round(snap["conf"], 2),
+                    "blocks": len(snap["blocks"]),
+                    "rings": len(snap["rings"]),
+                    "age": round(snap["age"], 2),
+                    "err": snap["err"],
+                },
             }
             self._send(200, json.dumps(data).encode(), "application/json")
         else:
@@ -306,6 +495,71 @@ class Handler(BaseHTTPRequestHandler):
             if self.mcu:
                 self.mcu.estop()
             self._send(200, b'{"ok":true}')
+            return
+
+        if u.path == "/run":
+            name = q.get("zone", [""])[0]
+            if name not in zones.ZONES:
+                self._send(
+                    400, json.dumps({"ok": False, "msg": f"没有这个区：{name}"}).encode(), "application/json"
+                )
+                return
+            if self.follower is None:
+                self._send(
+                    200, json.dumps({"ok": False, "msg": "循迹控制器没初始化"}).encode(), "application/json"
+                )
+                return
+            zone = zones.make_zone(name, self.follower, self.zone_params)
+            with _run_lock:
+                _run.update(
+                    zone=name,
+                    active=True,
+                    note=f"{zones.ZONE_TITLES[name]} 启动",
+                    t0=time.monotonic(),
+                    obj=zone,
+                    done=False,
+                )
+            # 启动区域任务时顺手解除急停锁存，并让手动摇杆的旧指令失效
+            with _lock:
+                _state.update(v=0.0, w=0.0, estop=False, t=0.0)
+            self._send(
+                200, json.dumps({"ok": True, "run": _run_payload()}).encode(), "application/json"
+            )
+            return
+
+        if u.path == "/stoprun":
+            _stop_zone("手动停止")
+            self._send(200, json.dumps({"ok": True}).encode(), "application/json")
+            return
+
+        if u.path == "/task":
+            code = q.get("code", [""])[0].strip()
+            task = None
+            if code:
+                try:
+                    from vision.qr import parse_task
+
+                    task = parse_task(code)
+                except Exception as exc:  # noqa: BLE001
+                    self._send(
+                        200,
+                        json.dumps({"ok": False, "msg": f"{type(exc).__name__}: {exc}"}).encode(),
+                        "application/json",
+                    )
+                    return
+            if task is None:
+                self._send(
+                    200,
+                    json.dumps({"ok": False, "msg": "任务码格式不对，应该是 123+123 这种"}).encode(),
+                    "application/json",
+                )
+                return
+            with _run_lock:
+                _run["task"] = task
+            Handler.task_text = code
+            self._send(
+                200, json.dumps({"ok": True, "task": _task_text(task)}).encode(), "application/json"
+            )
             return
 
         if u.path == "/lift":
@@ -385,6 +639,10 @@ class Handler(BaseHTTPRequestHandler):
             if dead:
                 v = w = 0.0
 
+            # 摇杆一动就抢回控制权：区域任务跑着的时候人手推杆必须能接管
+            if (v or w) and _run["active"]:
+                _stop_zone("摇杆接管，区域任务已停止")
+
             with _lock:
                 _state["v"] = v
                 _state["w"] = w
@@ -403,6 +661,7 @@ class Handler(BaseHTTPRequestHandler):
                         "online": online,
                         "error": _state.get("error", ""),
                         "lift": _lift_payload(self.mcu),
+                        "run": _run_payload(),
                     }
                 ).encode(),
                 "application/json",
@@ -421,18 +680,41 @@ def main() -> int:
     ap.add_argument("--w-max", type=float, default=1.50, help="角速度上限 rad/s")
     ap.add_argument("--lift-cpm", type=float, default=0.0, help="升降标定值 counts/mm，0 表示还没标")
     ap.add_argument("--lift-max", type=int, default=0, help="升降软件行程上限 mm，0 表示还没标")
+    ap.add_argument("--camera", default="", help="相机：0 / MJPEG URL；不给就不开视觉，只跑遥控")
     args = ap.parse_args()
 
     params.load_override()
 
     link = link_mod.open_link(args.port, args.baud)
     mcu = MCU(link, params.WHEEL_BASE)
+    follower = LineFollower(LineConfig(v_cruise=params.V_CRUISE))
 
     Handler.max_v = args.v_max
     Handler.max_w = args.w_max
     Handler.lift_cpm = args.lift_cpm
     Handler.lift_max = args.lift_max
+    Handler.follower = follower
+    Handler.zone_params = zones.ZoneParams()
     Handler.mcu = mcu
+
+    # ---- 视觉线程：只有给了 --camera 才开，否则区域任务只能靠红外 ----
+    cam = None
+    vision_stop = threading.Event()
+    if args.camera:
+        try:
+            from vision import BlockDetector, Camera, LineDetector
+            from vision.rings import RingDetector
+
+            cam = Camera(int(args.camera) if args.camera.isdigit() else args.camera)
+            threading.Thread(
+                target=_vision_worker,
+                args=(cam, LineDetector(), BlockDetector(), RingDetector(), vision_stop),
+                name="vision",
+                daemon=True,
+            ).start()
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [warn] 视觉不可用，区域任务只能靠红外：{exc}", flush=True)
+            cam = None
 
     httpd = ThreadingHTTPServer(("0.0.0.0", args.http_port), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -443,10 +725,13 @@ def main() -> int:
     print("  Ctrl-C 退出")
 
     last_print = time.monotonic()
+    t_loop = time.monotonic()
     errors = 0
     while True:
         try:
             now = time.monotonic()
+            dt = max(1e-3, now - t_loop)
+            t_loop = now
 
             with _lock:
                 fresh = (now - _state["t"]) < CMD_TIMEOUT
@@ -454,9 +739,46 @@ def main() -> int:
                 v = _state["v"] if fresh else 0.0
                 w = _state["w"] if fresh else 0.0
 
+            with _run_lock:
+                zone_active = _run["active"]
+                zone = _run["obj"]
+                run_t0 = _run["t0"]
+                task = _run["task"]
+
             if latched:
                 # 急停锁定中：只发零速，不碰模式，MCU 停在 ESTOP
                 link.send_vel(0.0, 0.0)
+            elif zone_active and zone is not None:
+                snap = _vision_snapshot()
+                st = mcu.state
+                ctx = zones.Ctx(
+                    dt=dt,
+                    t=now - run_t0,
+                    ir=st.line_mask if st else 0,
+                    line=snap["line"],
+                    conf=snap["conf"],
+                    blocks=snap["blocks"],
+                    rings=snap["rings"],
+                    lift=mcu.lift,
+                    task=task,
+                    frame_w=snap["w"],
+                    frame_h=snap["h"],
+                )
+                cmd = zone.step(ctx)
+                # 升降动作由 Zone 提出请求、这里真正下发，Zone 本身不碰串口
+                lift_mm = getattr(zone, "lift_request", lambda: None)()
+                if lift_mm is not None:
+                    mcu.lift_move(int(lift_mm))
+                lower_mm = getattr(zone, "lower_request", lambda: None)()
+                if lower_mm is not None:
+                    mcu.lift_move(int(lower_mm))
+                mcu.manual(cmd.v, cmd.w)
+                with _run_lock:
+                    _run["note"] = cmd.note
+                if cmd.done:
+                    _stop_zone(cmd.note)
+                    with _run_lock:
+                        _run["done"] = True
             else:
                 # MANUAL 模式按设计就是 50Hz 持续下发，不做去重——
                 # 去重会导致"从急停恢复后模式切不回来"
@@ -501,6 +823,12 @@ def main() -> int:
         mcu.stop()
     except Exception:  # noqa: BLE001
         pass
+    vision_stop.set()
+    if cam is not None:
+        try:
+            cam.close()
+        except Exception:  # noqa: BLE001
+            pass
     httpd.shutdown()
     link.close()
     return 0

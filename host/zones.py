@@ -1,0 +1,524 @@
+"""比赛五个区各自的任务逻辑。
+
+为什么和遥控分开
+    实验室是一区一区试的：把车放到 A 区入口，网页上点「A 区 启动」，
+    跑完自己停。所以每个区都是一个独立的状态机，输入一帧感知结果，
+    输出一拍速度指令，不碰串口也不碰 HTTP。
+
+统一约定（和 line_follow.py 一致，改之前先看这里）
+    w > 0  逆时针，车往左转
+    w < 0  顺时针，车往右转
+    横向偏移 offset > 0  目标在画面右侧 → 要右转 → w = -k * offset
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from line_follow import LineFollower
+
+# ---------------------------------------------------------------- 数据结构
+
+
+@dataclass
+class Ctx:
+    """一帧的感知结果，由 webui 每拍填好递给 Zone.step。"""
+
+    dt: float
+    t: float  # 进入本区后经过的秒数
+    ir: int  # 五路红外位掩码
+    line: float | None  # 视觉横向偏移 -1..1，None 表示没看到线
+    conf: float  # 视觉置信度 0..1
+    blocks: list = field(default_factory=list)  # vision.blocks.Block
+    rings: list = field(default_factory=list)  # vision.rings.Ring
+    lift: object | None = None  # protocol.LiftState
+    task: object | None = None  # fsm.Task
+    frame_w: int = 640
+    frame_h: int = 480
+
+
+@dataclass
+class Cmd:
+    """一拍的速度指令。"""
+
+    v: float = 0.0
+    w: float = 0.0
+    done: bool = False
+    note: str = ""
+
+
+@dataclass
+class ZoneParams:
+    """所有区的可调参数。上赛道就调这一坨，代码不用动。"""
+
+    # ---- A 区：推方块 ----
+    a_trigger: float = 0.62  # 方块下沿超过画面高度的这个比例就开始接近
+    a_contact: float = 0.80  # 再近到这个比例，认为铲子已经顶上
+    a_approach_v: float = 0.18
+    a_align_k: float = 0.9  # 对准方块时的转向增益
+    a_push_v: float = 0.14
+    a_push_w: float = 0.9  # 推的时候的角速度 rad/s
+    a_push_time: float = 0.9  # 转多久，30°~40° 大概是 0.6~0.8s
+    a_settle: float = 0.35  # 回正后要稳定这么久才算回到线上
+    a_cooldown: float = 1.2  # 推完这段时间内不认新方块，防止反复触发
+
+    # ---- B 区：抓取 ----
+    b_seek_v: float = 0.12
+    b_align_tol: float = 0.08  # 目标横向偏移小于这个就算对准
+    b_grab_v: float = 0.10
+    b_grab_time: float = 1.2  # 顶着物料往前开多久，让它滑上载物台
+    b_lift_mm: int = 40  # 抓起后抬到的高度
+
+    # ---- C 区：放置 ----
+    c_align_tol: float = 0.06
+    c_lower_mm: int = 0  # 放置时降到的高度
+    c_reverse_v: float = 0.10
+    c_place_time: float = 1.0  # 倒车多久把物料留下
+
+    # ---- D 区：陡弯 ----
+    d_v_cruise: float = 0.22
+
+    # ---- 通用 ----
+    max_time: float = 45.0  # 单区最长运行时间，到点强制结束
+
+
+# ---------------------------------------------------------------- 基类
+
+
+class Zone:
+    """所有区的基类。子类只需要实现 step()。"""
+
+    name = "zone"
+    title = "未知区域"
+
+    def __init__(self, follower: LineFollower, params: ZoneParams | None = None) -> None:
+        self.follower = follower
+        self.p = params or ZoneParams()
+        self.phase = "init"
+        self.note = ""
+        self.done = False
+        self._phase_t = 0.0
+        self._count = 0
+
+    # -- 工具 ----------------------------------------------------------
+    def _set_phase(self, phase: str) -> None:
+        self.phase = phase
+        self._phase_t = 0.0
+
+    def _track(self, ctx: Ctx):
+        return self.follower.update(ctx.ir, ctx.line, ctx.dt, ctx.conf)
+
+    @staticmethod
+    def _steer(offset: float, gain: float, limit: float) -> float:
+        """把横向偏移变成角速度。offset>0（目标在右）→ 右转 → w<0。"""
+        w = -gain * offset
+        return max(-limit, min(limit, w))
+
+    def _elapsed(self) -> float:
+        return self._phase_t
+
+    def step(self, ctx: Ctx) -> Cmd:
+        raise NotImplementedError
+
+    # -- 公共的超时兜底 ------------------------------------------------
+    def _finish_if_timeout(self, ctx: Ctx) -> Cmd | None:
+        if ctx.t > self.p.max_time:
+            self.note = f"{self.title}超时 {self.p.max_time:.0f}s，结束"
+            return Cmd(0.0, 0.0, done=True, note=self.note)
+        return None
+
+
+# ---------------------------------------------------------------- 基础任务
+
+
+class ZoneLine(Zone):
+    """基础任务：直线 + 圆弧 + 直角，纯循迹。"""
+
+    name = "line"
+    title = "基础"
+
+    def __init__(self, follower, params=None, duration: float = 20.0) -> None:
+        super().__init__(follower, params)
+        self.duration = duration
+
+    def step(self, ctx: Ctx) -> Cmd:
+        if (timeout := self._finish_if_timeout(ctx)) is not None:
+            return timeout
+        self._phase_t += ctx.dt
+        out = self._track(ctx)
+        self.phase = out.source
+        self.note = f"循迹 {out.source} err={out.error:+.2f}"
+        if ctx.t >= self.duration:
+            return Cmd(0.0, 0.0, done=True, note="基础段跑完")
+        return Cmd(out.v, out.w, note=self.note)
+
+
+# ---------------------------------------------------------------- A 区
+
+
+class ZoneA(Zone):
+    """A 区：把两个方块按规则推离赛道。
+
+    规则手册 v2.4 第 157 行：红块推到右侧、黄块推到左侧（行进方向的左右）。
+    几何上「把物块推到右边」要**往左转**——车头左转，物块相对车就跑到右边。
+    所以转向符号 = +1（左转）对应推到右边。
+
+    推出 100mm 的方块不需要推到载物台边缘：赛道是 18mm 的黑线，
+    方块横着挪 60~100mm 就离线了，所以转 30°~40° 足够。
+    """
+
+    name = "a"
+    title = "A 区"
+
+    #: 规则规定的推移方向：红推右、黄推左。
+    PUSH_TO = {"red": "right", "yellow": "left"}
+    #: 推到右边要左转（w>0），推到左边要右转（w<0）。
+    TURN_SIGN = {"right": +1.0, "left": -1.0}
+
+    def __init__(self, follower, params=None) -> None:
+        super().__init__(follower, params)
+        self.pushed = 0
+        self._cooldown = 0.0
+        self._settle = 0.0
+        self._target_color = ""
+        self._turn = 0.0
+
+    def step(self, ctx: Ctx) -> Cmd:
+        if (timeout := self._finish_if_timeout(ctx)) is not None:
+            return timeout
+
+        self._phase_t += ctx.dt
+        self._cooldown = max(0.0, self._cooldown - ctx.dt)
+
+        if self.phase == "init":
+            self._set_phase("track")
+
+        if self.phase == "track":
+            return self._phase_track(ctx)
+        if self.phase == "approach":
+            return self._phase_approach(ctx)
+        if self.phase == "push":
+            return self._phase_push(ctx)
+        if self.phase == "recover":
+            return self._phase_recover(ctx)
+
+        return Cmd(0.0, 0.0, note=f"未知相位 {self.phase}")
+
+    # -- 各相位 --------------------------------------------------------
+    def _phase_track(self, ctx: Ctx) -> Cmd:
+        out = self._track(ctx)
+        self.note = f"循迹 {out.source} 已推 {self.pushed}/2"
+        if self.pushed >= 2:
+            return Cmd(0.0, 0.0, done=True, note="两个方块都推完")
+        if self._cooldown > 0.0:
+            return Cmd(out.v, out.w, note=self.note)
+
+        block = self._pick_block(ctx)
+        if block is not None:
+            self._target_color = block.color
+            self._turn = self.TURN_SIGN[self.PUSH_TO[block.color]]
+            self._set_phase("approach")
+            self.note = f"发现{self.PUSH_TO[block.color]}推块"
+        return Cmd(out.v, out.w, note=self.note)
+
+    def _phase_approach(self, ctx: Ctx) -> Cmd:
+        block = self._pick_block(ctx, prefer=self._target_color)
+        if block is None:
+            # 方块在视野里消失了（被挡住/已经贴住），直接进推
+            self._set_phase("push")
+            return Cmd(self.p.a_push_v, self._turn * self.p.a_push_w, note="贴住，开始推")
+
+        offset = block.offset(ctx.frame_w)
+        bottom_frac = block.bottom() / max(1, ctx.frame_h)
+        w = self._steer(offset, self.p.a_align_k, 1.2)
+        self.note = f"接近 {block.color} off={offset:+.2f} 近={bottom_frac:.2f}"
+        if bottom_frac >= self.p.a_contact:
+            self._set_phase("push")
+        return Cmd(self.p.a_approach_v, w, note=self.note)
+
+    def _phase_push(self, ctx: Ctx) -> Cmd:
+        self.note = f"推 {self._target_color} 中 {self._phase_t:.1f}s"
+        if self._phase_t >= self.p.a_push_time:
+            self.pushed += 1
+            self._settle = 0.0
+            self._set_phase("recover")
+            self.note = f"推完第 {self.pushed} 个，回正"
+            return Cmd(0.0, 0.0, note=self.note)
+        # 边推边进：停下来原地转会把方块顶在车头，往前走一点更容易蹭出去
+        return Cmd(self.p.a_push_v, self._turn * self.p.a_push_w, note=self.note)
+
+    def _phase_recover(self, ctx: Ctx) -> Cmd:
+        """推完要转回来继续往前——反着转同样的角速度，再找回黑线。"""
+        if ctx.line is not None and abs(ctx.line) < 0.15 and ctx.conf > 0.35:
+            self._settle += ctx.dt
+        else:
+            self._settle = 0.0
+
+        if self._settle >= self.p.a_settle:
+            self._cooldown = self.p.a_cooldown
+            self._set_phase("track")
+            return Cmd(0.0, 0.0, note="已回线")
+
+        # 前半段反向转回来，后半段交给循迹控制器
+        if self._phase_t < self.p.a_push_time:
+            w = -self._turn * self.p.a_push_w
+            self.note = f"反向回正中 {self._phase_t:.1f}s"
+            return Cmd(0.0, w, note=self.note)
+
+        out = self._track(ctx)
+        self.note = f"找回黑线 {out.source}"
+        return Cmd(out.v * 0.5, out.w, note=self.note)
+
+    # -- 挑选目标 ------------------------------------------------------
+    def _pick_block(self, ctx: Ctx, prefer: str = ""):
+        """从检测结果里挑一个该处理的方块。只看画面下半部分，避免远处误触发。"""
+        candidates = [
+            b
+            for b in ctx.blocks
+            if b.color in self.PUSH_TO and b.bottom() / max(1, ctx.frame_h) >= self.p.a_trigger
+        ]
+        if not candidates:
+            return None
+        if prefer:
+            same = [b for b in candidates if b.color == prefer]
+            if same:
+                candidates = same
+        return max(candidates, key=lambda b: b.bottom())
+
+
+# ---------------------------------------------------------------- B 区
+
+
+class ZoneB(Zone):
+    """B 区：按二维码给的颜色顺序，把物料铲上载物台。
+
+    二维码第一段是抓取顺序，例如 ``123`` = 绿 → 深蓝 → 浅蓝。
+    顺序只影响抓取那 10 分，运输那 10 分不看顺序，所以先保证能铲起来。
+    """
+
+    name = "b"
+    title = "B 区"
+
+    def __init__(self, follower, params=None) -> None:
+        super().__init__(follower, params)
+        self.order: list[str] = []
+        self.index = 0
+        self._lift_sent = False
+
+    def step(self, ctx: Ctx) -> Cmd:
+        if (timeout := self._finish_if_timeout(ctx)) is not None:
+            return timeout
+        if not self.order:
+            self.order = list(getattr(ctx.task, "colors", []) or [])
+
+        self._phase_t += ctx.dt
+        if self.phase == "init":
+            self._set_phase("seek")
+            self._lift_sent = False
+
+        if self.index >= len(self.order):
+            return Cmd(0.0, 0.0, done=True, note=f"抓完 {len(self.order)} 个")
+
+        target = self.order[self.index]
+
+        if self.phase == "seek":
+            return self._phase_seek(ctx, target)
+        if self.phase == "align":
+            return self._phase_align(ctx, target)
+        if self.phase == "grab":
+            return self._phase_grab(ctx, target)
+        if self.phase == "lift":
+            return self._phase_lift(ctx, target)
+        return Cmd(0.0, 0.0, note=f"未知相位 {self.phase}")
+
+    def _phase_seek(self, ctx: Ctx, target: str) -> Cmd:
+        out = self._track(ctx)
+        self.note = f"找{target}（第 {self.index + 1}/{len(self.order)} 个）"
+        block = _find_color(ctx.blocks, target)
+        if block is not None and block.bottom() / max(1, ctx.frame_h) > 0.45:
+            self._set_phase("align")
+        return Cmd(min(out.v, self.p.b_seek_v), out.w, note=self.note)
+
+    def _phase_align(self, ctx: Ctx, target: str) -> Cmd:
+        block = _find_color(ctx.blocks, target)
+        if block is None:
+            # 物料被车头挡住就说明已经贴上了
+            self._set_phase("grab")
+            return Cmd(self.p.b_grab_v, 0.0, note="贴住，开始铲")
+        offset = block.offset(ctx.frame_w)
+        self.note = f"对准{target} off={offset:+.2f}"
+        if abs(offset) <= self.p.b_align_tol:
+            self._set_phase("grab")
+        return Cmd(self.p.b_seek_v, self._steer(offset, 0.8, 1.0), note=self.note)
+
+    def _phase_grab(self, ctx: Ctx, target: str) -> Cmd:
+        self.note = f"铲{target} {self._phase_t:.1f}s"
+        if self._phase_t >= self.p.b_grab_time:
+            self._lift_sent = False
+            self._set_phase("lift")
+            return Cmd(0.0, 0.0, note="铲到位，抬升")
+        return Cmd(self.p.b_grab_v, 0.0, note=self.note)
+
+    def _phase_lift(self, ctx: Ctx, target: str) -> Cmd:
+        """抬升由 webui 真正下发指令，这里只负责推进相位。"""
+        self._lift_sent = True
+        lift = ctx.lift
+        state = getattr(lift, "state", None)
+        self.note = f"抬{target}"
+        # LIFT_AT_TARGET == 3，或者拿不到反馈就按时间放行
+        if state == 3 or self._phase_t > 2.5:
+            self.index += 1
+            self._set_phase("seek")
+        return Cmd(0.0, 0.0, note=self.note)
+
+    def lift_request(self) -> int | None:
+        """webui 每拍问一次：这一拍要不要下发抬升指令。"""
+        if self.phase == "lift" and self._lift_sent and not getattr(self, "_lift_done", False):
+            self._lift_done = True
+            return self.p.b_lift_mm
+        if self.phase != "lift":
+            self._lift_done = False
+        return None
+
+
+# ---------------------------------------------------------------- C 区
+
+
+class ZoneC(Zone):
+    """C 区：按二维码给的圆环编号，把物料放进对应放置点。
+
+    圆环编号来自 vision/rings.py，默认按规则附图从左到右 3、2、1。
+    放的动作：对准 → 降到低位 → 慢慢倒车把物料留在环里。
+    """
+
+    name = "c"
+    title = "C 区"
+
+    def __init__(self, follower, params=None) -> None:
+        super().__init__(follower, params)
+        self.targets: list[int] = []
+        self.index = 0
+        self._lowered = False
+
+    def step(self, ctx: Ctx) -> Cmd:
+        if (timeout := self._finish_if_timeout(ctx)) is not None:
+            return timeout
+        if not self.targets:
+            self.targets = list(getattr(ctx.task, "rings", []) or [])
+
+        self._phase_t += ctx.dt
+        if self.phase == "init":
+            self._set_phase("seek")
+
+        if self.index >= len(self.targets):
+            return Cmd(0.0, 0.0, done=True, note=f"放完 {len(self.targets)} 个")
+
+        number = self.targets[self.index]
+        if self.phase == "seek":
+            return self._phase_seek(ctx, number)
+        if self.phase == "place":
+            return self._phase_place(ctx, number)
+        return Cmd(0.0, 0.0, note=f"未知相位 {self.phase}")
+
+    def _phase_seek(self, ctx: Ctx, number: int) -> Cmd:
+        out = self._track(ctx)
+        self.note = f"找 {number} 号环（第 {self.index + 1}/{len(self.targets)} 个）"
+        ring = _find_ring(ctx.rings, number)
+        if ring is not None:
+            offset = ring.offset(ctx.frame_w)
+            if abs(offset) <= self.p.c_align_tol:
+                self._lowered = False
+                self._set_phase("place")
+                return Cmd(0.0, 0.0, note=f"{number} 号环已对准，开始放")
+            return Cmd(self.p.c_reverse_v, self._steer(offset, 0.7, 0.9), note=self.note)
+        return Cmd(min(out.v, 0.12), out.w, note=self.note)
+
+    def _phase_place(self, ctx: Ctx, number: int) -> Cmd:
+        self.note = f"放 {number} 号环 {self._phase_t:.1f}s"
+        if self._phase_t >= self.p.c_place_time:
+            self.index += 1
+            self._set_phase("seek")
+            return Cmd(0.0, 0.0, note=f"{number} 号环放完")
+        return Cmd(-self.p.c_reverse_v, 0.0, note=self.note)
+
+    def lower_request(self) -> int | None:
+        """webui 每拍问一次：这一拍要不要下发下降指令。"""
+        if self.phase == "place" and not self._lowered:
+            self._lowered = True
+            return self.p.c_lower_mm
+        return None
+
+
+# ---------------------------------------------------------------- D 区
+
+
+class ZoneD(Zone):
+    """D 区：两段平行陡弯，挑一条走到底。
+
+    线路本身交给循迹控制器，这里只把巡航速度压低、把转向调猛，
+    让它在陡弯上不至于冲出去。
+    """
+
+    name = "d"
+    title = "D 区"
+
+    def __init__(self, follower, params=None, duration: float = 25.0) -> None:
+        super().__init__(follower, params)
+        self.duration = duration
+        self._saved_cruise = None
+
+    def step(self, ctx: Ctx) -> Cmd:
+        if (timeout := self._finish_if_timeout(ctx)) is not None:
+            return timeout
+        if self._saved_cruise is None:
+            self._saved_cruise = self.follower.cfg.v_cruise
+            self.follower.cfg.v_cruise = self.p.d_v_cruise
+
+        self._phase_t += ctx.dt
+        out = self._track(ctx)
+        self.phase = out.source
+        self.note = f"陡弯 {out.source} v={out.v:.2f}"
+        if ctx.t >= self.duration:
+            self.follower.cfg.v_cruise = self._saved_cruise
+            return Cmd(0.0, 0.0, done=True, note="D 区跑完")
+        return Cmd(out.v, out.w, note=self.note)
+
+
+# ---------------------------------------------------------------- 工具函数
+
+
+def _find_color(blocks: list, color: str):
+    """挑指定颜色里最靠前（下沿最低）的那个。"""
+    candidates = [b for b in blocks if getattr(b, "color", "") == color]
+    return max(candidates, key=lambda b: b.bottom()) if candidates else None
+
+
+def _find_ring(rings: list, number: int):
+    for ring in rings:
+        if getattr(ring, "number", -1) == number:
+            return ring
+    return None
+
+
+#: 网页上能选的区，顺序就是比赛顺序。
+ZONES = {
+    "line": ZoneLine,
+    "a": ZoneA,
+    "b": ZoneB,
+    "c": ZoneC,
+    "d": ZoneD,
+}
+
+ZONE_TITLES = {
+    "line": "基础（直线/圆弧/直角）",
+    "a": "A 区 推方块",
+    "b": "B 区 抓物料",
+    "c": "C 区 放圆环",
+    "d": "D 区 陡弯",
+}
+
+
+def make_zone(name: str, follower: LineFollower, params: ZoneParams | None = None) -> Zone:
+    """按名字造一个区。名字不认识就抛 KeyError。"""
+    cls = ZONES[name]
+    return cls(follower, params)

@@ -1,8 +1,19 @@
-"""视觉：赛道线、二维码、A 区物块、AprilTag。"""
+"""视觉：赛道线、二维码、物块、C 区圆环、AprilTag。"""
 
 from .blocks import Block, BlockDetector
 from .camera import Camera
 from .line import Detection, LineDetector
 from .qr import QRReader, parse_task
+from .rings import Ring, RingDetector
 
-__all__ = ["Block", "BlockDetector", "Camera", "Detection", "LineDetector", "QRReader", "parse_task"]
+__all__ = [
+    "Block",
+    "BlockDetector",
+    "Camera",
+    "Detection",
+    "LineDetector",
+    "QRReader",
+    "Ring",
+    "RingDetector",
+    "parse_task",
+]
