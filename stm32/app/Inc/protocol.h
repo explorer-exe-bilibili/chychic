@@ -2,7 +2,7 @@
  * @file    protocol.h
  * @brief   上下位机通信协议：帧编解码与 CRC16
  *
- * 与上位机 robot/host/protocol.py 严格对应，改一端必须同步改另一端。
+ * 与上位机 host/protocol.py 严格对应，改一端必须同步改另一端。
  *
  * 帧格式（大端）
  *   0xAA 0x55 | SEQ | CMD | LEN | PAYLOAD(LEN) | CRC_H | CRC_L

@@ -193,7 +193,7 @@ FF FF FF 88  -120
 | `flags` | bit 0 已标定，bit 1 零点有效 |
 | `last_cmd`、`last_cmd_seq`、`result` | 最近一条升降指令及序号。结果 `0` 接受，`1` 忙，`2` 参数无效，`3` 未标定，`4` 未设零，`5` 急停中 |
 
-在 `robot/host` 目录下用 Python 的 `protocol` 模块生成发给网页串口助手的 HEX 帧。`COUNTS_PER_MM` 和 `MAX_MM` 为实测数据，`TARGET_MM` 为本次目标。
+在 `host` 目录下用 Python 的 `protocol` 模块生成发给网页串口助手的 HEX 帧。`COUNTS_PER_MM` 和 `MAX_MM` 为实测数据，`TARGET_MM` 为本次目标。
 
 ```python
 import protocol as p
