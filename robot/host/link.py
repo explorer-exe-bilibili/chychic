@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import struct
+import threading
 import time
 from typing import Protocol
 
@@ -41,28 +43,36 @@ class SerialLink:
         self._seq = 0
         self._sent = 0
         self.lift: p.LiftState | None = None
+        # 主循环按 50Hz 发速度帧，遥控页的升降按钮从 HTTP 线程发帧。
+        # 不互斥的话两条帧会在串口上交错，下位机 CRC 全废、还会把车带停。
+        self._wlock = threading.Lock()
 
     def _next_seq(self) -> int:
         self._seq = (self._seq + 1) & 0xFF
         return self._seq
 
+    def _send(self, builder) -> None:
+        """发送一帧。builder(seq) -> bytes；序号分配和写入在同一把锁里完成。"""
+        with self._wlock:
+            self._ser.write(builder(self._next_seq()))
+            self._sent += 1
+
     def send_vel(self, v: float, w: float) -> None:
         """上位机侧单位是 m/s、rad/s；线路上按 MCU 的 mm/s 发。"""
-        self._ser.write(p.encode_vel_mm(v * 1000.0, w, self._next_seq()))
-        self._sent += 1
+        self._send(lambda s: p.encode_vel_mm(v * 1000.0, w, s))
 
     def send_mode(self, mode: int) -> None:
-        self._ser.write(p.encode_mode(mode, self._next_seq()))
+        self._send(lambda s: p.encode_mode(mode, s))
 
     def send_ping(self) -> None:
-        self._ser.write(p.encode_ping(self._next_seq()))
+        self._send(p.encode_ping)
 
     def send_raw(self, builder) -> None:
         """发送任意帧。builder(seq) -> bytes，由 link 统一维护序号。"""
-        self._ser.write(builder(self._next_seq()))
+        self._send(builder)
 
     def estop(self) -> None:
-        self._ser.write(p.encode_estop(self._next_seq()))
+        self._send(p.encode_estop)
 
     def poll(self) -> list[p.State]:
         # Android 的 Ch340 没有 in_waiting，用 read_any 直接取
@@ -116,6 +126,18 @@ class SimLink:
         self._last = time.monotonic()
         self._status = p.ST_ENCODER
         self.lift: p.LiftState | None = None
+        # 升降台仿真：只为了让遥控页在没有硬件时也能点出正确反馈
+        self.lift_speed_mm_s = 30.0
+        self._lift_cpm = 50.0
+        self._lift_max = 0
+        self._lift_zero_mm = 0.0
+        self._lift_pos_mm = 0.0
+        self._lift_target = 0
+        self._lift_state = p.LIFT_UNREFERENCED
+        self._lift_fault = 0
+        self._lift_referenced = False
+        self._lift_result = 0
+        self._lift_last_cmd = 0
 
     def send_vel(self, v: float, w: float) -> None:
         self.v, self.w = v, w
@@ -127,7 +149,73 @@ class SimLink:
         pass
 
     def send_raw(self, builder) -> None:
-        pass
+        self._handle_lift(builder(0))
+
+    def _handle_lift(self, frame: bytes) -> None:
+        """把升降指令按和固件一致的规则记到仿真状态里。frame 为完整一帧。"""
+        if len(frame) < 6:
+            return
+        cmd = frame[3]
+        payload = frame[5 : 5 + frame[4]]
+        if cmd not in (p.CMD_LIFT_CONFIG, p.CMD_LIFT_SET_ZERO, p.CMD_LIFT_MOVE, p.CMD_LIFT_STOP):
+            return
+        self._lift_last_cmd = cmd
+        self._lift_result = 0
+        if cmd == p.CMD_LIFT_CONFIG:
+            cpm, max_mm = struct.unpack(">fH", payload)
+            self._lift_cpm, self._lift_max = cpm, max_mm
+            self._lift_referenced = False
+            self._lift_state = p.LIFT_UNREFERENCED
+            self._lift_fault = 0
+            self._lift_target = 0
+        elif cmd == p.CMD_LIFT_SET_ZERO:
+            if self._lift_max == 0:
+                self._lift_result = 3  # 未标定
+            else:
+                self._lift_zero_mm = self._lift_pos_mm
+                self._lift_referenced = True
+                self._lift_state = p.LIFT_IDLE
+                self._lift_fault = 0
+                self._lift_target = 0
+        elif cmd == p.CMD_LIFT_STOP:
+            self._lift_state = p.LIFT_IDLE
+        else:  # CMD_LIFT_MOVE
+            (target,) = struct.unpack(">H", payload)
+            if self._lift_max == 0:
+                self._lift_result = 3
+            elif not self._lift_referenced:
+                self._lift_result = 4
+            elif target > self._lift_max:
+                self._lift_result = 2
+            else:
+                self._lift_target = target
+                self._lift_fault = 0
+                self._lift_state = p.LIFT_MOVING
+
+    def _step_lift(self, dt: float) -> None:
+        """按固定速度把仿真升降台推向目标，然后生成一帧 LiftState。"""
+        if self._lift_state == p.LIFT_MOVING:
+            error = self._lift_target - (self._lift_pos_mm - self._lift_zero_mm)
+            step = self.lift_speed_mm_s * dt
+            if abs(error) <= step:
+                self._lift_pos_mm = self._lift_zero_mm + self._lift_target
+                self._lift_state = p.LIFT_AT_TARGET
+            else:
+                self._lift_pos_mm += step if error > 0 else -step
+        relative = self._lift_pos_mm - self._lift_zero_mm
+        self.lift = p.LiftState(
+            tick_ms=int(self.t * 1000),
+            position_mm=relative if self._lift_referenced else 0.0,
+            target_mm=self._lift_target,
+            encoder_count=int(self._lift_pos_mm * self._lift_cpm),
+            state=self._lift_state,
+            fault=self._lift_fault,
+            flags=(p.LIFT_FLAG_CONFIGURED if self._lift_max else 0)
+            | (p.LIFT_FLAG_REFERENCED if self._lift_referenced else 0),
+            last_cmd=self._lift_last_cmd,
+            last_cmd_seq=0,
+            result=self._lift_result,
+        )
 
     def estop(self) -> None:
         self.mode = p.MODE_ESTOP
@@ -163,6 +251,7 @@ class SimLink:
         self.enc_l += int(v_l * self.tpm * dt)
         self.enc_r += int(v_r * self.tpm * dt)
         self.t += dt
+        self._step_lift(dt)
 
         mask = self._ir_word()
         # 仿真里也走一遍真实 MCU 的状态判定，方便上位机调试状态机

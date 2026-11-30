@@ -184,6 +184,16 @@ LIFT_FAULT_CN = {
     7: "过冲",
 }
 
+#: 指令执行结果，对应 MCU 的 lift_command_result_t
+LIFT_RESULT_CN = {
+    0: "接受",
+    1: "忙",
+    2: "参数无效",
+    3: "未标定",
+    4: "未设零",
+    5: "急停中",
+}
+
 
 @dataclass(frozen=True)
 class LiftState:

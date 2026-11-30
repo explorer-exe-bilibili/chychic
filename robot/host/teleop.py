@@ -51,6 +51,26 @@ _active = {"cid": "", "t": 0.0}
 TAKEOVER_S = 0.5
 
 
+def _lift_payload(mcu: "MCU | None") -> dict | None:
+    """把升降状态压成前端能直接显示的字典；还没收到 0x82 时返回 None。"""
+    lift = mcu.lift if mcu else None
+    if lift is None:
+        return None
+    return {
+        "state": lift.state,
+        "state_cn": lift.state_name,
+        "fault": lift.fault,
+        "fault_cn": lift.fault_name,
+        "pos": round(lift.position_mm, 1),
+        "target": lift.target_mm,
+        "enc": lift.encoder_count,
+        "referenced": lift.referenced,
+        "configured": lift.configured,
+        "result": lift.result,
+        "result_cn": p.LIFT_RESULT_CN.get(lift.result, str(lift.result)),
+    }
+
+
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -59,8 +79,8 @@ PAGE = r"""<!DOCTYPE html>
 <title>遥控</title>
 <style>
   body{margin:0;background:#111;color:#ddd;font-family:system-ui,sans-serif;
-       display:flex;flex-direction:column;align-items:center;height:100vh;overflow:hidden}
-  #pad{position:relative;width:min(78vw,70vh);aspect-ratio:1;margin-top:3vh;
+       display:flex;flex-direction:column;align-items:center;min-height:100vh;padding-bottom:2vh}
+  #pad{position:relative;width:min(70vw,52vh);aspect-ratio:1;margin-top:2vh;
        border-radius:50%;background:#1b1b1b;border:2px solid #333;touch-action:none}
   #knob{position:absolute;width:22%;aspect-ratio:1;border-radius:50%;
         background:#3a7bd5;left:39%;top:39%;transition:background .15s}
@@ -72,6 +92,16 @@ PAGE = r"""<!DOCTYPE html>
   button:active{background:#333}
   #stop{background:#7a2020;border-color:#a33}
   .ok{color:#4caf50}.bad{color:#e05a5a}
+  #liftbox{margin-top:1.5vh;width:min(92vw,520px);border:1px solid #333;
+           border-radius:10px;padding:8px 12px;background:#181818}
+  #liftbox summary{cursor:pointer;color:#bbb;font-size:15px;outline:none}
+  #liftbox summary::-webkit-details-marker{display:none}
+  .lrow{display:flex;gap:8px;margin-top:8px;align-items:center}
+  .lrow input{flex:1;min-width:0;background:#111;color:#ddd;border:1px solid #444;
+              border-radius:6px;padding:8px;font-size:15px}
+  .lrow button{padding:8px 12px;font-size:15px}
+  #lstate{color:#888;font-size:14px;margin-left:8px;font-variant-numeric:tabular-nums}
+  #lmsg{font-size:13px;color:#e0a030;margin-top:6px;min-height:16px}
 </style>
 </head>
 <body>
@@ -82,6 +112,21 @@ PAGE = r"""<!DOCTYPE html>
     <button id="stop">急停</button>
     <span id="link" class="bad">未连接</span>
   </div>
+  <details id="liftbox">
+    <summary>升降台 <span id="lstate">无数据</span></summary>
+    <div class="lrow">
+      <input id="lmm" type="number" min="0" step="1" value="70" inputmode="numeric" aria-label="目标高度">
+      <button data-lift="move">移到</button>
+      <button data-lift="zero">设零</button>
+      <button data-lift="stop">停</button>
+    </div>
+    <div class="lrow">
+      <input id="lcpm" type="number" min="0" step="0.1" placeholder="counts/mm" value="__LIFTCPM__">
+      <input id="lmax" type="number" min="0" step="1" placeholder="行程 mm" value="__LIFTMAX__">
+      <button data-lift="config">标定</button>
+    </div>
+    <div id="lmsg"></div>
+  </details>
 <script>
 const pad=document.getElementById('pad'),knob=document.getElementById('knob'),
       out=document.getElementById('readout'),linkEl=document.getElementById('link');
@@ -129,6 +174,37 @@ document.getElementById('stop').onclick=()=>{
   fetch('/estop',{method:'POST'});
 };
 
+// ---- 升降台 --------------------------------------------------------------
+const lstate=document.getElementById('lstate'), lmsg=document.getElementById('lmsg'),
+      lmm=document.getElementById('lmm'), lcpm=document.getElementById('lcpm'),
+      lmax=document.getElementById('lmax');
+
+function showLift(l){
+  if(!l){lstate.textContent='无数据';lstate.className='';return;}
+  let t='升降 '+l.state_cn+'  '+l.pos.toFixed(1)+'mm';
+  if(l.state===2) t+=' → '+l.target+'mm';
+  if(!l.referenced) t+='  (未设零)';
+  lstate.textContent=t;
+  lstate.className=l.fault?'bad':(l.referenced?'ok':'');
+  if(l.fault) lmsg.textContent='故障：'+l.fault_cn;
+  else if(l.result) lmsg.textContent='指令被拒：'+l.result_cn;
+  else lmsg.textContent='';
+}
+
+document.querySelectorAll('[data-lift]').forEach(b=>{
+  b.onclick=async()=>{
+    const a=b.dataset.lift, q=new URLSearchParams({action:a});
+    if(a==='move') q.set('mm', lmm.value);
+    if(a==='config'){q.set('cpm', lcpm.value); q.set('max', lmax.value);}
+    try{
+      const r=await fetch('/lift?'+q,{method:'POST'});
+      const j=await r.json();
+      if(!j.ok) lmsg.textContent=j.msg||'下发失败';
+      else if(j.lift) showLift(j.lift);
+    }catch(e){lmsg.textContent='断连';}
+  };
+});
+
 const hzEl=document.getElementById('hz');
 // 每个页面一个随机 id：服务端据此仲裁，避免两个页面同时上报互相覆盖
 const CID=Math.random().toString(36).slice(2,10);
@@ -161,6 +237,7 @@ async function send(){
     if(s.error){linkEl.textContent='链路异常';linkEl.className='bad';}
     else{linkEl.textContent=s.online?'在线':'离线';linkEl.className=s.online?'ok':'bad';}
     if(!s.ok){linkEl.textContent='下位机无响应';linkEl.className='bad';}
+    showLift(s.lift);
   }catch(e){linkEl.textContent='断连';linkEl.className='bad';}
 }
 setInterval(send,50);
@@ -180,6 +257,8 @@ class Handler(BaseHTTPRequestHandler):
 
     max_v = 0.4
     max_w = 1.5
+    lift_cpm = 0.0
+    lift_max = 0
     mcu: MCU | None = None
 
     def log_message(self, *args) -> None:  # 静音，别刷屏
@@ -195,7 +274,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path in ("/", "/index.html"):
-            html = PAGE.replace("__MAXV__", str(self.max_v)).replace("__MAXW__", str(self.max_w))
+            html = (
+                PAGE.replace("__MAXV__", str(self.max_v))
+                .replace("__MAXW__", str(self.max_w))
+                .replace("__LIFTCPM__", f"{self.lift_cpm:g}" if self.lift_cpm else "")
+                .replace("__LIFTMAX__", str(self.lift_max) if self.lift_max else "")
+            )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/state":
             st = self.mcu.state if self.mcu else None
@@ -206,6 +290,7 @@ class Handler(BaseHTTPRequestHandler):
                 "v_l": st.v_l if st else 0,
                 "v_r": st.v_r if st else 0,
                 "error": _state.get("error", ""),
+                "lift": _lift_payload(self.mcu),
             }
             self._send(200, json.dumps(data).encode(), "application/json")
         else:
@@ -221,6 +306,44 @@ class Handler(BaseHTTPRequestHandler):
             if self.mcu:
                 self.mcu.estop()
             self._send(200, b'{"ok":true}')
+            return
+
+        if u.path == "/lift":
+            if not self.mcu:
+                self._send(
+                    200, json.dumps({"ok": False, "msg": "没有链路"}).encode(), "application/json"
+                )
+                return
+            action = q.get("action", [""])[0]
+            try:
+                if action == "move":
+                    self.mcu.lift_move(int(round(float(q.get("mm", ["0"])[0]))))
+                elif action == "zero":
+                    self.mcu.lift_set_zero()
+                elif action == "stop":
+                    self.mcu.lift_stop()
+                elif action == "config":
+                    cpm = float(q.get("cpm", ["0"])[0])
+                    max_mm = int(round(float(q.get("max", ["0"])[0])))
+                    if cpm <= 0 or max_mm <= 0:
+                        raise ValueError("counts/mm 和行程都要大于 0")
+                    self.mcu.lift_config(cpm, max_mm)
+                else:
+                    self._send(
+                        400, json.dumps({"ok": False, "msg": "未知动作"}).encode(), "application/json"
+                    )
+                    return
+            except (TypeError, ValueError) as exc:
+                self._send(
+                    200, json.dumps({"ok": False, "msg": str(exc)}).encode(), "application/json"
+                )
+                return
+            # 回复里带的是上一帧状态（新指令的结果要等下一帧 0x82 才回来）
+            self._send(
+                200,
+                json.dumps({"ok": True, "lift": _lift_payload(self.mcu)}).encode(),
+                "application/json",
+            )
             return
 
         if u.path == "/cmd":
@@ -241,7 +364,14 @@ class Handler(BaseHTTPRequestHandler):
                     if now - _active["t"] < TAKEOVER_S:
                         self._send(
                             200,
-                            json.dumps({"ok": True, "ignored": True, "online": bool(self.mcu and self.mcu.is_online())}).encode(),
+                            json.dumps(
+                                {
+                                    "ok": True,
+                                    "ignored": True,
+                                    "online": bool(self.mcu and self.mcu.is_online()),
+                                    "lift": _lift_payload(self.mcu),
+                                }
+                            ).encode(),
                             "application/json",
                         )
                         return
@@ -268,7 +398,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(
                 200,
                 json.dumps(
-                    {"ok": online, "online": online, "error": _state.get("error", "")}
+                    {
+                        "ok": online,
+                        "online": online,
+                        "error": _state.get("error", ""),
+                        "lift": _lift_payload(self.mcu),
+                    }
                 ).encode(),
                 "application/json",
             )
@@ -284,6 +419,8 @@ def main() -> int:
     ap.add_argument("--http-port", type=int, default=8000)
     ap.add_argument("--v-max", type=float, default=0.40, help="线速度上限 m/s")
     ap.add_argument("--w-max", type=float, default=1.50, help="角速度上限 rad/s")
+    ap.add_argument("--lift-cpm", type=float, default=0.0, help="升降标定值 counts/mm，0 表示还没标")
+    ap.add_argument("--lift-max", type=int, default=0, help="升降软件行程上限 mm，0 表示还没标")
     args = ap.parse_args()
 
     params.load_override()
@@ -293,6 +430,8 @@ def main() -> int:
 
     Handler.max_v = args.v_max
     Handler.max_w = args.w_max
+    Handler.lift_cpm = args.lift_cpm
+    Handler.lift_max = args.lift_max
     Handler.mcu = mcu
 
     httpd = ThreadingHTTPServer(("0.0.0.0", args.http_port), Handler)
