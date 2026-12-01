@@ -20,7 +20,7 @@
 #define MOTOR_LEFT_SPEED_PID_GAINS { .kp = 1.8f, .ki = 18.0f, .kd = 0.0f }
 #endif
 #ifndef MOTOR_RIGHT_SPEED_PID_GAINS
-#define MOTOR_RIGHT_SPEED_PID_GAINS { .kp = 1.8f, .ki = 18.0f, .kd = 0.0f }
+#define MOTOR_RIGHT_SPEED_PID_GAINS { .kp = 0.0f, .ki = 0.0f, .kd = 0.0f }
 #endif
 
 #define MOTOR_ENCODER_PULSES_PER_REV 11U   /* 电机轴单通道每转脉冲数，待核验。 */

@@ -29,6 +29,7 @@
 #include "app_line_follow.h"
 #include "app_comm.h"
 #include "app_lift.h"
+#include "bsp_lift.h"
 #include "chassis_config.h"
 #include "gettick.h"
 #include "bsp_motor.h"
@@ -112,11 +113,12 @@ int main(void)
   }
   app_line_follow_init();
   /* 上电启动独立循迹；低速起步并等待稳定线型。 */
-  app_line_follow_start();
+  // app_line_follow_start();
   /* 通信初始化：启动 USART1 循环 DMA 接收，上电默认 IDLE，等上位机下模式。 */
   app_comm_init(&huart1);
   /* last_control_tick_ms：上次采样时刻，毫秒。 */
   uint32_t last_control_tick_ms = Get_tick();
+  chassis_set_velocity(300.0f, 0.0f);
   /* USER CODE END 2 */
 
   /* Infinite loop */

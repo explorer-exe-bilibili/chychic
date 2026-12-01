@@ -1,4 +1,4 @@
-# 编译生成目录（CMakePresets 把构建树放在 stm32/build/<preset> 下）
+# 编译生成目录（根目录预设使用 build/firmware，STM32 预设使用 stm32/build）
 build/
 cmake-build-*/
 
