@@ -42,8 +42,12 @@ from dataclasses import dataclass
 
 @dataclass
 class DockConfig:
-    """对准参数。上赛道先调 k_lat / k_head / tol_lat 这三个。"""
+    """对准参数。上赛道先调 target / k_lat / k_head / tol_skew 这几个。"""
 
+    #: 对准的参考点：叉子缺口在画面里的归一化横向位置（-1 最左、+1 最右）。
+    #: 相机和叉子都固定在车身上，所以这个值是常数，标一次就够。
+    #: 相机装在桅杆顶上、居中安装的话就是 0，接近画面中线。
+    target: float = 0.0
     v_far: float = 0.18  # 远段速度 m/s
     v_near: float = 0.09  # 近段速度
     v_final: float = 0.07  # 贴脸直进速度
@@ -93,9 +97,16 @@ class DockController:
         return mean, skew
 
     def update(self, offsets: list[float], nearness: float) -> DockOutput:
-        """offsets 为三个特征的横向偏移，nearness 为目标下沿 / 画面高度。"""
+        """offsets 为三个特征的横向偏移，nearness 为目标下沿 / 画面高度。
+
+        参考点不是画面中线，而是 cfg.target（叉子缺口在画面里的位置）：
+        相机和叉子都固定在车身上，所以「目标压在缺口正上方」才是对准，
+        而不是「目标落在画面正中」。
+        """
         cfg = self.cfg
         mean, skew = self.estimate(offsets)
+        # 平移偏差：三点整体相对缺口偏了多少。skew 里不含这个分量，不用改。
+        mean = mean - cfg.target
 
         if nearness >= cfg.fine_frac:
             phase = "final"
