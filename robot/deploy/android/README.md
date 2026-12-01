@@ -90,7 +90,7 @@ python3 -c "import usb.core; print(usb.core.find(idVendor=0x1a86, idProduct=0x75
 ### 5. 部署代码
 
 ```bash
-adb push robot/host /data/local/linux/opt/robot/host
+adb push host /data/local/linux/opt/robot/host
 adb shell su -c "/data/local/tmp/run.sh /opt/robot/host 'python3 android_ch340.py --selftest'"
 ```
 

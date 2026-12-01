@@ -19,12 +19,14 @@
 - 变量名和函数名的命名说明也要在注释中给出，表明其含义和用途
 
 ## 项目结构
-- .../app: 存放应用层代码
-- .../bsp: 存放板级支持包代码
-- .../Src: 存放源码文件
-- .../Inc: 存放头文件
-- Drivers: 存放驱动文件
-- CMAKELists.txt: CMake 构建文件
+- stm32/app: 应用层代码（协议、底盘、循迹、升降、通信）
+- stm32/bsp: 板级支持包代码（电机、编码器、红外、丝杆）
+- stm32/Core/Src、stm32/Core/Inc: CubeMX 生成的主函数、外设初始化、中断
+- stm32/Drivers: HAL 与 CMSIS 驱动
+- stm32/tests: 主机端单元测试，用 stubs 替身直接跑真实应用层代码
+- stm32/CMakeLists.txt: CMake 构建文件
+- host: 上位机 Python（视觉、状态机、遥控、标定工具）
+- robot/android、robot/deploy、robot/docs: 蓝牙桥 App、手机上部署脚本、文档
 - README.md: 项目说明文件
 - .gitignore: git 忽略文件
 

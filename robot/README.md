@@ -48,8 +48,10 @@ python3 teleop.py --port /dev/ttyUSB0     # 手机用 --port android
 
 ## 目录
 
+以下路径都相对仓库根目录：
+
 ```
-docs/protocol.md          通信协议（帧格式、消息、安全规则）
+robot/docs/protocol.md    通信协议（帧格式、消息、安全规则）
 host/
   main.py                 主循环 50Hz
   params.py               **全车硬件参数，实测后只改这里**
@@ -66,10 +68,12 @@ host/
   teleop.py               网页遥控：浏览器当手柄，先验底盘
   tools/test_protocol.py  协议自测（不用硬件）
   tools/bringup.py        上车标定：方向 / ticks_per_meter / 轮距
-  android_ch340.py        Android 用户态 CH340 驱动（手机当主控时用，见 docs/android-main.md）
-firmware/
-  App/…                   STM32 应用层（协议 / 电机 / 看门狗）
-  README.md               接入 CubeMX 的三处改动 + 标定步骤
+  android_ch340.py        Android 用户态 CH340 驱动（手机当主控时用，见 robot/docs/android-main.md）
+stm32/
+  app/…                   应用层（协议 / 底盘 / 循迹 / 升降 / 看门狗）
+  bsp/…                   板级支持包（电机、编码器、红外、丝杆）
+  tests/                  主机端单元测试
+  CMakeLists.txt          CMake 构建文件（CubeMX 生成 + 手工维护）
 ```
 
 ## 数据流

@@ -26,15 +26,10 @@ CMD_LIFT_SET_ZERO = 0x14  # 空，当前位置设为零点
 CMD_LIFT_MOVE = 0x15      # <uint16 target_mm>
 CMD_LIFT_STOP = 0x16      # 空
 CMD_LIFT_CONFIG = 0x17    # <float32 counts_per_mm, uint16 max_height_mm>
-CMD_LIFT_SET_ZERO = 0x14
-CMD_LIFT_MOVE = 0x15
-CMD_LIFT_STOP = 0x16
-CMD_LIFT_CONFIG = 0x17
 
 # --- 下位机 -> 上位机 -------------------------------------------------------
 FB_STATE = 0x80
 FB_ACK = 0x81
-FB_LIFT_STATE = 0x82
 FB_LIFT_STATE = 0x82
 
 # --- mode ------------------------------------------------------------------
@@ -67,6 +62,9 @@ _STATE_FMT = ">IBBBfffffiiB"
 _STATE_SIZE = struct.calcsize(_STATE_FMT)
 assert _STATE_SIZE == 36, _STATE_SIZE
 
+#: FB_LIFT_STATE 的 payload 布局（20 字节），和 MCU 的 proto_build_lift_state 一致：
+#:   tick_ms(u32) position_mm(f32) target_mm(u16) encoder_count(i32)
+#:   state(u8) fault(u8) flags(u8) last_cmd(u8) last_cmd_seq(u8) result(u8)
 _LIFT_STATE_FMT = ">IfHiBBBBBB"
 _LIFT_STATE_SIZE = struct.calcsize(_LIFT_STATE_FMT)
 assert _LIFT_STATE_SIZE == 20, _LIFT_STATE_SIZE
@@ -140,19 +138,65 @@ def encode_vel_mm(v_mm_s: float, w_rad_s: float, seq: int = 0) -> bytes:
 
 
 def encode_lift_config(counts_per_mm: float, max_height_mm: int, seq: int = 0) -> bytes:
-    return encode(CMD_LIFT_CONFIG, struct.pack(">fH", counts_per_mm, max_height_mm), seq)
+    """标定指令。max_height_mm 是软件行程上限，超出 uint16 会被截断。"""
+    return encode(
+        CMD_LIFT_CONFIG,
+        struct.pack(">fH", counts_per_mm, max(0, min(0xFFFF, int(max_height_mm)))),
+        seq,
+    )
 
 
 def encode_lift_set_zero(seq: int = 0) -> bytes:
+    """把当前位置记作零点。换电机/换丝杆后必须重新做。"""
     return encode(CMD_LIFT_SET_ZERO, b"", seq)
 
 
 def encode_lift_move(target_mm: int, seq: int = 0) -> bytes:
-    return encode(CMD_LIFT_MOVE, struct.pack(">H", target_mm), seq)
+    """把升降台移动到指定高度（毫米）。"""
+    value = max(0, min(0xFFFF, int(target_mm)))
+    return encode(CMD_LIFT_MOVE, struct.pack(">H", value), seq)
 
 
 def encode_lift_stop(seq: int = 0) -> bytes:
     return encode(CMD_LIFT_STOP, b"", seq)
+
+
+#: 升降状态，对应 MCU 的 lift_state_t
+LIFT_UNREFERENCED = 0
+LIFT_IDLE = 1
+LIFT_MOVING = 2
+LIFT_AT_TARGET = 3
+LIFT_FAULT = 4
+
+LIFT_STATE_CN = {
+    LIFT_UNREFERENCED: "未设零",
+    LIFT_IDLE: "空闲",
+    LIFT_MOVING: "运行中",
+    LIFT_AT_TARGET: "到位",
+    LIFT_FAULT: "故障",
+}
+
+#: 故障码，对应 MCU 的 lift_fault_t
+LIFT_FAULT_CN = {
+    0: "无",
+    1: "无进展",
+    2: "方向错",
+    3: "超行程",
+    4: "超时",
+    5: "急停",
+    6: "失联",
+    7: "过冲",
+}
+
+#: 指令执行结果，对应 MCU 的 lift_command_result_t
+LIFT_RESULT_CN = {
+    0: "接受",
+    1: "忙",
+    2: "参数无效",
+    3: "未标定",
+    4: "未设零",
+    5: "急停中",
+}
 
 
 @dataclass(frozen=True)
@@ -176,7 +220,26 @@ class LiftState:
 
     @property
     def referenced(self) -> bool:
+        """是否已标定过零点。没标定的话 position_mm 不可信。"""
         return bool(self.flags & LIFT_FLAG_REFERENCED)
+
+    @property
+    def state_name(self) -> str:
+        return LIFT_STATE_CN.get(self.state, f"未知({self.state})")
+
+    @property
+    def fault_name(self) -> str:
+        return LIFT_FAULT_CN.get(self.fault, f"未知({self.fault})")
+
+    def describe(self) -> str:
+        text = (
+            f"升降 {self.state_name:<3} pos={self.position_mm:+.1f}mm "
+            f"target={self.target_mm}mm enc={self.encoder_count} "
+            f"{'已标定' if self.referenced else '未标定'}"
+        )
+        if self.fault:
+            text += f" 故障={self.fault_name}"
+        return text
 
 
 def parse_lift_state(payload: bytes) -> LiftState | None:
@@ -311,86 +374,3 @@ def parse_state(payload: bytes) -> State | None:
     if len(payload) != _STATE_SIZE:
         return None
     return State(*struct.unpack(_STATE_FMT, payload))
-
-
-# ---- 丝杆升降台（FB_LIFT_STATE 0x82）--------------------------------------
-#: 布局：tick(u32) position_mm(f32) target_mm(u16) encoder(i32)
-#:       state(u8) fault(u8) flags(u8) last_cmd(u8) last_seq(u8) result(u8)
-_LIFT_FMT = ">IfHiBBBBBB"
-_LIFT_SIZE = struct.calcsize(_LIFT_FMT)
-assert _LIFT_SIZE == 20, _LIFT_SIZE
-
-LIFT_FLAG_CONFIGURED = 1 << 0
-LIFT_FLAG_REFERENCED = 1 << 1
-
-LIFT_STATE_CN = {
-    0: "空闲",
-    1: "运行中",
-    2: "到位",
-    3: "故障",
-}
-
-
-@dataclass(frozen=True)
-class LiftState:
-    """升降台状态。position_mm 为当前位置，target_mm 为当前目标。"""
-
-    tick_ms: int
-    position_mm: float
-    target_mm: int
-    encoder_count: int
-    state: int
-    fault: int
-    flags: int
-    last_cmd: int
-    last_cmd_seq: int
-    result: int
-
-    @property
-    def configured(self) -> bool:
-        return bool(self.flags & LIFT_FLAG_CONFIGURED)
-
-    @property
-    def referenced(self) -> bool:
-        """是否已标定过零点。没标定的话 position_mm 不可信。"""
-        return bool(self.flags & LIFT_FLAG_REFERENCED)
-
-    @property
-    def state_name(self) -> str:
-        return LIFT_STATE_CN.get(self.state, f"未知({self.state})")
-
-    def describe(self) -> str:
-        return (
-            f"升降 {self.state_name:<3} pos={self.position_mm:+.1f}mm "
-            f"target={self.target_mm}mm enc={self.encoder_count} "
-            f"{'已标定' if self.referenced else '未标定'}"
-        )
-
-
-def parse_lift_state(payload: bytes) -> LiftState | None:
-    if len(payload) != _LIFT_SIZE:
-        return None
-    return LiftState(*struct.unpack(_LIFT_FMT, payload))
-
-
-def encode_lift_move(target_mm: int, seq: int = 0) -> bytes:
-    """把升降台移动到指定高度（毫米）。"""
-    value = max(0, min(0xFFFF, int(target_mm)))
-    return encode(CMD_LIFT_MOVE, struct.pack(">H", value), seq)
-
-
-def encode_lift_stop(seq: int = 0) -> bytes:
-    return encode(CMD_LIFT_STOP, b"", seq)
-
-
-def encode_lift_set_zero(seq: int = 0) -> bytes:
-    """把当前位置记作零点。换电机/换丝杆后必须重新做。"""
-    return encode(CMD_LIFT_SET_ZERO, b"", seq)
-
-
-def encode_lift_config(counts_per_mm: float, max_height_mm: int, seq: int = 0) -> bytes:
-    return encode(
-        CMD_LIFT_CONFIG,
-        struct.pack(">fH", counts_per_mm, max(0, min(0xFFFF, int(max_height_mm)))),
-        seq,
-    )
