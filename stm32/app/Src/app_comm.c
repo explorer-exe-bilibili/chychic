@@ -178,6 +178,12 @@ static void on_lift_command(uint8_t cmd, float counts_per_mm, uint16_t mm)
     }
 }
 
+/** 处理循迹前进速度设置。speed_mm_s 为毫米/秒，越界由 app_line_follow 忽略。 */
+static void on_lf_speed(float speed_mm_s)
+{
+    app_line_follow_set_speed(speed_mm_s);
+}
+
 /** 执行以文本结束符收齐的 line，返回命令是否有效。 */
 static bool on_text_command(char *line)
 {
@@ -387,6 +393,7 @@ void app_comm_init(UART_HandleTypeDef *huart)
         .on_mode = on_mode,
         .on_estop = on_estop,
         .on_lift_command = on_lift_command,
+        .on_lf_speed = on_lf_speed,
     };
     proto_init(&s_proto, &callbacks);
 

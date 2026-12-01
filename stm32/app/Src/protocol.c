@@ -146,6 +146,14 @@ static void dispatch_frame(proto_t *p)
             p->cb.on_lift_command(p->cmd, get_f32(p->payload), get_u16(&p->payload[4]));
         }
         break;
+    case CMD_LF_SPEED:
+        if (p->len != 4u) {
+            return;
+        }
+        if (p->cb.on_lf_speed != NULL) {
+            p->cb.on_lf_speed(get_f32(p->payload));
+        }
+        break;
     default:
         return;
     }

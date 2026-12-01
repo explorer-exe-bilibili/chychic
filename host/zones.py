@@ -86,7 +86,8 @@ class ZoneParams:
     c_place_time: float = 1.0  # 倒车多久把物料留下
 
     # ---- D 区：陡弯 ----
-    d_v_cruise: float = 0.22
+    #: D 区的循迹速度（m/s），比直道慢。会通过 CMD_LF_SPEED 下发给循迹模块。
+    d_v_cruise: float = 0.10
 
     # ---- 通用 ----
     max_time: float = 45.0  # 单区最长运行时间，到点强制结束
@@ -109,6 +110,8 @@ class Zone:
         self.done = False
         self._phase_t = 0.0
         self._count = 0
+        #: 本区希望的循迹前进速度（mm/s），None 表示沿用全局默认。
+        self.track_speed: float | None = None
 
     # -- 工具 ----------------------------------------------------------
     def _set_phase(self, phase: str) -> None:
@@ -463,8 +466,8 @@ class ZoneC(Zone):
 class ZoneD(Zone):
     """D 区：两段平行陡弯，挑一条走到底。
 
-    线路本身交给循迹控制器，这里只把巡航速度压低、把转向调猛，
-    让它在陡弯上不至于冲出去。
+    陡弯要慢，所以这里不沿用全局循迹速度，而是通过 CMD_LF_SPEED 把
+    下位机的循迹速度压到 d_v_cruise。车还是循迹模块在开，不是上位机。
     """
 
     name = "d"
@@ -473,19 +476,17 @@ class ZoneD(Zone):
     def __init__(self, follower, params=None, duration: float = 25.0) -> None:
         super().__init__(follower, params)
         self.duration = duration
-        self.d_v = self.p.d_v_cruise
+        self.track_speed = self.p.d_v_cruise * 1000.0  # 转成 mm/s
 
     def step(self, ctx: Ctx) -> Cmd:
         if (timeout := self._finish_if_timeout(ctx)) is not None:
             return timeout
         self._phase_t += ctx.dt
         self.phase = "track"
-        self.note = f"陡弯 {ctx.t:.1f}s"
+        self.note = f"陡弯（循迹 {self.track_speed:.0f}mm/s）{ctx.t:.1f}s"
         if ctx.t >= self.duration:
             return Cmd(0.0, 0.0, done=True, note="D 区跑完", mode="stop")
-        # D 区故意不走循迹模块：陡弯要压低速度，而循迹模块的巡航速度
-        # 没有协议接口可以改，只能上位机接管。
-        return Cmd(self.d_v, 0.0, note=self.note)
+        return Cmd(mode="track", note=self.note)
 
 
 # ---------------------------------------------------------------- 工具函数

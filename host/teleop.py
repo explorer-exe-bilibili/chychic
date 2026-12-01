@@ -465,6 +465,7 @@ class Handler(BaseHTTPRequestHandler):
     max_w = 1.5
     lift_cpm = 0.0
     lift_max = 0
+    lf_speed = 200.0
     task_text = ""
     follower: LineFollower | None = None
     zone_params: zones.ZoneParams | None = None
@@ -704,6 +705,7 @@ def main() -> int:
     ap.add_argument("--w-max", type=float, default=1.50, help="角速度上限 rad/s")
     ap.add_argument("--lift-cpm", type=float, default=0.0, help="升降标定值 counts/mm，0 表示还没标")
     ap.add_argument("--lift-max", type=int, default=0, help="升降软件行程上限 mm，0 表示还没标")
+    ap.add_argument("--lf-speed", type=float, default=120.0, help="循迹模块前进速度 mm/s，默认与固件一致")
     ap.add_argument("--camera", default="", help="相机：0 / MJPEG URL；不给就不开视觉，只跑遥控")
     args = ap.parse_args()
 
@@ -717,6 +719,7 @@ def main() -> int:
     Handler.max_w = args.w_max
     Handler.lift_cpm = args.lift_cpm
     Handler.lift_max = args.lift_max
+    Handler.lf_speed = args.lf_speed
     Handler.follower = follower
     Handler.zone_params = zones.ZoneParams()
     Handler.mcu = mcu
@@ -750,6 +753,7 @@ def main() -> int:
 
     last_print = time.monotonic()
     t_loop = time.monotonic()
+    last_lf_speed: float | None = None
     errors = 0
     while True:
         try:
@@ -798,6 +802,10 @@ def main() -> int:
                     mcu.lift_move(int(lower_mm))
                 # 跟踪段交给下位机的循迹模块，只有动作段才由上位机接管
                 if cmd.mode == "track":
+                    want = zone.track_speed if zone.track_speed is not None else Handler.lf_speed
+                    if want and want != last_lf_speed:
+                        mcu.set_lf_speed(float(want))
+                        last_lf_speed = want
                     mcu.start_line_follow()
                 elif cmd.mode == "stop":
                     mcu.stop()

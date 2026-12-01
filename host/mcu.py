@@ -106,6 +106,11 @@ class MCU:
     def lift_config(self, counts_per_mm: float, max_height_mm: int) -> None:
         self.link.send_raw(lambda s: p.encode_lift_config(counts_per_mm, max_height_mm, s))
 
+    # -- 循迹模块 -----------------------------------------------------
+    def set_lf_speed(self, speed_mm_s: float) -> None:
+        """改下位机循迹模块的前进速度（mm/s）。越界由固件忽略。"""
+        self.link.send_raw(lambda s: p.encode_lf_speed(speed_mm_s, s))
+
     # -- 查询 ---------------------------------------------------------
     @property
     def lf_state(self) -> int:

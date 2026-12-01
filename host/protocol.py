@@ -26,6 +26,7 @@ CMD_LIFT_SET_ZERO = 0x14  # 空，当前位置设为零点
 CMD_LIFT_MOVE = 0x15      # <uint16 target_mm>
 CMD_LIFT_STOP = 0x16      # 空
 CMD_LIFT_CONFIG = 0x17    # <float32 counts_per_mm, uint16 max_height_mm>
+CMD_LF_SPEED = 0x18       # <float32 forward_mm_s>，运行中改循迹前进速度
 
 # --- 下位机 -> 上位机 -------------------------------------------------------
 FB_STATE = 0x80
@@ -159,6 +160,11 @@ def encode_lift_move(target_mm: int, seq: int = 0) -> bytes:
 
 def encode_lift_stop(seq: int = 0) -> bytes:
     return encode(CMD_LIFT_STOP, b"", seq)
+
+
+def encode_lf_speed(speed_mm_s: float, seq: int = 0) -> bytes:
+    """改下位机循迹模块的前进速度。单位 mm/s，越界由固件忽略。"""
+    return encode(CMD_LF_SPEED, struct.pack(">f", float(speed_mm_s)), seq)
 
 
 #: 升降状态，对应 MCU 的 lift_state_t

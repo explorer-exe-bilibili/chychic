@@ -29,6 +29,7 @@
 #define CMD_LIFT_MOVE 0x15u     /* <uint16 target_mm> */
 #define CMD_LIFT_STOP 0x16u     /* 空，停止升降 */
 #define CMD_LIFT_CONFIG 0x17u   /* <float32 counts_per_mm, uint16 max_height_mm> */
+#define CMD_LF_SPEED 0x18u      /* <float32 forward_mm_s>，运行中改循迹前进速度 */
 
 /* 下位机 -> 上位机 */
 #define FB_STATE 0x80u /* 36 字节状态 */
@@ -66,6 +67,8 @@ typedef struct {
     void (*on_estop)(void);
     /** cmd 为升降指令；counts_per_mm 仅供 CONFIG 使用，mm 为行程上限或目标高度。 */
     void (*on_lift_command)(uint8_t cmd, float counts_per_mm, uint16_t mm);
+    /** on_lf_speed：收到循迹速度设置，speed_mm_s 为毫米/秒。 */
+    void (*on_lf_speed)(float speed_mm_s);
 } proto_cb_t;
 
 /** proto_state_t：逐字节解析器的当前状态。 */
