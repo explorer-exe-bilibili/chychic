@@ -123,6 +123,19 @@ def _vision_worker(cam, line_det, block_det, ring_det, stop_evt: threading.Event
         time.sleep(0.005)
 
 
+def _vision_payload() -> dict:
+    """视觉线程的摘要，网页上显示一行就够。"""
+    snap = _vision_snapshot()
+    return {
+        "line": None if snap["line"] is None else round(snap["line"], 3),
+        "conf": round(snap["conf"], 2),
+        "blocks": len(snap["blocks"]),
+        "rings": len(snap["rings"]),
+        "age": round(snap["age"], 2),
+        "err": snap["err"],
+    }
+
+
 def _run_payload() -> dict:
     with _run_lock:
         return {
@@ -205,6 +218,7 @@ PAGE = r"""<!DOCTYPE html>
   .zbtn.on{background:#1f5f2a;border-color:#3a8f4a;color:#dff}
   #rstate{color:#888;font-size:14px;margin-left:8px}
   #rmsg{font-size:13px;color:#8fd18f;margin-top:6px;min-height:16px}
+  #rvis{font-size:12px;color:#7f9f8f;margin-top:4px;font-variant-numeric:tabular-nums}
   .lrow{display:flex;gap:8px;margin-top:8px;align-items:center}
   .lrow input{flex:1;min-width:0;background:#111;color:#ddd;border:1px solid #444;
               border-radius:6px;padding:8px;font-size:15px}
@@ -254,6 +268,7 @@ PAGE = r"""<!DOCTYPE html>
       <button id="rstop">停止</button>
     </div>
     <div id="rmsg"></div>
+    <div id="rvis">视觉 未启动</div>
   </details>
 <script>
 const pad=document.getElementById('pad'),knob=document.getElementById('knob'),
@@ -369,6 +384,7 @@ document.getElementById('rstop').onclick=async()=>{
 function showRun(r){
   if(!r) return;
   if(r.active){
+    markZone(r.zone);   // 刷新页面或从别处启动时，高亮也要跟得上
     rstate.textContent='运行中 '+r.zone+' '+r.t.toFixed(1)+'s';
     rstate.className='ok';
     rmsg.textContent=r.note||'';
@@ -377,6 +393,20 @@ function showRun(r){
     rstate.className=r.done?'ok':'';
     if(r.note) rmsg.textContent=r.note;
   }
+}
+
+const rvis=document.getElementById('rvis');
+function showVision(v){
+  if(!v){rvis.textContent='视觉 未启动';return;}
+  if(v.age>3){
+    rvis.textContent='视觉 无画面'+(v.err?(' · '+v.err):'');
+    rvis.className='bad';
+    return;
+  }
+  rvis.className='';
+  const line=(v.line===null||v.line===undefined)?'—':(v.line>=0?'+':'')+v.line.toFixed(2);
+  rvis.textContent='视觉 线 '+line+' (置信 '+v.conf.toFixed(2)+')  块 '+v.blocks+'  环 '+v.rings
+                   +'  '+(v.age*1000|0)+'ms';
 }
 
 const hzEl=document.getElementById('hz');
@@ -413,6 +443,7 @@ async function send(){
     if(!s.ok){linkEl.textContent='下位机无响应';linkEl.className='bad';}
     showLift(s.lift);
     showRun(s.run);
+    showVision(s.vision);
   }catch(e){linkEl.textContent='断连';linkEl.className='bad';}
 }
 setInterval(send,50);
@@ -462,7 +493,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/state":
             st = self.mcu.state if self.mcu else None
-            snap = _vision_snapshot()
             data = {
                 "online": bool(self.mcu and self.mcu.is_online()),
                 "mode": st.mode if st else -1,
@@ -472,14 +502,7 @@ class Handler(BaseHTTPRequestHandler):
                 "error": _state.get("error", ""),
                 "lift": _lift_payload(self.mcu),
                 "run": _run_payload(),
-                "vision": {
-                    "line": None if snap["line"] is None else round(snap["line"], 3),
-                    "conf": round(snap["conf"], 2),
-                    "blocks": len(snap["blocks"]),
-                    "rings": len(snap["rings"]),
-                    "age": round(snap["age"], 2),
-                    "err": snap["err"],
-                },
+                "vision": _vision_payload(),
             }
             self._send(200, json.dumps(data).encode(), "application/json")
         else:
@@ -662,6 +685,7 @@ class Handler(BaseHTTPRequestHandler):
                         "error": _state.get("error", ""),
                         "lift": _lift_payload(self.mcu),
                         "run": _run_payload(),
+                        "vision": _vision_payload(),
                     }
                 ).encode(),
                 "application/json",
