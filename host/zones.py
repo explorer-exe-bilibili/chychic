@@ -39,12 +39,22 @@ class Ctx:
 
 @dataclass
 class Cmd:
-    """一拍的速度指令。"""
+    """一拍的控制指令。
+
+    mode 决定这一拍由谁开车：
+
+        "track"   交给下位机的循迹模块（MODE_LINE_FOLLOW），v/w 不看。
+                  实车上五路红外循迹跑得很好，纯跟踪段一律走这条。
+        "manual"  上位机接管（MODE_MANUAL），按 v/w 走。A 区推块、B/C 区
+                  对准这类动作必须自己算，循迹模块帮不上忙。
+        "stop"    停车（MODE_IDLE）。
+    """
 
     v: float = 0.0
     w: float = 0.0
     done: bool = False
     note: str = ""
+    mode: str = "manual"
 
 
 @dataclass
@@ -124,7 +134,7 @@ class Zone:
     def _finish_if_timeout(self, ctx: Ctx) -> Cmd | None:
         if ctx.t > self.p.max_time:
             self.note = f"{self.title}超时 {self.p.max_time:.0f}s，结束"
-            return Cmd(0.0, 0.0, done=True, note=self.note)
+            return Cmd(0.0, 0.0, done=True, note=self.note, mode="stop")
         return None
 
 
@@ -145,12 +155,11 @@ class ZoneLine(Zone):
         if (timeout := self._finish_if_timeout(ctx)) is not None:
             return timeout
         self._phase_t += ctx.dt
-        out = self._track(ctx)
-        self.phase = out.source
-        self.note = f"循迹 {out.source} err={out.error:+.2f}"
+        self.phase = "track"
+        self.note = f"循迹模块开环行驶 {ctx.t:.1f}s"
         if ctx.t >= self.duration:
-            return Cmd(0.0, 0.0, done=True, note="基础段跑完")
-        return Cmd(out.v, out.w, note=self.note)
+            return Cmd(0.0, 0.0, done=True, note="基础段跑完", mode="stop")
+        return Cmd(mode="track", note=self.note)
 
 
 # ---------------------------------------------------------------- A 区
@@ -206,12 +215,11 @@ class ZoneA(Zone):
 
     # -- 各相位 --------------------------------------------------------
     def _phase_track(self, ctx: Ctx) -> Cmd:
-        out = self._track(ctx)
-        self.note = f"循迹 {out.source} 已推 {self.pushed}/2"
+        self.note = f"循迹模块行驶 已推 {self.pushed}/2"
         if self.pushed >= 2:
-            return Cmd(0.0, 0.0, done=True, note="两个方块都推完")
+            return Cmd(0.0, 0.0, done=True, note="两个方块都推完", mode="stop")
         if self._cooldown > 0.0:
-            return Cmd(out.v, out.w, note=self.note)
+            return Cmd(mode="track", note=self.note)
 
         block = self._pick_block(ctx)
         if block is not None:
@@ -219,7 +227,8 @@ class ZoneA(Zone):
             self._turn = self.TURN_SIGN[self.PUSH_TO[block.color]]
             self._set_phase("approach")
             self.note = f"发现{self.PUSH_TO[block.color]}推块"
-        return Cmd(out.v, out.w, note=self.note)
+            return Cmd(mode="manual", note=self.note)
+        return Cmd(mode="track", note=self.note)
 
     def _phase_approach(self, ctx: Ctx) -> Cmd:
         block = self._pick_block(ctx, prefer=self._target_color)
@@ -332,12 +341,12 @@ class ZoneB(Zone):
         return Cmd(0.0, 0.0, note=f"未知相位 {self.phase}")
 
     def _phase_seek(self, ctx: Ctx, target: str) -> Cmd:
-        out = self._track(ctx)
-        self.note = f"找{target}（第 {self.index + 1}/{len(self.order)} 个）"
+        self.note = f"循迹找{target}（第 {self.index + 1}/{len(self.order)} 个）"
         block = _find_color(ctx.blocks, target)
         if block is not None and block.bottom() / max(1, ctx.frame_h) > 0.45:
             self._set_phase("align")
-        return Cmd(min(out.v, self.p.b_seek_v), out.w, note=self.note)
+            return Cmd(mode="manual", note=f"看到{target}，开始对准")
+        return Cmd(mode="track", note=self.note)
 
     def _phase_align(self, ctx: Ctx, target: str) -> Cmd:
         block = _find_color(ctx.blocks, target)
@@ -421,8 +430,7 @@ class ZoneC(Zone):
         return Cmd(0.0, 0.0, note=f"未知相位 {self.phase}")
 
     def _phase_seek(self, ctx: Ctx, number: int) -> Cmd:
-        out = self._track(ctx)
-        self.note = f"找 {number} 号环（第 {self.index + 1}/{len(self.targets)} 个）"
+        self.note = f"循迹找 {number} 号环（第 {self.index + 1}/{len(self.targets)} 个）"
         ring = _find_ring(ctx.rings, number)
         if ring is not None:
             offset = ring.offset(ctx.frame_w)
@@ -431,7 +439,7 @@ class ZoneC(Zone):
                 self._set_phase("place")
                 return Cmd(0.0, 0.0, note=f"{number} 号环已对准，开始放")
             return Cmd(self.p.c_reverse_v, self._steer(offset, 0.7, 0.9), note=self.note)
-        return Cmd(min(out.v, 0.12), out.w, note=self.note)
+        return Cmd(mode="track", note=self.note)
 
     def _phase_place(self, ctx: Ctx, number: int) -> Cmd:
         self.note = f"放 {number} 号环 {self._phase_t:.1f}s"
@@ -465,23 +473,19 @@ class ZoneD(Zone):
     def __init__(self, follower, params=None, duration: float = 25.0) -> None:
         super().__init__(follower, params)
         self.duration = duration
-        self._saved_cruise = None
+        self.d_v = self.p.d_v_cruise
 
     def step(self, ctx: Ctx) -> Cmd:
         if (timeout := self._finish_if_timeout(ctx)) is not None:
             return timeout
-        if self._saved_cruise is None:
-            self._saved_cruise = self.follower.cfg.v_cruise
-            self.follower.cfg.v_cruise = self.p.d_v_cruise
-
         self._phase_t += ctx.dt
-        out = self._track(ctx)
-        self.phase = out.source
-        self.note = f"陡弯 {out.source} v={out.v:.2f}"
+        self.phase = "track"
+        self.note = f"陡弯 {ctx.t:.1f}s"
         if ctx.t >= self.duration:
-            self.follower.cfg.v_cruise = self._saved_cruise
-            return Cmd(0.0, 0.0, done=True, note="D 区跑完")
-        return Cmd(out.v, out.w, note=self.note)
+            return Cmd(0.0, 0.0, done=True, note="D 区跑完", mode="stop")
+        # D 区故意不走循迹模块：陡弯要压低速度，而循迹模块的巡航速度
+        # 没有协议接口可以改，只能上位机接管。
+        return Cmd(self.d_v, 0.0, note=self.note)
 
 
 # ---------------------------------------------------------------- 工具函数

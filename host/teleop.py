@@ -796,7 +796,13 @@ def main() -> int:
                 lower_mm = getattr(zone, "lower_request", lambda: None)()
                 if lower_mm is not None:
                     mcu.lift_move(int(lower_mm))
-                mcu.manual(cmd.v, cmd.w)
+                # 跟踪段交给下位机的循迹模块，只有动作段才由上位机接管
+                if cmd.mode == "track":
+                    mcu.start_line_follow()
+                elif cmd.mode == "stop":
+                    mcu.stop()
+                else:
+                    mcu.manual(cmd.v, cmd.w)
                 with _run_lock:
                     _run["note"] = cmd.note
                 if cmd.done:

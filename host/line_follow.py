@@ -31,7 +31,10 @@ class LineConfig:
     lost_speed_scale: float = 0.45  # 丢线时降到这个比例，慢慢找
     accel_max: float = 1.20       # m/s^2，输出限速
     turn_slow_gain: float = 0.55  # 转向越大越减速
-    use_vision: bool = True
+    #: 默认**不用视觉循迹**：实车上循迹模块（五路红外）跑得很好，
+    #: 视觉只在 A/B/C 区认物块和圆环，不参与循迹。
+    #: 想回到视觉融合时把它打开，两侧的权重 vision_gain/ir_gain 才有意义。
+    use_vision: bool = False
 
 
 @dataclass
