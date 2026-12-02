@@ -93,6 +93,10 @@ class ZoneParams:
     b_grab_v: float = 0.06  # 进叉速度。必须慢，快了会把物料顶倒
     b_grab_time: float = 1.8  # 顶着往前开多久
     b_lift_mm: int = 40  # 抓起后抬到的高度
+    #: 已经贴得很近却没对准时，先退回来重新对。在 5cm 距离上一边蠕行一边
+    #: 转向，车身一转横向就扫过去，很容易把物料蹭倒——退开重新对才安全。
+    b_backoff_v: float = 0.08
+    b_backoff_time: float = 0.8
 
     # ---- C 区：放置 ----
     c_align_tol: float = 0.06
@@ -380,6 +384,8 @@ class ZoneB(Zone):
             return self._phase_turn(ctx)
         if self.phase == "align":
             return self._phase_align(ctx, target)
+        if self.phase == "backoff":
+            return self._phase_backoff(ctx, target)
         if self.phase == "grab":
             return self._phase_grab(ctx, target)
         if self.phase == "lift":
@@ -414,9 +420,22 @@ class ZoneB(Zone):
         if abs(offset) <= self.p.b_align_tol and width_frac >= self.p.b_contact_width:
             self._set_phase("grab")
             return Cmd(self.p.b_grab_v, 0.0, note=f"对准了（{offset:+.2f}），进叉")
-        # 没对准就原地慢慢修，不要边冲边修
-        v = self.p.b_seek_v if width_frac < self.p.b_contact_width else 0.03
-        return Cmd(v, self._steer(offset, self.p.b_align_k, 0.8), note=self.note)
+
+        if width_frac >= self.p.b_contact_width and abs(offset) > self.p.b_align_tol:
+            # 已经贴得很近还是偏的：退开重新对，别在物料旁边蹭
+            self._set_phase("backoff")
+            return Cmd(-self.p.b_backoff_v, 0.0, note="太近了还没对准，先退")
+
+        # 还远：边走边瞄，横向误差会随前进距离收敛
+        return Cmd(self.p.b_seek_v, self._steer(offset, self.p.b_align_k, 0.8), note=self.note)
+
+    def _phase_backoff(self, ctx: Ctx, target: str) -> Cmd:
+        """退后重新对准。"""
+        self.note = f"退后重新对准 {self._phase_t:.1f}/{self.p.b_backoff_time:.1f}s"
+        if self._phase_t >= self.p.b_backoff_time:
+            self._set_phase("align")
+            return Cmd(0.0, 0.0, note="退够了，重新对准")
+        return Cmd(-self.p.b_backoff_v, 0.0, note=self.note)
 
     def _phase_grab(self, ctx: Ctx, target: str) -> Cmd:
         self.note = f"铲{target} {self._phase_t:.1f}s"
