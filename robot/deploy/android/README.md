@@ -1,5 +1,41 @@
 # 用 chroot 跑上位机（不用 Termux）
 
+## 一键部署（日常改完代码就这一条）
+
+```powershell
+cd robot\deploy\android
+.\deploy.ps1                  # 推代码 + 自检，用上次记住的 IP
+.\deploy.ps1 -Start           # 推完顺便重启网页遥控
+.\deploy.ps1 -Stop            # 只停遥控
+.\deploy.ps1 -Rollback        # 自检挂了或者跑飞了，回滚上一版
+.\deploy.ps1 -Ip 10.x.x.x     # 第一次用，指定手机 IP
+```
+
+它做的事和下面手动敲的完全一样，只是把顺序固定了：
+
+1. 连设备（无线连接掉线会自动重试 3 次）
+2. 推到 `/data/local/tmp/hostnew`，顺手清掉 `__pycache__`
+3. 旧的改名 `host.old` 当回滚点，新的换到 `/opt/robot/host`
+4. 在 chroot 里跑 `tools/selfcheck.py`，**失败自动回滚**
+5. `-Start` 时启动 teleop，等端口真的起来才报成功，起不来会打日志末尾
+
+自检会打印每个模块的导入情况、协议常量、以及 cv2/numpy/pyserial 的版本，
+一眼能看出是"代码没推上去"还是"依赖丢了"。
+
+手机 IP 会记在 `.last_ip`（已 gitignore），下次不用再写。
+
+### 常用参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-Port` | `socket://127.0.0.1:9000` | 蓝牙桥。走 USB CH340 时改成 `android` |
+| `-Camera` | `http://127.0.0.1:8080/video` | 传空字符串 `""` 就不开视觉 |
+| `-LiftCpm` | 空 | 升降标定值，给了才传 `--lift-cpm` |
+| `-LiftMax` | 70 | 升降行程上限 mm |
+| `-LfSpeed` | 120 | 循迹模块前进速度 mm/s |
+| `-HttpPort` | 8000 | 网页端口 |
+| `-NoVerify` | 关 | 跳过自检（不建议） |
+
 ## 为什么不用 Termux
 
 Termux 本质也是"用户态 Linux"，只是打包成 App。既然已经有 root，直接 chroot
