@@ -29,12 +29,33 @@ cd robot\deploy\android
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `-Port` | `socket://127.0.0.1:9000` | 蓝牙桥。走 USB CH340 时改成 `android` |
-| `-Camera` | `http://127.0.0.1:8080/video` | 传空字符串 `""` 就不开视觉 |
+| `-Camera` | `uvc` | USB 摄像头走 libuvc。填 `""` 关视觉，填 `0` 用本机 V4L2，也可填 MJPEG URL |
 | `-LiftCpm` | 空 | 升降标定值，给了才传 `--lift-cpm` |
 | `-LiftMax` | 70 | 升降行程上限 mm |
 | `-LfSpeed` | 120 | 循迹模块前进速度 mm/s |
 | `-HttpPort` | 8000 | 网页端口 |
 | `-NoVerify` | 关 | 跳过自检（不建议） |
+
+## USB 摄像头（`-Camera uvc`）
+
+这台手机的内核没编 `uvcvideo`，Camera2 也没开外接相机，所以走内核和 HAL
+都读不到 USB 摄像头。但 UVC 协议本身不依赖内核——我们用 **libuvc** 在用户态
+直接和摄像头说话，和 AUSBC 是同一套原理。
+
+```bash
+# chroot 里装一次
+apt install -y libuvc-dev
+```
+
+然后 `.\deploy.ps1 -Start` 就会带上 `--camera uvc`。两点注意：
+
+- **AUSBC 之类的相机 App 要先关掉**，USB 设备同一时刻只能被一个进程占用，
+  否则启动时报 `UVC_ERROR_BUSY`
+- 摄像头的等时端点 pyusb 做不了（pyusb 只支持 bulk/interrupt），所以这里
+  必须用 libuvc，不能照搬 CH340 那套写法
+
+换摄像头改 `host/vision/uvc.py` 里的 `DEFAULT_VID/DEFAULT_PID`，
+或者启动时看报错信息里打印的 id。
 
 ## 为什么不用 Termux
 

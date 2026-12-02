@@ -13,7 +13,8 @@
 .EXAMPLE
     .\deploy.ps1                     # 用上次的 IP 推代码
     .\deploy.ps1 -Ip 10.71.75.207    # 指定 IP
-    .\deploy.ps1 -Start              # 推完并重启网页遥控
+    .\deploy.ps1 -Start              # 推完并重启网页遥控（默认开 USB 摄像头）
+    .\deploy.ps1 -Start -Camera ""   # 只遥控，不开视觉
     .\deploy.ps1 -Stop               # 只停遥控，不推代码
     .\deploy.ps1 -Rollback           # 回滚到上次的 host.old
 #>
@@ -25,7 +26,7 @@ param(
     [switch]$Rollback,
     [switch]$NoVerify,
     [string]$Port = "socket://127.0.0.1:9000",
-    [string]$Camera = "http://127.0.0.1:8080/video",
+    [string]$Camera = "uvc",
     [string]$LiftCpm = "",
     [int]$LiftMax = 70,
     [double]$LfSpeed = 120.0,

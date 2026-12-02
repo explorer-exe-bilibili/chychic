@@ -706,7 +706,11 @@ def main() -> int:
     ap.add_argument("--lift-cpm", type=float, default=0.0, help="升降标定值 counts/mm，0 表示还没标")
     ap.add_argument("--lift-max", type=int, default=0, help="升降软件行程上限 mm，0 表示还没标")
     ap.add_argument("--lf-speed", type=float, default=120.0, help="循迹模块前进速度 mm/s，默认与固件一致")
-    ap.add_argument("--camera", default="", help="相机：0 / MJPEG URL；不给就不开视觉，只跑遥控")
+    ap.add_argument(
+        "--camera",
+        default="",
+        help="相机：uvc（USB 摄像头走 libuvc）/ 0（本机 V4L2）/ MJPEG URL；不给就不开视觉",
+    )
     args = ap.parse_args()
 
     params.load_override()
@@ -732,7 +736,15 @@ def main() -> int:
             from vision import BlockDetector, Camera, LineDetector
             from vision.rings import RingDetector
 
-            cam = Camera(int(args.camera) if args.camera.isdigit() else args.camera)
+            # uvc = USB 摄像头走 libuvc；数字 = 本机 V4L2；其它当 URL 处理
+            if args.camera.lower() in ("uvc", "usb"):
+                from vision.uvc import UvcCamera
+
+                cam = UvcCamera()
+            elif args.camera.isdigit():
+                cam = Camera(int(args.camera))
+            else:
+                cam = Camera(args.camera)
             threading.Thread(
                 target=_vision_worker,
                 args=(cam, LineDetector(), BlockDetector(), RingDetector(), vision_stop),
