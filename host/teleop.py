@@ -245,6 +245,14 @@ PAGE = r"""<!DOCTYPE html>
   #knob{position:absolute;width:22%;aspect-ratio:1;border-radius:50%;
         background:#3a7bd5;left:39%;top:39%;transition:background .15s}
   #readout{margin-top:2vh;font-size:15px;color:#888;font-variant-numeric:tabular-nums}
+  #modebar{display:flex;gap:10px;margin-top:1.2vh}
+  .mbtn{padding:7px 16px;font-size:14px}
+  .mbtn.on{background:#1f5f2a;border-color:#3a8f4a;color:#dff}
+  #dpad{display:none;grid-template-columns:repeat(3,72px);grid-template-rows:repeat(3,72px);
+        gap:8px;margin-top:2vh;touch-action:none}
+  #dpad button{width:72px;height:72px;border-radius:12px;font-size:26px;padding:0;
+               background:#1b1b1b;border:1px solid #444;color:#ccc;touch-action:none}
+  #dpad button:active{background:#2a4a6a;border-color:#4a8fd0}
   #hz{font-size:13px;color:#666;margin-top:6px;font-variant-numeric:tabular-nums}
   #row{display:flex;gap:12px;margin-top:2vh;align-items:center}
   button{background:#222;color:#ddd;border:1px solid #444;border-radius:8px;
@@ -286,6 +294,15 @@ PAGE = r"""<!DOCTYPE html>
     <img id="cam" src="/video" alt="camera">
   </details>
   <div id="pad"><div id="knob"></div></div>
+  <div id="dpad">
+    <span></span><button data-dir="up">▲</button><span></span>
+    <button data-dir="left">◀</button><span></span><button data-dir="right">▶</button>
+    <span></span><button data-dir="down">▼</button><span></span>
+  </div>
+  <div id="modebar">
+    <button id="m-knob" class="mbtn on">圆盘</button>
+    <button id="m-dpad" class="mbtn">十字</button>
+  </div>
   <div id="readout">拖动摇杆，或用 W A S D / 方向键</div>
   <div id="hz">上报 0.0 Hz</div>
   <div id="row">
@@ -382,6 +399,46 @@ document.getElementById('stop').onclick=()=>{
   dead=true;v=0;w=0;center();
   fetch('/estop',{method:'POST'});
 };
+
+// ---- 圆盘 / 十字 切换 --------------------------------------------------
+// 十字模式下 v 和 w 互斥：要么只直行（w=0），要么只原地转（v=0）。
+// 模拟摇杆很难把 w 精确压到 0，走不直；十字直接给满幅单轴，正好是
+// 「只走直线」「只转弯」这两个最常用的动作。
+const padEl=document.getElementById('pad'), dpadEl=document.getElementById('dpad');
+const btnKnob=document.getElementById('m-knob'), btnDpad=document.getElementById('m-dpad');
+let ctrlMode='knob';
+
+function setCtrlMode(m){
+  ctrlMode=m;
+  v=0; w=0; dead=false;
+  padEl.style.display = (m==='knob') ? 'block' : 'none';
+  dpadEl.style.display = (m==='dpad') ? 'grid' : 'none';
+  btnKnob.classList.toggle('on', m==='knob');
+  btnDpad.classList.toggle('on', m==='dpad');
+  if(m==='knob'){ setKnob(0,0); out.textContent='拖动摇杆，或用 W A S D'; }
+  else { out.textContent='按方向键：▲▼ 直行，◀▶ 原地转'; }
+}
+btnKnob.onclick=()=>setCtrlMode('knob');
+btnDpad.onclick=()=>setCtrlMode('dpad');
+
+function dirToVW(d){
+  if(d==='up')    return [ MAXV, 0];
+  if(d==='down')  return [-MAXV, 0];
+  if(d==='left')  return [0,  MAXW];   // w>0 左转
+  if(d==='right') return [0, -MAXW];
+  return [0,0];
+}
+document.querySelectorAll('[data-dir]').forEach(b=>{
+  const d=b.dataset.dir;
+  const press=e=>{ e.preventDefault(); const [v2,w2]=dirToVW(d); v=v2; w=w2; dead=false;
+                   out.textContent='▲▼ 直行 ◀▶ 转弯：'+d; };
+  const release=e=>{ v=0; w=0; out.textContent='已停'; };
+  b.addEventListener('pointerdown',press);
+  ['pointerup','pointercancel','pointerleave'].forEach(k=>b.addEventListener(k,release));
+});
+
+// 键盘在两种模式下都可用
+document.addEventListener('keyup',()=>{ if(ctrlMode==='dpad'){v=0;w=0;} });
 
 // ---- 升降台 --------------------------------------------------------------
 const lstate=document.getElementById('lstate'), lmsg=document.getElementById('lmsg'),
