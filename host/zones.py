@@ -77,6 +77,11 @@ class ZoneParams:
     a_settle: float = 0.35  # 回正后要稳定这么久才算回到线上
     a_cooldown: float = 1.2  # 推完这段时间内不认新方块，防止反复触发
 
+    # ---- B/C 区共用：左转正对托盘 ----
+    #: 原地左转的角速度（rad/s）和持续时间。没 IMU，靠标定：转 90° 用多久。
+    turn_w: float = 0.9
+    turn_time: float = 1.75  # 0.9 * 1.75 ≈ 1.57 rad ≈ 90°
+
     # ---- B 区：抓取 ----
     b_seek_v: float = 0.12
     #: 物料宽度占画面宽度的比例。和 A 区一样，远近必须用宽度判断——
@@ -149,6 +154,23 @@ class Zone:
             self.note = f"{self.title}超时 {self.p.max_time:.0f}s，结束"
             return Cmd(0.0, 0.0, done=True, note=self.note, mode="stop")
         return None
+
+    # -- B/C 区共用：原地左转正对托盘 ------------------------------------
+    def _phase_turn(self, ctx: Ctx) -> Cmd:
+        """原地左转固定角度，让托盘上的三个位置横着排在车头前面。
+
+        为什么原地转：差速车转弯时前进会画弧，弧的半径不确定，转完车头
+        对得不准。原地转（v=0）只有航向变化，标定一个时间就够。
+
+        为什么必须转：沿黑线走的时候三个位置排成一列在左侧，不转就永远
+        只有一个位置能对上叉子。转 90 度之后三个位置横着排开，正好对上
+        叉子上三个 150mm 的缺口——「对准一个就都对准了」。
+        """
+        self.note = f"左转对准托盘 {self._phase_t:.1f}/{self.p.turn_time:.1f}s"
+        if self._phase_t >= self.p.turn_time:
+            self._set_phase("align")
+            return Cmd(0.0, 0.0, note="转完了，开始对准")
+        return Cmd(0.0, self.p.turn_w, note=self.note)
 
 
 # ---------------------------------------------------------------- 基础任务
@@ -349,13 +371,13 @@ class ZoneB(Zone):
             self._set_phase("seek")
             self._lift_sent = False
 
-        if self.index >= len(self.order):
-            return Cmd(0.0, 0.0, done=True, note=f"抓完 {len(self.order)} 个")
-
-        target = self.order[self.index]
+        # 一次转完、一次对准、一次铲三个：叉子三个缺口正好对应托盘三个位置
+        target = self.order[0] if self.order else ""
 
         if self.phase == "seek":
             return self._phase_seek(ctx, target)
+        if self.phase == "turn":
+            return self._phase_turn(ctx)
         if self.phase == "align":
             return self._phase_align(ctx, target)
         if self.phase == "grab":
@@ -370,8 +392,8 @@ class ZoneB(Zone):
         if block is not None:
             width_frac = block.width / max(1, ctx.frame_w)
             if width_frac >= self.p.b_min_width:
-                self._set_phase("align")
-                return Cmd(mode="manual", note=f"看到{target}（宽 {width_frac:.2f}），开始对准")
+                self._set_phase("turn")
+                return Cmd(0.0, self.p.turn_w, note=f"看到{target}（宽 {width_frac:.2f}），左转")
         return Cmd(mode="track", note=self.note)
 
     def _phase_align(self, ctx: Ctx, target: str) -> Cmd:
@@ -405,15 +427,12 @@ class ZoneB(Zone):
         return Cmd(self.p.b_grab_v, 0.0, note=self.note)
 
     def _phase_lift(self, ctx: Ctx, target: str) -> Cmd:
-        """抬升由 webui 真正下发指令，这里只负责推进相位。"""
+        """抬起来就结束：三个物料是一次铲上来的，不用再回去找下一个。"""
         self._lift_sent = True
-        lift = ctx.lift
-        state = getattr(lift, "state", None)
-        self.note = f"抬{target}"
-        # LIFT_AT_TARGET == 3，或者拿不到反馈就按时间放行
+        state = getattr(ctx.lift, "state", None)
+        self.note = f"抬{target}（三个一起）"
         if state == 3 or self._phase_t > 2.5:
-            self.index += 1
-            self._set_phase("seek")
+            return Cmd(0.0, 0.0, done=True, note=f"三个都铲起来了（{target} 起）")
         return Cmd(0.0, 0.0, note=self.note)
 
     def lift_request(self) -> int | None:
@@ -455,34 +474,52 @@ class ZoneC(Zone):
         if self.phase == "init":
             self._set_phase("seek")
 
-        if self.index >= len(self.targets):
-            return Cmd(0.0, 0.0, done=True, note=f"放完 {len(self.targets)} 个")
+        # 同样是一次转完、一次对齐，三个物料一起放下
+        number = self.targets[0] if self.targets else 1
 
-        number = self.targets[self.index]
         if self.phase == "seek":
             return self._phase_seek(ctx, number)
+        if self.phase == "turn":
+            return self._phase_turn(ctx)
+        if self.phase == "align":
+            return self._phase_align(ctx, number)
         if self.phase == "place":
             return self._phase_place(ctx, number)
         return Cmd(0.0, 0.0, note=f"未知相位 {self.phase}")
 
     def _phase_seek(self, ctx: Ctx, number: int) -> Cmd:
-        self.note = f"循迹找 {number} 号环（第 {self.index + 1}/{len(self.targets)} 个）"
-        ring = _find_ring(ctx.rings, number)
-        if ring is not None:
-            offset = ring.offset(ctx.frame_w)
-            if abs(offset) <= self.p.c_align_tol:
-                self._lowered = False
-                self._set_phase("place")
-                return Cmd(0.0, 0.0, note=f"{number} 号环已对准，开始放")
-            return Cmd(self.p.c_reverse_v, self._steer(offset, 0.7, 0.9), note=self.note)
+        """沿黑线开到看见圆环，然后左转正对托盘。"""
+        self.note = f"循迹开往 C 区（看到 {len(ctx.rings)} 个环）"
+        if len(ctx.rings) >= 2:
+            self._set_phase("turn")
+            return Cmd(0.0, self.p.turn_w, note=f"看到 {len(ctx.rings)} 个环，左转")
         return Cmd(mode="track", note=self.note)
 
+    def _phase_align(self, ctx: Ctx, number: int) -> Cmd:
+        """把中间那个环对到画面正中，三个就一起对上了。
+
+        转完 90 度以后三个环横着排开，间距和叉子上三个缺口一样都是 150mm，
+        所以对齐中间那个，另外两个自然就对齐了。
+        """
+        if not ctx.rings:
+            self.note = "还没看到环"
+            return Cmd(0.0, 0.0, note=self.note)
+        ordered = sorted(ctx.rings, key=lambda r: r.cx)
+        middle = ordered[len(ordered) // 2]
+        offset = middle.offset(ctx.frame_w)
+        self.note = f"对齐中间环 off={offset:+.2f}"
+        if abs(offset) <= self.p.c_align_tol:
+            self._lowered = False
+            self._set_phase("place")
+            return Cmd(0.0, 0.0, note="对齐了，放下")
+        # 原地慢慢修，不边冲边修
+        return Cmd(0.03, self._steer(offset, 0.5, 0.6), note=self.note)
+
     def _phase_place(self, ctx: Ctx, number: int) -> Cmd:
-        self.note = f"放 {number} 号环 {self._phase_t:.1f}s"
+        """三个一起放：降到低位，然后慢慢倒车把物料留在环里。"""
+        self.note = f"放下（{self._phase_t:.1f}/{self.p.c_place_time:.1f}s）"
         if self._phase_t >= self.p.c_place_time:
-            self.index += 1
-            self._set_phase("seek")
-            return Cmd(0.0, 0.0, note=f"{number} 号环放完")
+            return Cmd(0.0, 0.0, done=True, note="三个都放下了")
         return Cmd(-self.p.c_reverse_v, 0.0, note=self.note)
 
     def lower_request(self) -> int | None:

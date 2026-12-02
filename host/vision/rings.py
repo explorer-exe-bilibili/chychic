@@ -27,9 +27,10 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-#: 三个放置点的编号，从左到右。规则附图是 3、2、1；实测打印件是 1、2、3，
-#: 换成实拍顺序前先跑 tools/cam_test.py 看一眼。
-RING_NUMBERS: tuple[int, ...] = (3, 2, 1)
+#: 三个放置点的编号，车**左转正对托盘之后**从左到右的顺序。
+#: 沿黑线行驶时依次遇到 1、2、3（视频 4:37 / 4:39 / 4:41）；左转 90 度正对
+#: 托盘后，原来「更靠前」的那个跑到右手边，所以正对时从左到右是 1、2、3。
+RING_NUMBERS: tuple[int, ...] = (1, 2, 3)
 
 
 @dataclass(frozen=True)
