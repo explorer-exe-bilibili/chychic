@@ -79,9 +79,14 @@ class ZoneParams:
 
     # ---- B 区：抓取 ----
     b_seek_v: float = 0.12
-    b_align_tol: float = 0.08  # 目标横向偏移小于这个就算对准
-    b_grab_v: float = 0.10
-    b_grab_time: float = 1.2  # 顶着物料往前开多久，让它滑上载物台
+    #: 物料宽度占画面宽度的比例。和 A 区一样，远近必须用宽度判断——
+    #: 用下沿的纵向位置会在很远处就反应，直接冲进去把能量单元撞倒。
+    b_min_width: float = 0.12  # 窄于此当没看见，继续循迹
+    b_contact_width: float = 0.20  # 宽到这个程度才算进到位
+    b_align_tol: float = 0.03  # 目标横向偏移小于这个才算对准（原来 0.08 太松）
+    b_align_k: float = 0.6  # 对准增益。比 A 区低，进叉要稳
+    b_grab_v: float = 0.06  # 进叉速度。必须慢，快了会把物料顶倒
+    b_grab_time: float = 1.8  # 顶着往前开多久
     b_lift_mm: int = 40  # 抓起后抬到的高度
 
     # ---- C 区：放置 ----
@@ -362,22 +367,34 @@ class ZoneB(Zone):
     def _phase_seek(self, ctx: Ctx, target: str) -> Cmd:
         self.note = f"循迹找{target}（第 {self.index + 1}/{len(self.order)} 个）"
         block = _find_color(ctx.blocks, target)
-        if block is not None and block.bottom() / max(1, ctx.frame_h) > 0.45:
-            self._set_phase("align")
-            return Cmd(mode="manual", note=f"看到{target}，开始对准")
+        if block is not None:
+            width_frac = block.width / max(1, ctx.frame_w)
+            if width_frac >= self.p.b_min_width:
+                self._set_phase("align")
+                return Cmd(mode="manual", note=f"看到{target}（宽 {width_frac:.2f}），开始对准")
         return Cmd(mode="track", note=self.note)
 
     def _phase_align(self, ctx: Ctx, target: str) -> Cmd:
+        """对准到缺口正上方再进叉。
+
+        物料底部有法兰、中段是细腰。缺口必须正对物料中心（误差几个毫米），
+        细腰才能进缺口、法兰才能从叉子下面滑过去。偏了就会顶在物料身上，
+        力作用在重心之上，直接推倒——4:14 那段蓝料就是这么倒的。
+        """
         block = _find_color(ctx.blocks, target)
         if block is None:
-            # 物料被车头挡住就说明已经贴上了
+            # 被车头挡住说明已经贴上了
             self._set_phase("grab")
-            return Cmd(self.p.b_grab_v, 0.0, note="贴住，开始铲")
+            return Cmd(self.p.b_grab_v, 0.0, note="贴住，开始进叉")
         offset = block.offset(ctx.frame_w)
-        self.note = f"对准{target} off={offset:+.2f}"
-        if abs(offset) <= self.p.b_align_tol:
+        width_frac = block.width / max(1, ctx.frame_w)
+        self.note = f"对准{target} off={offset:+.2f} 宽={width_frac:.2f}"
+        if abs(offset) <= self.p.b_align_tol and width_frac >= self.p.b_contact_width:
             self._set_phase("grab")
-        return Cmd(self.p.b_seek_v, self._steer(offset, 0.8, 1.0), note=self.note)
+            return Cmd(self.p.b_grab_v, 0.0, note=f"对准了（{offset:+.2f}），进叉")
+        # 没对准就原地慢慢修，不要边冲边修
+        v = self.p.b_seek_v if width_frac < self.p.b_contact_width else 0.03
+        return Cmd(v, self._steer(offset, self.p.b_align_k, 0.8), note=self.note)
 
     def _phase_grab(self, ctx: Ctx, target: str) -> Cmd:
         self.note = f"铲{target} {self._phase_t:.1f}s"
