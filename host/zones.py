@@ -84,11 +84,16 @@ class ZoneParams:
 
     # ---- B 区：抓取 ----
     b_seek_v: float = 0.12
-    #: 物料宽度占画面宽度的比例。和 A 区一样，远近必须用宽度判断——
-    #: 用下沿的纵向位置会在很远处就反应，直接冲进去把能量单元撞倒。
-    b_min_width: float = 0.12  # 窄于此当没看见，继续循迹
-    b_contact_width: float = 0.20  # 宽到这个程度才算进到位
-    b_align_tol: float = 0.03  # 目标横向偏移小于这个才算对准（原来 0.08 太松）
+    #: 物料宽度占画面宽度的比例。**B 区和 A 区不一样**：A 区方块在正前方，
+    #: 宽度随距离明显变化；B 区物料偏在侧边（实测 offset 约 -0.73），车开过去
+    #: 它只是往边上滑，宽度一直停在 5~8%，靠它判断远近完全不可用。
+    #: 这里只当作「看清楚了吗」的门槛，真正的时机是「看见就转」。
+    b_min_width: float = 0.05
+    #: 连续这么多拍都看到才转。颜色检测会闪断（实测有几秒完全检不到），
+    #: 单帧触发会被误检带走。
+    b_seen_ticks: int = 5
+    b_contact_width: float = 0.075  # 宽到这个程度才算进到位（实测最近约 8%）
+    b_align_tol: float = 0.03  # 目标横向偏移小于这个才算对准
     b_align_k: float = 0.6  # 对准增益。比 A 区低，进叉要稳
     b_grab_v: float = 0.06  # 进叉速度。必须慢，快了会把物料顶倒
     b_grab_time: float = 1.8  # 顶着往前开多久
@@ -393,13 +398,18 @@ class ZoneB(Zone):
         return Cmd(0.0, 0.0, note=f"未知相位 {self.phase}")
 
     def _phase_seek(self, ctx: Ctx, target: str) -> Cmd:
-        self.note = f"循迹找{target}（第 {self.index + 1}/{len(self.order)} 个）"
+        """沿黑线开，**一看见物料就左转**，趁还没开到跟前。
+
+        触发必须早：等开到跟前再转，叉子已经在物料旁边了，原地一转就把它
+        扫倒（视频 4:12 第一个能量单元就是这么倒的）。
+        """
         block = _find_color(ctx.blocks, target)
-        if block is not None:
-            width_frac = block.width / max(1, ctx.frame_w)
-            if width_frac >= self.p.b_min_width:
-                self._set_phase("turn")
-                return Cmd(0.0, self.p.turn_w, note=f"看到{target}（宽 {width_frac:.2f}），左转")
+        enough = block is not None and block.width / max(1, ctx.frame_w) >= self.p.b_min_width
+        self._seen = getattr(self, "_seen", 0) + 1 if enough else 0
+        self.note = f"循迹找{target}（看见计数 {self._seen}/{self.p.b_seen_ticks}）"
+        if self._seen >= self.p.b_seen_ticks:
+            self._set_phase("turn")
+            return Cmd(0.0, self.p.turn_w, note=f"看到{target}了，左转")
         return Cmd(mode="track", note=self.note)
 
     def _phase_align(self, ctx: Ctx, target: str) -> Cmd:
