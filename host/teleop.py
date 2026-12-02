@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -549,6 +550,118 @@ setInterval(send,50);
 """
 
 
+CALIB_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>标定</title>
+<style>
+ body{margin:0;padding:12px;background:#111;color:#ddd;font-family:system-ui,sans-serif;max-width:640px}
+ h2{font-size:16px;color:#8fd18f;margin:16px 0 6px}
+ .box{border:1px solid #333;border-radius:8px;padding:10px;margin-bottom:12px;background:#161616}
+ .num{font-family:ui-monospace,monospace;font-size:20px;color:#4fc3f7;font-variant-numeric:tabular-nums}
+ .row{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+ input{background:#111;color:#ddd;border:1px solid #444;border-radius:6px;padding:8px;font-size:15px;width:110px}
+ button{background:#222;color:#ddd;border:1px solid #444;border-radius:6px;padding:9px 14px;font-size:15px}
+ button:active{background:#333}
+ .hint{font-size:12px;color:#888;line-height:1.6}
+ .ok{color:#4caf50}.warn{color:#e0a030}
+</style></head><body>
+<div class="box">
+  <div>编码器实时值</div>
+  <div class="num">L <span id="el">—</span>　R <span id="er">—</span></div>
+  <div class="hint" id="lnk">未连接</div>
+</div>
+
+<h2>① 标 TICKS_PER_METER（推车一米）</h2>
+<div class="box">
+  <div class="hint">车放平，点「记起点」，<b>手推车直走 1 米</b>，再点「记终点」。</div>
+  <div class="row">
+    <button id="m0">记起点</button>
+    <button id="m1">记终点</button>
+  </div>
+  <div class="row">实际走了 <input id="dist" type="number" value="1000" step="10"> mm</div>
+  <div class="num" id="tpmOut">—</div>
+  <div class="hint" id="tpmHint"></div>
+</div>
+
+<h2>② 标 WHEEL_BASE（原地转一圈）</h2>
+<div class="box">
+  <div class="hint">点「记起点」，<b>让车原地转整整一圈</b>（用轮子对齐地面参考），再点「记终点」。</div>
+  <div class="row">
+    <button id="r0">记起点</button>
+    <button id="r1">记终点</button>
+  </div>
+  <div class="num" id="wbOut">—</div>
+  <div class="hint" id="wbHint"></div>
+</div>
+
+<h2>③ 保存</h2>
+<div class="box">
+  <div class="hint">写到 host/params.json，下次启动自动生效。</div>
+  <div class="row"><button id="save">保存到 params.json</button></div>
+  <div class="hint" id="saveMsg"></div>
+</div>
+
+<script>
+let cur={el:0,er:0}, m0=null, m1=null, r0=null, r1=null;
+const $=id=>document.getElementById(id);
+
+async function tick(){
+  try{
+    const s=await (await fetch('/state')).json();
+    if(s.vision){} // 触发一下
+  }catch(e){}
+  try{
+    const r=await (await fetch('/enc')).json();
+    cur={el:r.enc_l,er:r.enc_r};
+    $('el').textContent=r.enc_l; $('er').textContent=r.enc_r;
+    $('lnk').textContent = r.online ? '在线' : '离线（等遥测）';
+    $('lnk').className = r.online ? 'ok' : 'warn';
+  }catch(e){ $('lnk').textContent='断连'; }
+}
+setInterval(tick,100); tick();
+
+$('m0').onclick=()=>{ m0={...cur}; $('tpmHint').textContent='起点已记，推车一米后点「记终点」'; };
+$('m1').onclick=()=>{
+  m1={...cur};
+  if(!m0){ $('tpmHint').textContent='先记起点'; return; }
+  const cnt=(Math.abs(m1.el-m0.el)+Math.abs(m1.er-m0.er))/2;
+  const mm=parseFloat($('dist').value)||1000;
+  const tpm=cnt/(mm/1000);
+  $('tpmOut').textContent='TICKS_PER_METER = '+tpm.toFixed(0);
+  $('tpmHint').textContent='走了 '+cnt.toFixed(0)+' 个计数（左右平均），距离 '+mm+'mm';
+  window._tpm=tpm;
+};
+
+$('r0').onclick=()=>{ r0={...cur}; $('wbHint').textContent='起点已记，原地转一圈后点「记终点」'; };
+$('r1').onclick=()=>{
+  r1={...cur};
+  if(!r0){ $('wbHint').textContent='先记起点'; return; }
+  const dr=r1.er-r0.er, dl=r1.el-r0.el;
+  const diff=(dr-dl)/2;                      // 差速的一半 = 每轮走过的弧长计数
+  const tpm=window._tpm;
+  if(!tpm){ $('wbHint').textContent='先做完第①步'; return; }
+  // 一圈：每轮走 π*WHEEL_BASE，所以 WHEEL_BASE = 每轮弧长 / π
+  const arc=diff/tpm;                        // 米
+  const wb=Math.abs(arc)/Math.PI;
+  $('wbOut').textContent='WHEEL_BASE = '+wb.toFixed(4)+' m';
+  $('wbHint').textContent='差速 '+((dr-dl)).toFixed(0)+' 计数，每轮弧长 '+arc.toFixed(3)+' m';
+  window._wb=wb;
+};
+
+$('save').onclick=async()=>{
+  const q=new URLSearchParams();
+  if(window._tpm) q.set('tpm', window._tpm.toFixed(1));
+  if(window._wb) q.set('wb', window._wb.toFixed(4));
+  if(![...q].length){ $('saveMsg').textContent='还没有可保存的值'; return; }
+  const r=await (await fetch('/calib/save?'+q,{method:'POST'})).json();
+  $('saveMsg').textContent = r.ok ? ('已写入 '+r.path) : ('失败：'+r.msg);
+  $('saveMsg').className = r.ok ? 'ok' : 'warn';
+};
+</script></body></html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     """极简 HTTP：一个页面 + 两个接口。故意不做鉴权——只在局域网内用。"""
 
@@ -600,6 +713,16 @@ class Handler(BaseHTTPRequestHandler):
                 "lift": _lift_payload(self.mcu),
                 "run": _run_payload(),
                 "vision": _vision_payload(),
+            }
+            self._send(200, json.dumps(data).encode(), "application/json")
+        elif self.path.split("?")[0] == "/calib":
+            self._send(200, CALIB_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif self.path.split("?")[0] == "/enc":
+            st = self.mcu.state if self.mcu else None
+            data = {
+                "online": bool(self.mcu and self.mcu.is_online()),
+                "enc_l": st.enc_l if st else 0,
+                "enc_r": st.enc_r if st else 0,
             }
             self._send(200, json.dumps(data).encode(), "application/json")
         elif self.path.split("?")[0] == "/video":
@@ -682,6 +805,40 @@ class Handler(BaseHTTPRequestHandler):
             if self.mcu:
                 self.mcu.estop()
             self._send(200, b'{"ok":true}')
+            return
+
+        if u.path == "/calib/save":
+            # 写 host/params.json：params.load_override() 启动时读它，
+            # 所以标定结果不用改代码就能生效。
+            data = {}
+            if "tpm" in q:
+                try:
+                    data["TICKS_PER_METER"] = float(q["tpm"][0])
+                except ValueError:
+                    pass
+            if "wb" in q:
+                try:
+                    data["WHEEL_BASE"] = float(q["wb"][0])
+                except ValueError:
+                    pass
+            if not data:
+                self._send(400, json.dumps({"ok": False, "msg": "没有数据"}).encode(), "application/json")
+                return
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "params.json")
+            old = {}
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    old = json.load(fh)
+            except Exception:  # noqa: BLE001
+                old = {}
+            old.update(data)
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(old, fh, ensure_ascii=False, indent=2)
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, json.dumps({"ok": False, "msg": str(exc)}).encode(), "application/json")
+                return
+            self._send(200, json.dumps({"ok": True, "path": path, "data": old}).encode(), "application/json")
             return
 
         if u.path == "/run":
