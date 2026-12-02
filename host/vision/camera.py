@@ -37,7 +37,7 @@ class Camera:
 
         self._cv2 = cv2
         self.source = source
-        self.cap = cv2.VideoCapture(source)
+        self.cap = self._open(cv2, source)
         if not self.cap.isOpened():
             raise RuntimeError(f"打不开摄像头 source={source!r}")
 
@@ -59,6 +59,22 @@ class Camera:
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._loop, name="camera", daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _open(cv2, source):
+        """打开摄像头。Windows 上优先 DirectShow。
+
+        Windows 默认走 MSMF 后端，打开 USB 摄像头经常卡两三秒，有些型号
+        干脆打不开；DirectShow 稳得多。失败再退回默认后端。
+        """
+        import os
+
+        if isinstance(source, int) and os.name == "nt":
+            cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
+            if cap.isOpened():
+                return cap
+            cap.release()
+        return cv2.VideoCapture(source)
 
     def _loop(self) -> None:
         while self._alive:
