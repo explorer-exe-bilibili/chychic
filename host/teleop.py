@@ -366,11 +366,6 @@ PAGE = r"""<!DOCTYPE html>
       <button data-lift="stop">停</button>
     </div>
     <div class="lrow">
-      <input id="lcpm" type="number" min="0" step="0.1" placeholder="counts/mm" value="__LIFTCPM__">
-      <input id="lmax" type="number" min="0" step="1" placeholder="行程 mm" value="__LIFTMAX__">
-      <button data-lift="config">标定</button>
-    </div>
-    <div class="lrow">
       <input id="ljog" type="range" min="100" max="1000" step="50" value="600" style="flex:3">
       <span id="ljogv" style="min-width:52px;text-align:right;color:#bbb;font-size:14px">600‰</span>
     </div>
@@ -509,8 +504,7 @@ document.getElementById('lapply').onclick=async()=>{
 
 // ---- 升降台 --------------------------------------------------------------
 const lstate=document.getElementById('lstate'), lmsg=document.getElementById('lmsg'),
-      lmm=document.getElementById('lmm'), lcpm=document.getElementById('lcpm'),
-      lmax=document.getElementById('lmax');
+      lmm=document.getElementById('lmm');
 
 function showLift(l){
   if(!l){lstate.textContent='无数据';lstate.className='';return;}
@@ -528,7 +522,6 @@ document.querySelectorAll('[data-lift]').forEach(b=>{
   b.onclick=async()=>{
     const a=b.dataset.lift, q=new URLSearchParams({action:a});
     if(a==='move') q.set('mm', lmm.value);
-    if(a==='config'){q.set('cpm', lcpm.value); q.set('max', lmax.value);}
     try{
       const r=await fetch('/lift?'+q,{method:'POST'});
       const j=await r.json();
