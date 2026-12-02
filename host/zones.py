@@ -101,7 +101,9 @@ class ZoneParams:
     #: 已经贴得很近却没对准时，先退回来重新对。在 5cm 距离上一边蠕行一边
     #: 转向，车身一转横向就扫过去，很容易把物料蹭倒——退开重新对才安全。
     b_backoff_v: float = 0.08
-    b_backoff_time: float = 0.8
+    b_backoff_time: float = 1.2  # 0.08 × 1.2 ≈ 96mm，足够退出接触
+    #: 最多退几次。退完还对不上就别死循环了，按现状硬进（总比卡到超时强）。
+    b_backoff_max: int = 3
 
     # ---- C 区：放置 ----
     c_align_tol: float = 0.06
@@ -368,6 +370,8 @@ class ZoneB(Zone):
         self.order: list[str] = []
         self.index = 0
         self._lift_sent = False
+        self._seen = 0  # 连续看到目标物料的拍数
+        self._backoffs = 0  # 已经退了几次
 
     def step(self, ctx: Ctx) -> Cmd:
         if (timeout := self._finish_if_timeout(ctx)) is not None:
@@ -428,10 +432,19 @@ class ZoneB(Zone):
         width_frac = block.width / max(1, ctx.frame_w)
         self.note = f"对准{target} off={offset:+.2f} 宽={width_frac:.2f}"
         if abs(offset) <= self.p.b_align_tol and width_frac >= self.p.b_contact_width:
+            self._backoffs = 0
             self._set_phase("grab")
             return Cmd(self.p.b_grab_v, 0.0, note=f"对准了（{offset:+.2f}），进叉")
 
-        if width_frac >= self.p.b_contact_width and abs(offset) > self.p.b_align_tol:
+        if (width_frac >= self.p.b_contact_width
+                and abs(offset) > self.p.b_align_tol
+                and self._backoffs >= self.p.b_backoff_max):
+            # 退满次数还对不上，别再耗了：按现状硬进，总比卡到超时强
+            self._set_phase("grab")
+            return Cmd(self.p.b_grab_v, 0.0, note=f"退满了还对不上（{offset:+.2f}），硬进")
+
+        if (width_frac >= self.p.b_contact_width and abs(offset) > self.p.b_align_tol
+                and self._backoffs < self.p.b_backoff_max):
             # 已经贴得很近还是偏的：退开重新对，别在物料旁边蹭
             self._set_phase("backoff")
             return Cmd(-self.p.b_backoff_v, 0.0, note="太近了还没对准，先退")
@@ -440,12 +453,22 @@ class ZoneB(Zone):
         return Cmd(self.p.b_seek_v, self._steer(offset, self.p.b_align_k, 0.8), note=self.note)
 
     def _phase_backoff(self, ctx: Ctx, target: str) -> Cmd:
-        """退后重新对准。"""
+        """退后重新对准。
+
+        退的时候顺便小幅修正航向：倒车时方向盘一转，车尾摆动的方向正好和
+        前进时相反，用这个可以把横向偏差拉回来一点，退完不用从头对。
+        """
+        block = _find_color(ctx.blocks, target)
+        w = 0.0
+        if block is not None:
+            # 倒车修正取反号：倒着走，车头朝向的影响是反的
+            w = -self._steer(block.offset(ctx.frame_w), self.p.b_align_k * 0.5, 0.4)
         self.note = f"退后重新对准 {self._phase_t:.1f}/{self.p.b_backoff_time:.1f}s"
         if self._phase_t >= self.p.b_backoff_time:
+            self._backoffs = getattr(self, "_backoffs", 0) + 1
             self._set_phase("align")
-            return Cmd(0.0, 0.0, note="退够了，重新对准")
-        return Cmd(-self.p.b_backoff_v, 0.0, note=self.note)
+            return Cmd(0.0, 0.0, note=f"退够了（第 {self._backoffs} 次），重新对准")
+        return Cmd(-self.p.b_backoff_v, w, note=self.note)
 
     def _phase_grab(self, ctx: Ctx, target: str) -> Cmd:
         self.note = f"铲{target} {self._phase_t:.1f}s"
