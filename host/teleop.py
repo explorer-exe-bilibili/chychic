@@ -86,6 +86,11 @@ _run = {
 _run_lock = threading.Lock()
 
 
+#: 标定用的定时运动。非空时主循环优先执行它，忽略摇杆。
+_calib = {"v": 0.0, "w": 0.0, "until": 0.0}
+_calib_lock = threading.Lock()
+
+
 def _vision_snapshot() -> dict:
     """拿一份视觉结果的拷贝，顺带算一下这帧有多旧。"""
     with _vision_lock:
@@ -572,25 +577,30 @@ CALIB_PAGE = r"""<!DOCTYPE html>
   <div class="hint" id="lnk">未连接</div>
 </div>
 
-<h2>① 标 TICKS_PER_METER（推车一米）</h2>
+<h2>① 标 TICKS_PER_METER（车自己直行）</h2>
 <div class="box">
-  <div class="hint">车放平，点「记起点」，<b>手推车直走 1 米</b>，再点「记终点」。</div>
+  <div class="hint">地面贴一条胶带做标记。点「前进」，<b>车自己走</b>（不用手推，打滑会算错），
+  停下后用卷尺量<b>实际走了多少 mm</b>。</div>
   <div class="row">
+    <button id="go1">前进 2 秒</button>
     <button id="m0">记起点</button>
     <button id="m1">记终点</button>
   </div>
-  <div class="row">实际走了 <input id="dist" type="number" value="1000" step="10"> mm</div>
+  <div class="row">实际走了 <input id="dist" type="number" value="400" step="5"> mm</div>
   <div class="num" id="tpmOut">—</div>
   <div class="hint" id="tpmHint"></div>
 </div>
 
-<h2>② 标 WHEEL_BASE（原地转一圈）</h2>
+<h2>② 标 WHEEL_BASE（车自己转一圈）</h2>
 <div class="box">
-  <div class="hint">点「记起点」，<b>让车原地转整整一圈</b>（用轮子对齐地面参考），再点「记终点」。</div>
+  <div class="hint">在车头正对的地面贴一条胶带。点「转一圈」，车自己转完停下，
+  再点「记终点」。<b>看车头最后偏了多少</b>，填进去。</div>
   <div class="row">
+    <button id="go2">原地转一圈</button>
     <button id="r0">记起点</button>
     <button id="r1">记终点</button>
   </div>
+  <div class="row">实际转了 <input id="deg" type="number" value="360" step="1"> 度</div>
   <div class="num" id="wbOut">—</div>
   <div class="hint" id="wbHint"></div>
 </div>
@@ -598,19 +608,16 @@ CALIB_PAGE = r"""<!DOCTYPE html>
 <h2>③ 保存</h2>
 <div class="box">
   <div class="hint">写到 host/params.json，下次启动自动生效。</div>
-  <div class="row"><button id="save">保存到 params.json</button></div>
+  <div class="row"><button id="save">保存到 params.json</button><button id="halt">停车</button></div>
   <div class="hint" id="saveMsg"></div>
 </div>
 
 <script>
 let cur={el:0,er:0}, m0=null, m1=null, r0=null, r1=null;
 const $=id=>document.getElementById(id);
+const TPM0=__TPM__, WB0=__WB__;
 
 async function tick(){
-  try{
-    const s=await (await fetch('/state')).json();
-    if(s.vision){} // 触发一下
-  }catch(e){}
   try{
     const r=await (await fetch('/enc')).json();
     cur={el:r.enc_l,er:r.enc_r};
@@ -621,31 +628,38 @@ async function tick(){
 }
 setInterval(tick,100); tick();
 
-$('m0').onclick=()=>{ m0={...cur}; $('tpmHint').textContent='起点已记，推车一米后点「记终点」'; };
+async function move(v,w,ms){
+  await fetch('/calib/move?v='+v+'&w='+w+'&ms='+ms,{method:'POST'});
+}
+$('halt').onclick=()=>move(0,0,0);
+$('go1').onclick=()=>move(0.20,0,2000);       // 2 秒 × 0.2m/s ≈ 400mm
+$('go2').onclick=()=>move(0,1.0,6300);        // 1.0 rad/s × 6.3s ≈ 一圈
+
+$('m0').onclick=()=>{ m0={...cur}; $('tpmHint').textContent='起点已记，点「前进」让车走'; };
 $('m1').onclick=()=>{
   m1={...cur};
   if(!m0){ $('tpmHint').textContent='先记起点'; return; }
   const cnt=(Math.abs(m1.el-m0.el)+Math.abs(m1.er-m0.er))/2;
-  const mm=parseFloat($('dist').value)||1000;
+  const mm=parseFloat($('dist').value)||400;
   const tpm=cnt/(mm/1000);
   $('tpmOut').textContent='TICKS_PER_METER = '+tpm.toFixed(0);
-  $('tpmHint').textContent='走了 '+cnt.toFixed(0)+' 个计数（左右平均），距离 '+mm+'mm';
+  $('tpmHint').textContent='编码器走了 '+cnt.toFixed(0)+'（左右平均），实际 '+mm+'mm';
   window._tpm=tpm;
 };
 
-$('r0').onclick=()=>{ r0={...cur}; $('wbHint').textContent='起点已记，原地转一圈后点「记终点」'; };
+$('r0').onclick=()=>{ r0={...cur}; $('wbHint').textContent='起点已记，点「转一圈」'; };
 $('r1').onclick=()=>{
   r1={...cur};
   if(!r0){ $('wbHint').textContent='先记起点'; return; }
   const dr=r1.er-r0.er, dl=r1.el-r0.el;
-  const diff=(dr-dl)/2;                      // 差速的一半 = 每轮走过的弧长计数
-  const tpm=window._tpm;
-  if(!tpm){ $('wbHint').textContent='先做完第①步'; return; }
-  // 一圈：每轮走 π*WHEEL_BASE，所以 WHEEL_BASE = 每轮弧长 / π
-  const arc=diff/tpm;                        // 米
-  const wb=Math.abs(arc)/Math.PI;
+  const diff=Math.abs(dr-dl)/2;
+  const tpm=window._tpm||TPM0;
+  const arc=diff/tpm;
+  const deg=parseFloat($('deg').value)||360;
+  // 轮子走 arc 米、车头转 deg 度 ⇒ WB = arc / (deg 换算成弧度)
+  const wb=arc/(deg*Math.PI/180);
   $('wbOut').textContent='WHEEL_BASE = '+wb.toFixed(4)+' m';
-  $('wbHint').textContent='差速 '+((dr-dl)).toFixed(0)+' 计数，每轮弧长 '+arc.toFixed(3)+' m';
+  $('wbHint').textContent='差速 '+Math.abs(dr-dl).toFixed(0)+'，每轮弧长 '+arc.toFixed(3)+'m，实转 '+deg+'°';
   window._wb=wb;
 };
 
@@ -716,7 +730,10 @@ class Handler(BaseHTTPRequestHandler):
             }
             self._send(200, json.dumps(data).encode(), "application/json")
         elif self.path.split("?")[0] == "/calib":
-            self._send(200, CALIB_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            html = CALIB_PAGE.replace("__TPM__", f"{params.TICKS_PER_METER:g}").replace(
+                "__WB__", f"{params.WHEEL_BASE:g}"
+            )
+            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path.split("?")[0] == "/enc":
             st = self.mcu.state if self.mcu else None
             data = {
@@ -805,6 +822,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.mcu:
                 self.mcu.estop()
             self._send(200, b'{"ok":true}')
+            return
+
+        if u.path == "/calib/move":
+            # 车自己走/自己转，手不用碰车，轮子不会打滑
+            try:
+                v = float(q.get("v", ["0"])[0])
+                w = float(q.get("w", ["0"])[0])
+                ms = float(q.get("ms", ["1500"])[0])
+            except ValueError:
+                self._send(400, json.dumps({"ok": False, "msg": "参数不对"}).encode(), "application/json")
+                return
+            ms = max(100.0, min(15000.0, ms))
+            with _calib_lock:
+                _calib.update(v=v, w=w, until=time.monotonic() + ms / 1000.0)
+            self._send(200, json.dumps({"ok": True, "v": v, "w": w, "ms": ms}).encode(), "application/json")
             return
 
         if u.path == "/calib/save":
@@ -1108,9 +1140,16 @@ def main() -> int:
                 run_t0 = _run["t0"]
                 task = _run["task"]
 
+            with _calib_lock:
+                calib_active = now < _calib["until"]
+                calib_v, calib_w = _calib["v"], _calib["w"]
+
             if latched:
                 # 急停锁定中：只发零速，不碰模式，MCU 停在 ESTOP
                 link.send_vel(0.0, 0.0)
+            elif calib_active:
+                # 标定运动优先：车自己走，不用手推，不会打滑
+                mcu.manual(calib_v, calib_w)
             elif zone_active and zone is not None:
                 snap = _vision_snapshot()
                 st = mcu.state
