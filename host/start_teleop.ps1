@@ -18,7 +18,7 @@
     .\start_teleop.ps1 -NoBrowser        # 不自动开浏览器
 #>
 param(
-    [string]$Port = "sim",
+    [string]$Port = "ble",
     [string]$Camera = "0",
     [int]$HttpPort = 8000,
     [double]$LfSpeed = 120.0,
@@ -82,6 +82,14 @@ if (-not $NoBrowser) {
 Push-Location $HostDir
 try {
     & $py @teleopArgs
+    $code = $LASTEXITCODE
 } finally {
     Pop-Location
+}
+
+if ($code -ne 0 -and $Port -eq "ble") {
+    Say ""
+    Say "蓝牙没连上。车是不是没上电？模块有没有在广播？" "Yellow"
+    Say "  只测界面不看车：.\start_teleop.ps1 -Port sim" "Yellow"
+    Say "  指定地址：      .\start_teleop.ps1 -Port ble:48:87:2D:D0:AC:A1" "Yellow"
 }

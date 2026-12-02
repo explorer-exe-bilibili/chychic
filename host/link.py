@@ -295,4 +295,17 @@ def open_link(port: str | None, baud: int = 115200) -> Link:
         from android_ch340 import Ch340
 
         return SerialLink(Ch340(baud), baud)
+
+    # BLE：直接连 DX-BT24，不需要手机做中转
+    text = (port or "").strip()
+    lowered = text.lower()
+    if lowered in ("ble", "bt24", "bluetooth") or lowered.startswith(("ble:", "bt:", "bt24:")):
+        from ble_link import open_ble
+
+        return open_ble(text)
+    if len(text) == 17 and text.count(":") == 5:
+        from ble_link import open_ble
+
+        return open_ble(text)
+
     return SerialLink(port, baud)
