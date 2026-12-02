@@ -82,6 +82,7 @@ _run = {
     "task": None,
     "obj": None,
     "done": False,
+    "queue": [],
 }
 _run_lock = threading.Lock()
 
@@ -202,6 +203,25 @@ def _task_text(task) -> str:
     return f"{colors} → {rings}"
 
 
+def _start_zone(name: str) -> bool:
+    """起一个区。放在模块级是为了「整个任务」也能复用。"""
+    if Handler.follower is None or name not in zones.ZONES:
+        return False
+    zone = zones.make_zone(name, Handler.follower, Handler.zone_params)
+    with _run_lock:
+        _run.update(
+            zone=name,
+            active=True,
+            note=f"{zones.ZONE_TITLES[name]} 启动",
+            t0=time.monotonic(),
+            obj=zone,
+            done=False,
+        )
+    with _lock:
+        _state.update(v=0.0, w=0.0, estop=False, t=0.0)
+    return True
+
+
 def _stop_zone(reason: str = "") -> None:
     with _run_lock:
         _run["active"] = False
@@ -264,6 +284,9 @@ PAGE = r"""<!DOCTYPE html>
   #limitbar input{width:64px;background:#111;color:#ddd;border:1px solid #444;
                   border-radius:5px;padding:5px;font-size:13px}
   #limitbar button{padding:5px 10px;font-size:13px}
+  #footbar{margin:2vh 0 3vh}
+  .linkbtn{display:inline-block;text-decoration:none;color:#ddd;background:#222;
+           border:1px solid #444;border-radius:8px;padding:10px 18px;font-size:15px}
   #hz{font-size:13px;color:#666;margin-top:6px;font-variant-numeric:tabular-nums}
   #row{display:flex;gap:12px;margin-top:2vh;align-items:center}
   button{background:#222;color:#ddd;border:1px solid #444;border-radius:8px;
@@ -374,10 +397,14 @@ PAGE = r"""<!DOCTYPE html>
     <div class="lrow">
       <button id="rstart">启动</button>
       <button id="rstop">停止</button>
+      <button id="rall">整个任务</button>
     </div>
     <div id="rmsg"></div>
     <div id="rvis">视觉 未启动</div>
   </details>
+  <div id="footbar">
+    <a href="/calib" class="mbtn linkbtn">标定页 →</a>
+  </div>
 <script>
 const pad=document.getElementById('pad'),knob=document.getElementById('knob'),
       out=document.getElementById('readout'),linkEl=document.getElementById('link');
@@ -573,6 +600,14 @@ document.getElementById('rstart').onclick=async()=>{
 
 document.getElementById('rstop').onclick=async()=>{
   try{ await fetch('/stoprun',{method:'POST'}); rmsg.textContent='已停止'; }catch(e){}
+};
+
+document.getElementById('rall').onclick=async()=>{
+  try{
+    const r=await fetch('/runall?zones=line,a,b,c,d',{method:'POST'});
+    const j=await r.json();
+    rmsg.textContent=j.ok?('整个任务已启动：'+j.queue.join(' → ')):('启动失败：'+(j.msg||''));
+  }catch(e){ rmsg.textContent='断连'; }
 };
 
 function showRun(r){
@@ -1023,6 +1058,23 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
+        if u.path == "/runall":
+            # 整个任务：按顺序跑完基础→A→B→C→D，一个区结束自动接下一个
+            order = q.get("zones", ["line,a,b,c,d"])[0]
+            names = [n.strip() for n in order.split(",") if n.strip() in zones.ZONES]
+            if not names:
+                self._send(400, json.dumps({"ok": False, "msg": "没有有效的区"}).encode(), "application/json")
+                return
+            with _run_lock:
+                _run["queue"] = names[1:]
+            if not _start_zone(names[0]):
+                self._send(200, json.dumps({"ok": False, "msg": "起不来"}).encode(), "application/json")
+                return
+            self._send(
+                200, json.dumps({"ok": True, "queue": names, "run": _run_payload()}).encode(), "application/json"
+            )
+            return
+
         if u.path == "/stoprun":
             _stop_zone("手动停止")
             self._send(200, json.dumps({"ok": True}).encode(), "application/json")
@@ -1310,9 +1362,18 @@ def main() -> int:
                 with _run_lock:
                     _run["note"] = cmd.note
                 if cmd.done:
-                    _stop_zone(cmd.note)
                     with _run_lock:
-                        _run["done"] = True
+                        queue = list(_run.get("queue") or [])
+                    if queue:
+                        # 「整个任务」模式：跑完一个区自动接下一个
+                        nxt = queue.pop(0)
+                        with _run_lock:
+                            _run["queue"] = queue
+                        _start_zone(nxt)
+                    else:
+                        _stop_zone(cmd.note)
+                        with _run_lock:
+                            _run["done"] = True
             else:
                 # MANUAL 模式按设计就是 50Hz 持续下发，不做去重——
                 # 去重会导致"从急停恢复后模式切不回来"
