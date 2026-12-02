@@ -17,6 +17,8 @@ static uint32_t move_start_ms;     /* 本次运动开始的时间。 */
 static uint32_t last_progress_ms;  /* 最近一次朝目标推进的时间。 */
 static lift_state_t lift_state;     /* 当前定位状态。 */
 static lift_fault_t lift_fault;     /* 最近一次定位故障。 */
+static bool jog_active;             /* 是否处于手动点动。 */
+static uint32_t jog_until_ms;       /* 点动的自动停止时刻。 */
 
 /** 将回绕计数转换为有符号值；count 为无符号计数差。 */
 static int32_t signed_count(uint32_t count) {
@@ -119,6 +121,7 @@ lift_command_result_t app_lift_move(uint16_t target_mm, uint32_t now_ms) {
 }
 
 void app_lift_stop(lift_fault_t reason) {
+    jog_active = false;
     if (lift_state != LIFT_MOVING && reason != LIFT_FAULT_RANGE) {
         return;
     }
@@ -132,6 +135,15 @@ void app_lift_stop(lift_fault_t reason) {
 }
 
 void app_lift_update(uint32_t now_ms) {
+    /* 手动点动优先：到时间没收到新指令就自己停，别让电机一直转。 */
+    if (jog_active) {
+        if ((int32_t)(now_ms - jog_until_ms) >= 0) {
+            bsp_lift_set_pwm(0);
+            jog_active = false;
+        }
+        return;
+    }
+
     if (lift_state != LIFT_MOVING) {
         return;
     }
@@ -175,6 +187,22 @@ void app_lift_update(uint32_t now_ms) {
                                  ? LIFT_APPROACH_PWM_PERMILLE
                                  : LIFT_RUN_PWM_PERMILLE;
     bsp_lift_set_pwm((int16_t)(move_direction * duty_permille));
+}
+
+lift_command_result_t app_lift_jog(int16_t pwm_permille, uint32_t now_ms) {
+    /* 急停期间不许动。 */
+    if (lift_state == LIFT_FAULT && lift_fault == LIFT_FAULT_ESTOP) {
+        return LIFT_COMMAND_ESTOP;
+    }
+
+    /* 点动会打断正在进行的定位和任何已有故障，但不动零点。 */
+    bsp_lift_set_pwm(pwm_permille);
+    jog_active = pwm_permille != 0;
+    jog_until_ms = now_ms + LIFT_JOG_TIMEOUT_MS;
+    if (!jog_active) {
+        lift_state = referenced ? LIFT_IDLE : LIFT_UNREFERENCED;
+    }
+    return LIFT_COMMAND_OK;
 }
 
 lift_status_t app_lift_get_status(void) {

@@ -154,6 +154,15 @@ static void dispatch_frame(proto_t *p)
             p->cb.on_lf_speed(get_f32(p->payload));
         }
         break;
+    case CMD_LIFT_JOG:
+        if (p->len != 2u) {
+            return;
+        }
+        if (p->cb.on_lift_command != NULL) {
+            /* 有符号占空比按 uint16 位模式传，回调里再转回 int16。 */
+            p->cb.on_lift_command(p->cmd, 0.0f, get_u16(p->payload));
+        }
+        break;
     default:
         return;
     }

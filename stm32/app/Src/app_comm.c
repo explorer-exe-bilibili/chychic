@@ -173,6 +173,10 @@ static void on_lift_command(uint8_t cmd, float counts_per_mm, uint16_t mm)
         app_lift_stop(LIFT_FAULT_NONE);
         s_lift_cmd_result = LIFT_COMMAND_OK;
         break;
+    case CMD_LIFT_JOG:
+        /* mm 里装的是 int16 的位模式，转回有符号占空比。 */
+        s_lift_cmd_result = app_lift_jog((int16_t)mm, Get_tick());
+        break;
     default:
         break;
     }

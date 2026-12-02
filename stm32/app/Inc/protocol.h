@@ -30,6 +30,7 @@
 #define CMD_LIFT_STOP 0x16u     /* 空，停止升降 */
 #define CMD_LIFT_CONFIG 0x17u   /* <float32 counts_per_mm, uint16 max_height_mm> */
 #define CMD_LF_SPEED 0x18u      /* <float32 forward_mm_s>，运行中改循迹前进速度 */
+#define CMD_LIFT_JOG 0x19u      /* <int16 pwm_permille>，手动点动，300ms 不重发就自停 */
 
 /* 下位机 -> 上位机 */
 #define FB_STATE 0x80u /* 36 字节状态 */

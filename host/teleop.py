@@ -248,6 +248,15 @@ PAGE = r"""<!DOCTYPE html>
       <input id="lmax" type="number" min="0" step="1" placeholder="行程 mm" value="__LIFTMAX__">
       <button data-lift="config">标定</button>
     </div>
+    <div class="lrow">
+      <input id="ljog" type="range" min="100" max="1000" step="50" value="600" style="flex:3">
+      <span id="ljogv" style="min-width:52px;text-align:right;color:#bbb;font-size:14px">600‰</span>
+    </div>
+    <div class="lrow">
+      <button id="lup">↑ 点动上升</button>
+      <button id="ldn">↓ 点动下降</button>
+      <span style="font-size:12px;color:#777">按住才转，松手自停</span>
+    </div>
     <div id="lmsg"></div>
   </details>
   <details id="runbox" open>
@@ -347,6 +356,37 @@ document.querySelectorAll('[data-lift]').forEach(b=>{
     }catch(e){lmsg.textContent='断连';}
   };
 });
+
+// ---- 升降点动：直接给占空比，不需要标定 ----
+const ljog=document.getElementById('ljog'), ljogv=document.getElementById('ljogv');
+let jogTimer=null;
+
+function jogLabel(){ ljogv.textContent=ljog.value+'‰'; }
+ljog.oninput=jogLabel;
+jogLabel();
+
+async function jogOnce(pwm){
+  try{ await fetch('/lift?action=jog&pwm='+pwm,{method:'POST'}); }catch(e){}
+}
+function startJog(sign){
+  if(jogTimer) return;
+  const pwm=sign*parseInt(ljog.value,10);
+  jogOnce(pwm);
+  // 固件 300ms 收不到新指令就自停，所以 10Hz 重发
+  jogTimer=setInterval(()=>jogOnce(pwm),100);
+}
+function stopJog(){
+  if(jogTimer){ clearInterval(jogTimer); jogTimer=null; }
+  jogOnce(0);
+}
+function bindHold(el,sign){
+  el.addEventListener('pointerdown',e=>{e.preventDefault();startJog(sign);});
+  el.addEventListener('pointerup',stopJog);
+  el.addEventListener('pointercancel',stopJog);
+  el.addEventListener('pointerleave',stopJog);
+}
+bindHold(document.getElementById('lup'),+1);
+bindHold(document.getElementById('ldn'),-1);
 
 // ---- 区域任务 ------------------------------------------------------------
 const rstate=document.getElementById('rstate'), rmsg=document.getElementById('rmsg'),
@@ -600,6 +640,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.mcu.lift_set_zero()
                 elif action == "stop":
                     self.mcu.lift_stop()
+                elif action == "jog":
+                    pwm = int(round(float(q.get("pwm", ["0"])[0])))
+                    self.mcu.lift_jog(max(-1000, min(1000, pwm)))
                 elif action == "config":
                     cpm = float(q.get("cpm", ["0"])[0])
                     max_mm = int(round(float(q.get("max", ["0"])[0])))

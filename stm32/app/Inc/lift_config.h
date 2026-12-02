@@ -6,11 +6,17 @@
 #define LIFT_ENCODER_UP_B_HIGH 1
 
 /* 初次低速联调的输出和停机参数，按驱动、电机和负载实测调整。 */
-#define LIFT_RUN_PWM_PERMILLE 300
-#define LIFT_APPROACH_PWM_PERMILLE 180
+/* 30% 带不动 MG310 + T8 丝杆的静摩擦，实测启动要 50% 以上；先给 60%。 */
+#define LIFT_RUN_PWM_PERMILLE 600
+#define LIFT_APPROACH_PWM_PERMILLE 300
 #define LIFT_APPROACH_DISTANCE_MM 5.0f
 #define LIFT_POSITION_TOLERANCE_MM 0.5f
 #define LIFT_MOTION_TIMEOUT_MS 10000U
-#define LIFT_PROGRESS_TIMEOUT_MS 500U
+/* 启动比运行慢，500ms 容易被判成「无进展」而清掉零点，放宽到 1s。 */
+#define LIFT_PROGRESS_TIMEOUT_MS 1000U
+
+/* 手动点动的安全时限：这么久没收到新的点动指令就自动停 PWM。
+ * 上位机按住按钮时按 10Hz 重发，松手立刻发 0。 */
+#define LIFT_JOG_TIMEOUT_MS 300U
 
 #endif
