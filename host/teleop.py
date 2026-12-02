@@ -63,8 +63,14 @@ _vision = {
     "h": 480,
     "t": 0.0,
     "err": "",
+    "frame": None,
 }
 _vision_lock = threading.Lock()
+
+#: 正在看视频流的客户端数。没人看就不编码 JPEG，省 CPU。
+_video_clients = 0
+_video_lock = threading.Lock()
+_placeholder_cache: bytes | None = None
 
 #: 区域任务的运行状态。zone_obj 是 zones.Zone 实例。
 _run = {
@@ -93,6 +99,9 @@ def _vision_worker(cam, line_det, block_det, ring_det, stop_evt: threading.Event
     单开一个线程是因为一次检测要十几毫秒，放在 50Hz 的控制回路里
     会把下发节奏拖成 20Hz，下位机看门狗直接刹车。
     """
+    from vision.blocks import draw as draw_blocks
+    from vision.rings import draw as draw_rings
+
     last_seq = -1
     while not stop_evt.is_set():
         try:
@@ -104,6 +113,8 @@ def _vision_worker(cam, line_det, block_det, ring_det, stop_evt: threading.Event
             det = line_det.detect(frame)
             blocks = block_det.detect(frame)
             rings = ring_det.detect(frame)
+            # 画好再存：网页上看到的就是「检测结果」，不用再猜它认到了什么
+            annotated = _overlay(draw_rings(draw_blocks(frame, blocks), rings), det)
             with _vision_lock:
                 _vision.update(
                     line=det.offset if det else None,
@@ -115,12 +126,41 @@ def _vision_worker(cam, line_det, block_det, ring_det, stop_evt: threading.Event
                     w=frame.shape[1],
                     t=time.monotonic(),
                     err="",
+                    frame=annotated,
                 )
         except Exception as exc:  # noqa: BLE001
             with _vision_lock:
                 _vision["err"] = f"{type(exc).__name__}: {exc}"
             time.sleep(0.2)
         time.sleep(0.005)
+
+
+def _overlay(frame, det):
+    """在画面上叠一行 ASCII 状态。cv2.putText 画不了中文，别用。"""
+    import cv2
+
+    h, w = frame.shape[:2]
+    if det is not None:
+        x = int((det.offset * 0.5 + 0.5) * w)
+        cv2.line(frame, (x, 0), (x, h), (0, 255, 0), 2)
+        text = f"line {det.offset:+.2f}  conf {det.confidence:.2f}"
+    else:
+        text = "line ---  conf 0.00"
+    cv2.putText(frame, text, (8, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    return frame
+
+
+def _placeholder_jpeg() -> bytes:
+    """没有相机时给网页一张「无画面」的占位图，比裂图友好。"""
+    global _placeholder_cache
+    if _placeholder_cache is None:
+        import cv2
+        import numpy as np
+
+        img = np.full((360, 640, 3), 24, np.uint8)
+        cv2.putText(img, "no camera", (196, 188), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (110, 110, 110), 2)
+        _placeholder_cache = cv2.imencode(".jpg", img)[1].tobytes()
+    return _placeholder_cache
 
 
 def _vision_payload() -> dict:
@@ -206,6 +246,13 @@ PAGE = r"""<!DOCTYPE html>
   button:active{background:#333}
   #stop{background:#7a2020;border-color:#a33}
   .ok{color:#4caf50}.bad{color:#e05a5a}
+  #cambox{margin-top:1vh;width:min(94vw,520px);border:1px solid #333;border-radius:10px;
+          padding:6px 10px;background:#121212}
+  #cambox summary{cursor:pointer;color:#bbb;font-size:15px;outline:none}
+  #cambox summary::-webkit-details-marker{display:none}
+  #cam{display:block;width:100%;height:auto;max-height:34vh;object-fit:contain;
+       background:#000;border-radius:6px;margin-top:6px}
+  #camstate{color:#888;font-size:13px;margin-left:8px}
   #liftbox{margin-top:1.5vh;width:min(92vw,520px);border:1px solid #333;
            border-radius:10px;padding:8px 12px;background:#181818}
   #liftbox summary{cursor:pointer;color:#bbb;font-size:15px;outline:none}
@@ -228,6 +275,10 @@ PAGE = r"""<!DOCTYPE html>
 </style>
 </head>
 <body>
+  <details id="cambox" open>
+    <summary>摄像头 <span id="camstate">连接中…</span></summary>
+    <img id="cam" src="/video" alt="camera">
+  </details>
   <div id="pad"><div id="knob"></div></div>
   <div id="readout">拖动摇杆，或用 W A S D / 方向键</div>
   <div id="hz">上报 0.0 Hz</div>
@@ -436,14 +487,19 @@ function showRun(r){
 }
 
 const rvis=document.getElementById('rvis');
+const camstate=document.getElementById('camstate');
 function showVision(v){
   if(!v){rvis.textContent='视觉 未启动';return;}
   if(v.age>3){
     rvis.textContent='视觉 无画面'+(v.err?(' · '+v.err):'');
     rvis.className='bad';
+    camstate.textContent='无画面';
+    camstate.className='bad';
     return;
   }
   rvis.className='';
+  camstate.className='';
+  camstate.textContent=(v.age*1000|0)+'ms';
   const line=(v.line===null||v.line===undefined)?'—':(v.line>=0?'+':'')+v.line.toFixed(2);
   rvis.textContent='视觉 线 '+line+' (置信 '+v.conf.toFixed(2)+')  块 '+v.blocks+'  环 '+v.rings
                    +'  '+(v.age*1000|0)+'ms';
@@ -546,8 +602,75 @@ class Handler(BaseHTTPRequestHandler):
                 "vision": _vision_payload(),
             }
             self._send(200, json.dumps(data).encode(), "application/json")
+        elif self.path.split("?")[0] == "/video":
+            self._stream_video()
+        elif self.path.split("?")[0] in ("/snapshot", "/jpg"):
+            self._send_snapshot()
         else:
             self._send(404, b"not found")
+
+    # -- 视频流 ---------------------------------------------------------
+    def _write_part(self, data: bytes) -> None:
+        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ")
+        self.wfile.write(str(len(data)).encode())
+        self.wfile.write(b"\r\n\r\n")
+        self.wfile.write(data)
+        self.wfile.write(b"\r\n")
+
+    def _stream_video(self) -> None:
+        """MJPEG 流。浏览器用 <img src="/video"> 就能直接显示。"""
+        import cv2
+
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        global _video_clients
+        with _video_lock:
+            _video_clients += 1
+        last = -1
+        try:
+            while True:
+                snap = _vision_snapshot()
+                frame = snap.get("frame")
+                if frame is None:
+                    self._write_part(_placeholder_jpeg())
+                    time.sleep(0.5)
+                    continue
+                if snap["seq"] == last:
+                    time.sleep(0.02)
+                    continue
+                last = snap["seq"]
+                h, w = frame.shape[:2]
+                if w > 640:
+                    frame = cv2.resize(frame, (640, max(1, int(h * 640 / w))))
+                ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                if not ok:
+                    continue
+                self._write_part(buf.tobytes())
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with _video_lock:
+                _video_clients -= 1
+
+    def _send_snapshot(self) -> None:
+        """单张 JPEG，方便用脚本抓图看检测效果。"""
+        import cv2
+
+        snap = _vision_snapshot()
+        frame = snap.get("frame")
+        if frame is None:
+            self._send(200, _placeholder_jpeg(), "image/jpeg")
+            return
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if not ok:
+            self._send(500, b"encode failed")
+            return
+        self._send(200, buf.tobytes(), "image/jpeg")
 
     def do_POST(self) -> None:  # noqa: N802
         u = urlparse(self.path)
@@ -846,6 +969,8 @@ def main() -> int:
                     task=task,
                     frame_w=snap["w"],
                     frame_h=snap["h"],
+                    enc_l=st.enc_l if st else 0,
+                    enc_r=st.enc_r if st else 0,
                 )
                 cmd = zone.step(ctx)
                 # 升降动作由 Zone 提出请求、这里真正下发，Zone 本身不碰串口

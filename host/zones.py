@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from line_follow import LineFollower
@@ -35,6 +36,9 @@ class Ctx:
     task: object | None = None  # fsm.Task
     frame_w: int = 640
     frame_h: int = 480
+    #: 左右轮编码器累计计数，来自 FB_STATE。转弯角度靠它积分，不用定时。
+    enc_l: int = 0
+    enc_r: int = 0
 
 
 @dataclass
@@ -78,9 +82,13 @@ class ZoneParams:
     a_cooldown: float = 1.2  # 推完这段时间内不认新方块，防止反复触发
 
     # ---- B/C 区共用：左转正对托盘 ----
-    #: 原地左转的角速度（rad/s）和持续时间。没 IMU，靠标定：转 90° 用多久。
+    #: 原地左转的角速度上限（rad/s）和**目标角度（度）**。
+    #: 角度用编码器积分算，不用定时：定时得随电量、地面、负载变，编码器不用。
+    #: 精度只取决于 TICKS_PER_METER 和 WHEEL_BASE 标得准不准（bringup.py）。
     turn_w: float = 0.9
-    turn_time: float = 1.75  # 0.9 * 1.75 ≈ 1.57 rad ≈ 90°
+    turn_deg: float = 90.0
+    #: 兜底：这么久还没转到位就强制结束（编码器没反馈/打滑/参数错时别卡死）。
+    turn_time_max: float = 6.0
 
     # ---- B 区：抓取 ----
     b_seek_v: float = 0.12
@@ -138,11 +146,13 @@ class Zone:
         self._count = 0
         #: 本区希望的循迹前进速度（mm/s），None 表示沿用全局默认。
         self.track_speed: float | None = None
+        self._enc0: tuple[int, int] | None = None
 
     # -- 工具 ----------------------------------------------------------
     def _set_phase(self, phase: str) -> None:
         self.phase = phase
         self._phase_t = 0.0
+        self._enc0 = None  # 换相位就重新记编码器起点
 
     def _track(self, ctx: Ctx):
         return self.follower.update(ctx.ir, ctx.line, ctx.dt, ctx.conf)
@@ -168,20 +178,38 @@ class Zone:
 
     # -- B/C 区共用：原地左转正对托盘 ------------------------------------
     def _phase_turn(self, ctx: Ctx) -> Cmd:
-        """原地左转固定角度，让托盘上的三个位置横着排在车头前面。
+        """原地左转，角度由编码器积分算出来。
 
-        为什么原地转：差速车转弯时前进会画弧，弧的半径不确定，转完车头
-        对得不准。原地转（v=0）只有航向变化，标定一个时间就够。
+        差速车原地转时，左右轮走反方向，转过的角度就是
 
-        为什么必须转：沿黑线走的时候三个位置排成一列在左侧，不转就永远
+            Δθ = (Δenc_r − Δenc_l) / (TICKS_PER_METER × WHEEL_BASE)
+
+        比定时准得多：定时会随电量、地面摩擦、负载漂，编码器不会。代价是
+        依赖 TICKS_PER_METER / WHEEL_BASE 标得准（tools/bringup.py）。
+
+        为什么必须转：沿黑线走的时候三个位置排成一列在左边，不转就永远
         只有一个位置能对上叉子。转 90 度之后三个位置横着排开，正好对上
         叉子上三个 150mm 的缺口——「对准一个就都对准了」。
         """
-        self.note = f"左转对准托盘 {self._phase_t:.1f}/{self.p.turn_time:.1f}s"
-        if self._phase_t >= self.p.turn_time:
+        from params import TICKS_PER_METER, WHEEL_BASE
+
+        if self._enc0 is None:
+            self._enc0 = (ctx.enc_l, ctx.enc_r)
+
+        dr = ctx.enc_r - self._enc0[1]
+        dl = ctx.enc_l - self._enc0[0]
+        denom = max(1.0, TICKS_PER_METER * WHEEL_BASE)
+        turned_deg = math.degrees((dr - dl) / denom)
+
+        self.note = f"左转 {turned_deg:+.0f}° / {self.p.turn_deg:.0f}°"
+        if turned_deg >= self.p.turn_deg or self._phase_t >= self.p.turn_time_max:
             self._set_phase("align")
-            return Cmd(0.0, 0.0, note="转完了，开始对准")
-        return Cmd(0.0, self.p.turn_w, note=self.note)
+            return Cmd(0.0, 0.0, note=f"转过 {turned_deg:.0f}°，开始对准")
+
+        # 剩余角度越大转越快，快到目标时减速，避免冲过头
+        remain_rad = math.radians(self.p.turn_deg - turned_deg)
+        w = min(self.p.turn_w, max(0.35, remain_rad / 0.25))
+        return Cmd(0.0, w, note=self.note)
 
 
 # ---------------------------------------------------------------- 基础任务

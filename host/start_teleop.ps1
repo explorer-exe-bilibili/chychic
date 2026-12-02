@@ -65,13 +65,21 @@ if ($LASTEXITCODE -ne 0) {
     if ($Camera) { $Camera = "" }
 }
 
-# ---- list cameras when selecting by name ----
+# ---- list cameras when selecting by name, and fall back if it is gone ----
 if ($Camera -ne "" -and -not ($Camera -match '^-?\d+$')) {
     $names = & $py -c "import sys; sys.path.insert(0, '.'); from vision.camera import Camera; print(chr(10).join(Camera.list_devices()))" 2>$null
-    if ($names) {
+    $list = @()
+    if ($names) { $list = @($names | Where-Object { $_ -ne "" }) }
+    if ($list.Count -gt 0) {
         Say "Cameras:" "DarkGray"
         $i = 0
-        foreach ($n in $names) { Say ("  [$i] $n") "DarkGray"; $i++ }
+        foreach ($n in $list) { Say ("  [$i] $n") "DarkGray"; $i++ }
+        $hit = $false
+        foreach ($n in $list) { if ($n -like "*$Camera*") { $hit = $true; break } }
+        if (-not $hit) {
+            Say ("Camera '$Camera' not found, falling back to [0] " + $list[0]) "Yellow"
+            $Camera = "0"
+        }
     }
 }
 
