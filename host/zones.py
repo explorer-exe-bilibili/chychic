@@ -62,8 +62,13 @@ class ZoneParams:
     """所有区的可调参数。上赛道就调这一坨，代码不用动。"""
 
     # ---- A 区：推方块 ----
-    a_trigger: float = 0.62  # 方块下沿超过画面高度的这个比例就开始接近
+    a_trigger: float = 0.62  # 方块下沿超过画面高度的这个比例，作为「够近」的辅助判据
     a_contact: float = 0.80  # 再近到这个比例，认为铲子已经顶上
+    #: 方块**宽度**占画面宽度的比例。相机是俯视的，纵向位置在很远处就已经
+    #: 够了，拿它当距离判据会让车在 2 米外就开始转向。宽度随距离变化明显得多：
+    #: 100mm 方块在 0.5m 处约占 17%，2m 处只有 4%。
+    a_min_width: float = 0.10  # 小于这个宽度就当没看见，继续循迹
+    a_contact_width: float = 0.22  # 宽到这个程度才认为铲子已经贴上
     a_approach_v: float = 0.18
     a_align_k: float = 0.9  # 对准方块时的转向增益
     a_push_v: float = 0.14
@@ -242,9 +247,10 @@ class ZoneA(Zone):
 
         offset = block.offset(ctx.frame_w)
         bottom_frac = block.bottom() / max(1, ctx.frame_h)
+        width_frac = block.width / max(1, ctx.frame_w)
         w = self._steer(offset, self.p.a_align_k, 1.2)
-        self.note = f"接近 {block.color} off={offset:+.2f} 近={bottom_frac:.2f}"
-        if bottom_frac >= self.p.a_contact:
+        self.note = f"接近 {block.color} off={offset:+.2f} 宽={width_frac:.2f}"
+        if width_frac >= self.p.a_contact_width and bottom_frac >= self.p.a_contact:
             self._set_phase("push")
         return Cmd(self.p.a_approach_v, w, note=self.note)
 
@@ -283,19 +289,29 @@ class ZoneA(Zone):
 
     # -- 挑选目标 ------------------------------------------------------
     def _pick_block(self, ctx: Ctx, prefer: str = ""):
-        """从检测结果里挑一个该处理的方块。只看画面下半部分，避免远处误触发。"""
-        candidates = [
-            b
-            for b in ctx.blocks
-            if b.color in self.PUSH_TO and b.bottom() / max(1, ctx.frame_h) >= self.p.a_trigger
-        ]
+        """挑一个该处理的方块。
+
+        远近用**宽度**判断，不用下沿位置：相机俯视时下沿在很远处就已经
+        偏下，拿它当距离判据会让车在两米外就开始转向（实测出现过）。
+        """
+        candidates = []
+        for b in ctx.blocks:
+            if b.color not in self.PUSH_TO:
+                continue
+            width_frac = b.width / max(1, ctx.frame_w)
+            bottom_frac = b.bottom() / max(1, ctx.frame_h)
+            if width_frac < self.p.a_min_width:
+                continue
+            if bottom_frac < self.p.a_trigger:
+                continue
+            candidates.append(b)
         if not candidates:
             return None
         if prefer:
             same = [b for b in candidates if b.color == prefer]
             if same:
                 candidates = same
-        return max(candidates, key=lambda b: b.bottom())
+        return max(candidates, key=lambda b: b.width)
 
 
 # ---------------------------------------------------------------- B 区
