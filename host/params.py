@@ -57,6 +57,12 @@ V_CRUISE = 0.30
 #: 下位机看门狗超时，必须和固件 APP_WDOG_TIMEOUT_MS 一致（秒）
 WDOG_TIMEOUT = 0.200
 
+# 升降标定（标定页第③步会写进 params.json，启动时自动下发）
+#: 每毫米多少个编码器计数，0 表示还没标
+LIFT_COUNTS_PER_MM = 0.0
+#: 升降软件行程上限，毫米
+LIFT_MAX_MM = 70
+
 
 def as_dict() -> dict:
     return {

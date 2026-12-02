@@ -871,7 +871,9 @@ $('lapply').onclick=async()=>{
   await fetch('/lift?action=config&cpm='+cpm.toFixed(2)+'&max='+mx,{method:'POST'});
   await new Promise(r=>setTimeout(r,400));
   await fetch('/lift?action=zero',{method:'POST'});
-  $('lapplyMsg').textContent='已下发：'+cpm.toFixed(2)+' counts/mm，行程 '+mx+'mm，并在当前位置设零';
+  // 顺手写进 params.json，下次启动自动下发，不用每次上电重标
+  await fetch('/calib/save?cpm='+cpm.toFixed(2)+'&liftmax='+mx,{method:'POST'});
+  $('lapplyMsg').textContent='已下发并存盘：'+cpm.toFixed(2)+' counts/mm，行程 '+mx+'mm';
   $('lapplyMsg').className='ok';
 };
 </script></body></html>
@@ -1076,6 +1078,16 @@ class Handler(BaseHTTPRequestHandler):
             if "wb" in q:
                 try:
                     data["WHEEL_BASE"] = float(q["wb"][0])
+                except ValueError:
+                    pass
+            if "cpm" in q:
+                try:
+                    data["LIFT_COUNTS_PER_MM"] = float(q["cpm"][0])
+                except ValueError:
+                    pass
+            if "liftmax" in q:
+                try:
+                    data["LIFT_MAX_MM"] = int(float(q["liftmax"][0]))
                 except ValueError:
                     pass
             if not data:
@@ -1363,6 +1375,7 @@ def main() -> int:
     last_print = time.monotonic()
     t_loop = time.monotonic()
     last_lf_speed: float | None = None
+    lift_cfg_sent = False
     errors = 0
     while True:
         try:
@@ -1393,6 +1406,9 @@ def main() -> int:
                 # 标定运动优先：车自己走，不用手推，不会打滑
                 mcu.manual(calib_v, calib_w)
             elif zone_active and zone is not None:
+                if not lift_cfg_sent and params.LIFT_COUNTS_PER_MM > 0 and mcu.is_online():
+                    mcu.lift_config(params.LIFT_COUNTS_PER_MM, params.LIFT_MAX_MM)
+                    lift_cfg_sent = True
                 snap = _vision_snapshot()
                 st = mcu.state
                 ctx = zones.Ctx(
