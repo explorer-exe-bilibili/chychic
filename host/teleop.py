@@ -253,6 +253,17 @@ PAGE = r"""<!DOCTYPE html>
   #dpad button{width:72px;height:72px;border-radius:12px;font-size:26px;padding:0;
                background:#1b1b1b;border:1px solid #444;color:#ccc;touch-action:none}
   #dpad button:active{background:#2a4a6a;border-color:#4a8fd0}
+  #sliders{display:none;flex-direction:column;gap:10px;margin-top:2vh;width:min(86vw,420px)}
+  .srow{display:flex;align-items:center;gap:10px}
+  .slab{width:38px;font-size:14px;color:#999}
+  .sval{width:40px;text-align:right;font-size:14px;color:#4fc3f7;font-variant-numeric:tabular-nums}
+  .hslider{flex:1;height:36px}
+  .vslider{flex:1;height:36px}
+  #limitbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:1.5vh;
+            font-size:13px;color:#999}
+  #limitbar input{width:64px;background:#111;color:#ddd;border:1px solid #444;
+                  border-radius:5px;padding:5px;font-size:13px}
+  #limitbar button{padding:5px 10px;font-size:13px}
   #hz{font-size:13px;color:#666;margin-top:6px;font-variant-numeric:tabular-nums}
   #row{display:flex;gap:12px;margin-top:2vh;align-items:center}
   button{background:#222;color:#ddd;border:1px solid #444;border-radius:8px;
@@ -294,14 +305,28 @@ PAGE = r"""<!DOCTYPE html>
     <img id="cam" src="/video" alt="camera">
   </details>
   <div id="pad"><div id="knob"></div></div>
-  <div id="dpad">
-    <span></span><button data-dir="up">▲</button><span></span>
-    <button data-dir="left">◀</button><span></span><button data-dir="right">▶</button>
-    <span></span><button data-dir="down">▼</button><span></span>
+  <div id="sliders">
+    <div class="srow">
+      <span class="slab">前进</span>
+      <input id="sv" type="range" min="-100" max="100" step="5" value="0" class="vslider">
+      <span class="sval" id="svv">0</span>
+    </div>
+    <div class="srow">
+      <span class="slab">转向</span>
+      <input id="sw" type="range" min="-100" max="100" step="5" value="0" class="hslider">
+      <span class="sval" id="swv">0</span>
+    </div>
   </div>
   <div id="modebar">
     <button id="m-knob" class="mbtn on">圆盘</button>
-    <button id="m-dpad" class="mbtn">十字</button>
+    <button id="m-dpad" class="mbtn">双滑块</button>
+  </div>
+  <div id="limitbar">
+    <label>v-max <input id="lv" type="number" step="0.05" min="0.05" max="2" value="__MAXV__"></label>
+    <label>w-max <input id="lw" type="number" step="0.1" min="0.1" max="4" value="__MAXW__"></label>
+    <label>升降上限 <input id="ll" type="number" step="50" min="100" max="1000" value="1000"></label>
+    <button id="lapply">应用</button>
+    <span id="lmsg"></span>
   </div>
   <div id="readout">拖动摇杆，或用 W A S D / 方向键</div>
   <div id="hz">上报 0.0 Hz</div>
@@ -357,7 +382,8 @@ PAGE = r"""<!DOCTYPE html>
 const pad=document.getElementById('pad'),knob=document.getElementById('knob'),
       out=document.getElementById('readout'),linkEl=document.getElementById('link');
 let v=0,w=0,active=false,dead=false;
-const MAXV=__MAXV__,MAXW=__MAXW__;
+const MAXV0=__MAXV__,MAXW0=__MAXW__;
+let MAXV=MAXV0, MAXW=MAXW0;
 
 function setKnob(x,y){ // x,y in [-1,1]
   knob.style.left=(39+x*39)+'%'; knob.style.top=(39-y*39)+'%';
@@ -404,41 +430,55 @@ document.getElementById('stop').onclick=()=>{
 // 十字模式下 v 和 w 互斥：要么只直行（w=0），要么只原地转（v=0）。
 // 模拟摇杆很难把 w 精确压到 0，走不直；十字直接给满幅单轴，正好是
 // 「只走直线」「只转弯」这两个最常用的动作。
-const padEl=document.getElementById('pad'), dpadEl=document.getElementById('dpad');
+const padEl=document.getElementById('pad'), dpadEl=document.getElementById('sliders');
 const btnKnob=document.getElementById('m-knob'), btnDpad=document.getElementById('m-dpad');
-let ctrlMode='knob';
+const sv=document.getElementById('sv'), sw=document.getElementById('sw');
+const svv=document.getElementById('svv'), swv=document.getElementById('swv');
+let ctrlMode='knob', liftMaxDuty=1000;
 
 function setCtrlMode(m){
   ctrlMode=m;
   v=0; w=0; dead=false;
   padEl.style.display = (m==='knob') ? 'block' : 'none';
-  dpadEl.style.display = (m==='dpad') ? 'grid' : 'none';
+  dpadEl.style.display = (m==='dpad') ? 'flex' : 'none';
   btnKnob.classList.toggle('on', m==='knob');
   btnDpad.classList.toggle('on', m==='dpad');
   if(m==='knob'){ setKnob(0,0); out.textContent='拖动摇杆，或用 W A S D'; }
-  else { out.textContent='按方向键：▲▼ 直行，◀▶ 原地转'; }
+  else { sv.value=0; sw.value=0; svv.textContent='0'; swv.textContent='0';
+         out.textContent='上下=直行，左右=转向，松开回中'; }
 }
 btnKnob.onclick=()=>setCtrlMode('knob');
 btnDpad.onclick=()=>setCtrlMode('dpad');
 
-function dirToVW(d){
-  if(d==='up')    return [ MAXV, 0];
-  if(d==='down')  return [-MAXV, 0];
-  if(d==='left')  return [0,  MAXW];   // w>0 左转
-  if(d==='right') return [0, -MAXW];
-  return [0,0];
+// 两个一维滑块：竖直管 v，水平管 w。松开自动回中，所以「只直行」就是
+// 转向滑块停在 0 —— 这是模拟摇杆做不到的。
+function applySliders(){
+  const pv=parseInt(sv.value,10)/100, pw=parseInt(sw.value,10)/100;
+  v=pv*MAXV; w=-pw*MAXW;      // 滑块向右 = 右转 = w 为负
+  svv.textContent=sv.value; swv.textContent=sw.value;
+  out.textContent=`前进 ${v.toFixed(2)} m/s   转向 ${(-w).toFixed(2)} rad/s`;
 }
-document.querySelectorAll('[data-dir]').forEach(b=>{
-  const d=b.dataset.dir;
-  const press=e=>{ e.preventDefault(); const [v2,w2]=dirToVW(d); v=v2; w=w2; dead=false;
-                   out.textContent='▲▼ 直行 ◀▶ 转弯：'+d; };
-  const release=e=>{ v=0; w=0; out.textContent='已停'; };
-  b.addEventListener('pointerdown',press);
-  ['pointerup','pointercancel','pointerleave'].forEach(k=>b.addEventListener(k,release));
+function recenter(){ sv.value=0; sw.value=0; applySliders(); }
+sv.addEventListener('input',applySliders);
+sw.addEventListener('input',applySliders);
+['pointerup','pointercancel','pointerleave'].forEach(k=>{
+  sv.addEventListener(k,recenter); sw.addEventListener(k,recenter);
 });
 
-// 键盘在两种模式下都可用
-document.addEventListener('keyup',()=>{ if(ctrlMode==='dpad'){v=0;w=0;} });
+// ---- 限幅配置 ----------------------------------------------------------
+// 服务端也会再夹一次，前端改了超不过去；这里同步是为了滑块量程跟着变。
+document.getElementById('lapply').onclick=async()=>{
+  const lv=document.getElementById('lv'), lw=document.getElementById('lw');
+  const ll=document.getElementById('ll'), msg=document.getElementById('lmsg');
+  const q=new URLSearchParams({vmax:lv.value, wmax:lw.value, liftmax:ll.value});
+  try{
+    const r=await (await fetch('/limits?'+q,{method:'POST'})).json();
+    if(r.ok){
+      MAXV=r.v_max; MAXW=r.w_max; liftMaxDuty=r.lift_max;
+      msg.textContent='已应用'; msg.className='ok';
+    }else{ msg.textContent=r.msg||'失败'; msg.className='bad'; }
+  }catch(e){ msg.textContent='断连'; msg.className='bad'; }
+};
 
 // ---- 升降台 --------------------------------------------------------------
 const lstate=document.getElementById('lstate'), lmsg=document.getElementById('lmsg'),
@@ -746,6 +786,7 @@ class Handler(BaseHTTPRequestHandler):
     lift_cpm = 0.0
     lift_max = 0
     lf_speed = 200.0
+    lift_duty_max = 1000
     task_text = ""
     follower: LineFollower | None = None
     zone_params: zones.ZoneParams | None = None
@@ -879,6 +920,28 @@ class Handler(BaseHTTPRequestHandler):
             if self.mcu:
                 self.mcu.estop()
             self._send(200, b'{"ok":true}')
+            return
+
+        if u.path == "/limits":
+            # 运行中改限幅：服务端仍然是最权威的一道夹子
+            try:
+                vmax = float(q.get("vmax", [str(self.max_v)])[0])
+                wmax = float(q.get("wmax", [str(self.max_w)])[0])
+                lmax = int(float(q.get("liftmax", ["1000"])[0]))
+            except ValueError:
+                self._send(400, json.dumps({"ok": False, "msg": "参数不对"}).encode(), "application/json")
+                return
+            vmax = max(0.05, min(2.0, vmax))
+            wmax = max(0.1, min(4.0, wmax))
+            lmax = max(100, min(1000, lmax))
+            Handler.max_v = vmax
+            Handler.max_w = wmax
+            Handler.lift_duty_max = lmax
+            self._send(
+                200,
+                json.dumps({"ok": True, "v_max": vmax, "w_max": wmax, "lift_max": lmax}).encode(),
+                "application/json",
+            )
             return
 
         if u.path == "/calib/move":
