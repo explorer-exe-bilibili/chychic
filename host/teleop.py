@@ -737,7 +737,34 @@ CALIB_PAGE = r"""<!DOCTYPE html>
   <div class="hint" id="wbHint"></div>
 </div>
 
-<h2>③ 保存</h2>
+<h2>③ 标升降 counts_per_mm</h2>
+<div class="box">
+  <div class="hint">点动走一段（<b>不需要先标定</b>，点动是直接给占空比的），
+  停下后用尺子量载物台实际升了多少 mm。</div>
+  <div class="hint" id="lst">升降 —</div>
+  <div class="row">
+    <button id="ljup">↑ 点动上升</button>
+    <button id="ljdn">↓ 点动下降</button>
+    <button id="ljstop">停</button>
+  </div>
+  <div class="row">
+    占空比 <input id="lduty" type="number" value="600" step="50" min="100" max="1000"> ‰
+  </div>
+  <div class="row">
+    <button id="l0">记起点</button>
+    <button id="l1">记终点</button>
+    <input id="lmm" type="number" value="30" step="1"> mm
+  </div>
+  <div class="num" id="cpmOut">—</div>
+  <div class="hint" id="cpmHint"></div>
+  <div class="row">
+    行程上限 <input id="lmaxmm" type="number" value="70" step="1" min="10" max="100"> mm
+    <button id="lapply">下发标定并设零</button>
+  </div>
+  <div class="hint" id="lapplyMsg"></div>
+</div>
+
+<h2>④ 保存</h2>
 <div class="box">
   <div class="hint">写到 host/params.json，下次启动自动生效。</div>
   <div class="row"><button id="save">保存到 params.json</button><button id="halt">停车</button></div>
@@ -803,6 +830,56 @@ $('save').onclick=async()=>{
   const r=await (await fetch('/calib/save?'+q,{method:'POST'})).json();
   $('saveMsg').textContent = r.ok ? ('已写入 '+r.path) : ('失败：'+r.msg);
   $('saveMsg').className = r.ok ? 'ok' : 'warn';
+};
+
+// ---- 升降标定 ----------------------------------------------------------
+let l0enc=null, ljTimer=null;
+
+function liftText(l){
+  if(!l){ return '升降 —'; }
+  return '升降 '+l.state_cn+'  位置 '+l.pos.toFixed(1)+'mm  编码器 '+l.enc
+       + (l.referenced?'  已设零':'  未设零');
+}
+async function liftTick(){
+  try{
+    const s=await (await fetch('/state')).json();
+    if(s.lift){ $('lst').textContent=liftText(s.lift); window._lenc=s.lift.enc; }
+  }catch(e){}
+}
+setInterval(liftTick,300); liftTick();
+
+async function jog(pwm){ await fetch('/lift?action=jog&pwm='+pwm,{method:'POST'}); }
+function hold(btn,sign){
+  const start=()=>{ if(ljTimer) return;
+    const duty=parseInt($('lduty').value,10)||600;
+    jog(sign*duty); ljTimer=setInterval(()=>jog(sign*duty),100); };
+  const stop=()=>{ if(ljTimer){ clearInterval(ljTimer); ljTimer=null; } jog(0); };
+  btn.addEventListener('pointerdown',e=>{e.preventDefault();start();});
+  ['pointerup','pointercancel','pointerleave'].forEach(k=>btn.addEventListener(k,stop));
+}
+hold($('ljup'),+1); hold($('ljdn'),-1);
+$('ljstop').onclick=()=>{ if(ljTimer){clearInterval(ljTimer);ljTimer=null;} jog(0); };
+
+$('l0').onclick=()=>{ l0enc=window._lenc; $('cpmHint').textContent='起点编码器 '+l0enc; };
+$('l1').onclick=()=>{
+  const e1=window._lenc, mm=parseFloat($('lmm').value)||30;
+  if(l0enc===null){ $('cpmHint').textContent='先记起点'; return; }
+  const d=Math.abs(e1-l0enc);
+  if(!d){ $('cpmHint').textContent='编码器没动，检查点动和接线'; return; }
+  const cpm=d/mm;
+  $('cpmOut').textContent='COUNTS_PER_MM = '+cpm.toFixed(2);
+  $('cpmHint').textContent='编码器走了 '+d+'，实际 '+mm+'mm';
+  window._cpm=cpm;
+};
+$('lapply').onclick=async()=>{
+  const cpm=window._cpm;
+  const mx=parseFloat($('lmaxmm').value)||70;
+  if(!cpm){ $('lapplyMsg').textContent='先量出 counts_per_mm'; return; }
+  await fetch('/lift?action=config&cpm='+cpm.toFixed(2)+'&max='+mx,{method:'POST'});
+  await new Promise(r=>setTimeout(r,400));
+  await fetch('/lift?action=zero',{method:'POST'});
+  $('lapplyMsg').textContent='已下发：'+cpm.toFixed(2)+' counts/mm，行程 '+mx+'mm，并在当前位置设零';
+  $('lapplyMsg').className='ok';
 };
 </script></body></html>
 """
