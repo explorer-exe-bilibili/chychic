@@ -19,7 +19,7 @@
 #>
 param(
     [string]$Port = "ble",
-    [string]$Camera = "0",
+    [string]$Camera = "Integrated",
     [int]$HttpPort = 8000,
     [double]$LfSpeed = 120.0,
     [string]$LiftCpm = "",
@@ -51,6 +51,18 @@ if ($LASTEXITCODE -ne 0) {
     Say "缺少 opencv / numpy，视觉用不了。装一下：" "Yellow"
     Say "    $py -m pip install opencv-python numpy" "Yellow"
     if ($Camera) { $Camera = "" }   # 没 cv2 就别开相机了
+}
+
+# ---- 相机按名字选，顺便把可用列表打出来 ----
+if ($Camera -ne "" -and $Camera -match '^-?\d+$') {
+    # 数字就直接用
+} elseif ($Camera -ne "") {
+    $names = & $py -c "import sys; sys.path.insert(0,'.'); from vision.camera import Camera; print('\n'.join(Camera.list_devices()))" 2>$null
+    if ($names) {
+        Say "可用摄像头：" "DarkGray"
+        $i = 0
+        foreach ($n in $names) { Say ("  [$i] $n") "DarkGray"; $i++ }
+    }
 }
 
 # ---- 拼参数 ----

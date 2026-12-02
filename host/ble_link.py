@@ -43,6 +43,12 @@ class BleLink:
     断了 2 秒后自动重连，不需要上层干预。
     """
 
+    #: BLE 一个连接间隔只能送一两个包。控制回路按 50Hz 发 CMD_VEL 会把链路
+    #: 打满——实测几秒后下位机的遥测就停了（tick 不再变化）。所以速度和心跳
+    #: 限到下面这两个频率；模式切换、急停、升降指令不受限，它们很少且要紧。
+    MAX_VEL_HZ = 20.0
+    MAX_PING_HZ = 5.0
+
     def __init__(
         self,
         address: str | None = None,
@@ -77,6 +83,9 @@ class BleLink:
         self._inbox = bytearray()
         self._inbox_lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._last_vel = 0.0
+        self._last_ping = 0.0
+        self._throttled = 0
 
         self._client = None
         self._connected = threading.Event()
@@ -88,8 +97,9 @@ class BleLink:
         self._thread.start()
         self._submit(self._supervise())
 
-        # 等第一次连上再返回，连不上就把原因说清楚
-        if not self._connected.wait(timeout=connect_timeout + scan_timeout):
+        # 等第一次连上再返回，连不上就把原因说清楚。
+        # 时间是「扫描 + 连接」两段之和，留点余量。
+        if not self._connected.wait(timeout=scan_timeout + connect_timeout + 5.0):
             reason = self._last_error or "超时"
             self.close()
             raise RuntimeError(f"连不上 BLE 设备（{reason}）")
@@ -102,11 +112,24 @@ class BleLink:
     def _submit(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
-    async def _resolve_address(self):
+    async def _resolve_device(self):
+        """返回一个 BLEDevice。**必须先扫一遍**。
+
+        Windows 上直接 BleakClient("48:87:...") 经常报 "device not found"：
+        WinRT 的 FromBluetoothAddressAsync 只认系统缓存里的设备。先用
+        find_device_by_address 扫一次，把设备对象拿到手再连就稳了。
+        """
         from bleak import BleakScanner
 
         if self.address:
-            return self.address
+            dev = await BleakScanner.find_device_by_address(self.address, timeout=self.scan_timeout)
+            if dev is not None:
+                return dev
+            if not self._scan_allowed:
+                raise RuntimeError(f"扫不到地址 {self.address}")
+            # 地址变了（换了模块）就退回按名字扫
+            self.address = None
+
         found = await BleakScanner.discover(timeout=self.scan_timeout, return_adv=True)
         best = None
         for dev, adv in found.values():
@@ -114,10 +137,10 @@ class BleLink:
             if dev_name == self.name.upper() or self.name.upper() in dev_name:
                 rssi = adv.rssi if adv else -999
                 if best is None or rssi > best[1]:
-                    best = (dev.address, rssi)
+                    best = (dev, rssi)
         if best is None:
             raise RuntimeError(f"没扫到名字含 {self.name!r} 的设备")
-        self.address = best[0]
+        self.address = best[0].address
         return best[0]
 
     async def _supervise(self) -> None:
@@ -126,12 +149,12 @@ class BleLink:
 
         while not self._closing.is_set():
             try:
-                address = await self._resolve_address()
+                device = await self._resolve_device()
 
                 def on_disconnect(_client) -> None:
                     self._connected.clear()
 
-                client = BleakClient(address, disconnected_callback=on_disconnect, timeout=self.connect_timeout)
+                client = BleakClient(device, disconnected_callback=on_disconnect, timeout=self.connect_timeout)
                 await client.connect()
                 await client.start_notify(self.char_uuid, self._on_notify)
                 self._client = client
@@ -179,12 +202,22 @@ class BleLink:
             self._dropped += 1
 
     def send_vel(self, v: float, w: float) -> None:
+        now = time.monotonic()
+        if now - self._last_vel < 1.0 / self.MAX_VEL_HZ:
+            self._throttled += 1
+            return
+        self._last_vel = now
         self._write(lambda s: p.encode_vel_mm(v * 1000.0, w, s))
 
     def send_mode(self, mode: int) -> None:
         self._write(lambda s: p.encode_mode(mode, s))
 
     def send_ping(self) -> None:
+        now = time.monotonic()
+        if now - self._last_ping < 1.0 / self.MAX_PING_HZ:
+            self._throttled += 1
+            return
+        self._last_ping = now
         self._write(p.encode_ping)
 
     def send_raw(self, builder) -> None:
@@ -225,6 +258,7 @@ class BleLink:
             "crc_errors": self._dec.crc_errors,
             "sent": self._sent,
             "dropped": self._dropped,
+            "throttled": self._throttled,
             "connects": self._connects,
             "connected": self.is_connected,
             "address": self.address,
