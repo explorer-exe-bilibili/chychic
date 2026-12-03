@@ -77,7 +77,11 @@ class ZoneParams:
     a_align_k: float = 0.9  # 对准方块时的转向增益
     a_push_v: float = 0.20
     a_push_w: float = 0.9  # 推的时候的角速度 rad/s。和 v 一起走圆弧，不能原地转
-    a_push_time: float = 1.2  # 圆弧走多久（0.2m/s × 1.2s ≈ 240mm 弧长）
+    #: 圆弧要转过的角度（度）。用编码器积分闭环，不用时间——同样的时间
+    #: 电量不同转过的角度差很多。
+    a_push_deg: float = 100.0
+    #: 兜底：这么久还没转够就停（编码器没反馈/打滑时别卡死）
+    a_push_time_max: float = 5.0
     a_return_v: float = 0.08  # 回线时的前进速度
     a_settle: float = 0.35  # 回正后要稳定这么久才算回到线上
     a_cooldown: float = 1.2  # 推完这段时间内不认新方块，防止反复触发
@@ -337,13 +341,14 @@ class ZoneA(Zone):
         实测原地转推不走——车只在原地打转，叉子原地扫过方块，方块跟着
         转但没有横向位移。必须带前进速度，叉子才会斜着切过去把方块推走。
         """
-        self._push_deg = abs(self._enc_deg(ctx))
-        self.note = f"推 {self._target_color} 走圆弧 {self._phase_t:.1f}s / {self._push_deg:.0f}°"
-        if self._phase_t >= self.p.a_push_time:
+        deg = abs(self._enc_deg(ctx))
+        self._push_deg = deg
+        self.note = f"推 {self._target_color} 走圆弧 {deg:.0f}/{self.p.a_push_deg:.0f}°"
+        if deg >= self.p.a_push_deg or self._phase_t >= self.p.a_push_time_max:
             self.pushed += 1
             self._settle = 0.0
             self._set_phase("recover")
-            return Cmd(0.0, 0.0, note=f"推完第 {self.pushed} 个，回正")
+            return Cmd(0.0, 0.0, note=f"推完第 {self.pushed} 个（转了 {deg:.0f}°），回正")
         return Cmd(self.p.a_push_v, self._turn * self.p.a_push_w, note=self.note)
 
     def _phase_recover(self, ctx: Ctx) -> Cmd:

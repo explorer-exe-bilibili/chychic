@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Start the web teleop on Windows (no phone needed).
 
@@ -77,9 +77,17 @@ if ($Camera -ne "" -and -not ($Camera -match '^-?\d+$')) {
         $hit = $false
         foreach ($n in $list) { if ($n -like "*$Camera*") { $hit = $true; break } }
         if (-not $hit) {
-            Say ("Camera '$Camera' not found, falling back to [0] " + $list[0]) "Yellow"
-            $Camera = "0"
+            # 名字对不上就停下来说清楚，绝不悄悄退回 [0]——那会打开笔记本
+            # 自带的前置摄像头，看到的画面完全不对，排查起来很费劲。
+            Say "Camera '$Camera' not found. Fix the name or pass an index:" "Red"
+            exit 1
         }
+    }
+    else {
+        Say "pygrabber not installed, cannot list cameras by name." "Yellow"
+        Say "  $py -m pip install pygrabber" "Yellow"
+        Say "  or pass an index like -Camera 3" "Yellow"
+        if ($Camera -notmatch '^-?\d+$') { exit 1 }
     }
 }
 
