@@ -30,6 +30,8 @@ static uint8_t stable_samples;
 static uint8_t invalid_samples; /* 已在循迹时连续出现的全白样本数。 */
 static float last_tracking_error; /* 上次生成转向目标时确认的位置偏差。 */
 static uint32_t search_turn_remaining_ms; /* 本次找线剩余的转向时间，毫秒。 */
+/* forward_speed_mm_s：循迹前进速度目标，默认取宏，运行中可由上位机改。 */
+static float forward_speed_mm_s = LINE_FOLLOW_FORWARD_SPEED_MM_S;
 enum {
     LINE_OUTER_LEFT_MASK = 1U << 0,
     LINE_LEFT_MASK = LINE_OUTER_LEFT_MASK | (1U << 1),
@@ -160,7 +162,7 @@ static void line_follow_set_command(line_follow_state_t state, float speed_mm_s,
 static void line_follow_start_search(void) {
     line_follow_clear_corner();
     invalid_samples = 0U;
-    float speed_mm_s = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S);
+    float speed_mm_s = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, forward_speed_mm_s);
     float turn_rad_s = 0.0f;
     if (last_tracking_error != 0.0f) {
         float turn_limit = 2.0f * speed_mm_s / CHASSIS_TRACK_WIDTH_MM;
@@ -234,7 +236,7 @@ static bool line_follow_detect_corner(uint32_t dt_ms) {
 
     corner.remaining_ms = LINE_FOLLOW_CORNER_APPROACH_TIMEOUT_MS;
     corner.center_samples = 0U;
-    float speed_mm_s = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S);
+    float speed_mm_s = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, forward_speed_mm_s);
     line_follow_set_command(LINE_FOLLOW_CORNER_APPROACH, speed_mm_s, 0.0f);
     return true;
 }
@@ -287,10 +289,21 @@ void app_line_follow_init(void) {
     app_line_follow_stop();
 }
 
+void app_line_follow_set_speed(float speed_mm_s) {
+    /* NaN 用区间的否定写法一并挡掉；越界一律忽略，保持上一次的值。 */
+    if (!(speed_mm_s >= LINE_FOLLOW_SPEED_MIN_MM_S && speed_mm_s <= LINE_FOLLOW_SPEED_MAX_MM_S)) {
+        return;
+    }
+    forward_speed_mm_s = speed_mm_s;
+}
+
+float app_line_follow_get_speed(void) {
+    return forward_speed_mm_s;
+}
 void app_line_follow_start(void) {
     follow_status.enabled = true;
     line_follow_reset_tracking();
-    float speed_mm_s = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S);
+    float speed_mm_s = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, forward_speed_mm_s);
     line_follow_set_command(LINE_FOLLOW_ACQUIRING, speed_mm_s, 0.0f);
 }
 
@@ -396,7 +409,7 @@ void app_line_follow_update(uint32_t dt_ms)
 
     if (wide_line) {
         search_turn_remaining_ms = 0U;
-        float speed_mm_s = fminf(LINE_FOLLOW_WIDE_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S);
+        float speed_mm_s = fminf(LINE_FOLLOW_WIDE_SPEED_MM_S, forward_speed_mm_s);
 #ifdef LINE_FOLLOW_STEERING_PID_GAINS
         pid_reset(&steering_pid_state);
         steering_elapsed_s = 0.0f;
@@ -427,7 +440,7 @@ void app_line_follow_update(uint32_t dt_ms)
     last_tracking_error = follow_status.position_error;
     search_turn_remaining_ms = 0U;
     /* 测速、斜坡和 PWM 仍由主循环的 chassis_update 完成。 */
-    line_follow_set_command(LINE_FOLLOW_TRACKING, LINE_FOLLOW_FORWARD_SPEED_MM_S,
+    line_follow_set_command(LINE_FOLLOW_TRACKING, forward_speed_mm_s,
                             angular_speed_rad_s);
 }
 
