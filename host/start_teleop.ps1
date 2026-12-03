@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Start the web teleop on Windows (no phone needed).
 
@@ -25,7 +25,7 @@
 #>
 param(
     [string]$Port = "ble",
-    [string]$Camera = "Integrated",
+    [string]$Camera = "ask",
     [int]$HttpPort = 8000,
     [double]$LfSpeed = 120.0,
     [string]$LiftCpm = "",
@@ -65,30 +65,43 @@ if ($LASTEXITCODE -ne 0) {
     if ($Camera) { $Camera = "" }
 }
 
-# ---- list cameras when selecting by name, and fall back if it is gone ----
-if ($Camera -ne "" -and -not ($Camera -match '^-?\d+$')) {
-    $names = & $py -c "import sys; sys.path.insert(0, '.'); from vision.camera import Camera; print(chr(10).join(Camera.list_devices()))" 2>$null
-    $list = @()
-    if ($names) { $list = @($names | Where-Object { $_ -ne "" }) }
-    if ($list.Count -gt 0) {
-        Say "Cameras:" "DarkGray"
-        $i = 0
-        foreach ($n in $list) { Say ("  [$i] $n") "DarkGray"; $i++ }
-        $hit = $false
-        foreach ($n in $list) { if ($n -like "*$Camera*") { $hit = $true; break } }
-        if (-not $hit) {
-            # 名字对不上就停下来说清楚，绝不悄悄退回 [0]——那会打开笔记本
-            # 自带的前置摄像头，看到的画面完全不对，排查起来很费劲。
-            Say "Camera '$Camera' not found. Fix the name or pass an index:" "Red"
-            exit 1
+# ---- 相机：启动时列出来让人选，选过就记住 ----
+# 为什么不在启动前单独跑个脚本：太麻烦。这里扫一遍所有序号，列出来，
+# 敲个数字就行；下次直接回车沿用上次的选择。
+$LastCamFile = Join-Path $HostDir ".last_cam"
+if ($Camera -eq "ask" -or ($Camera -ne "" -and $Camera -notmatch '^-?\d+$')) {
+    Say "Scanning cameras ..." "DarkGray"
+    $rows = & $py -c "import sys; sys.path.insert(0,'.'); import tools.cam_scan as c; c.main()" --list 2>$null
+    $cams = @()
+    foreach ($line in $rows) {
+        if ($line -match '^(\d+)\|(\S+)\|(\d+)$') {
+            $cams += [pscustomobject]@{ Index = [int]$Matches[1]; Res = $Matches[2]; Bright = [int]$Matches[3] }
         }
     }
-    else {
-        Say "pygrabber not installed, cannot list cameras by name." "Yellow"
-        Say "  $py -m pip install pygrabber" "Yellow"
-        Say "  or pass an index like -Camera 3" "Yellow"
-        if ($Camera -notmatch '^-?\d+$') { exit 1 }
+    if ($cams.Count -eq 0) {
+        Say "No camera found. Vision disabled." "Yellow"
+        $Camera = ""
+    } else {
+        $prev = if (Test-Path $LastCamFile) { (Get-Content $LastCamFile -Raw).Trim() } else { "" }
+        Say ""
+        foreach ($c in $cams) {
+            $mark = if ("$($c.Index)" -eq $prev) { "  <- last time" } else { "" }
+            Say ("  [{0}]  {1}  brightness {2}{3}" -f $c.Index, $c.Res, $c.Bright, $mark) "DarkGray"
+        }
+        $default = if ($prev -and ($cams.Index -contains [int]$prev)) { $prev } else { "$($cams[0].Index)" }
+        $ans = Read-Host "Camera index [Enter = $default]"
+        if ([string]::IsNullOrWhiteSpace($ans)) { $ans = $default }
+        if ($ans -notmatch '^\d+$') {
+            Say "Not a number, using $default." "Yellow"
+            $ans = $default
+        }
+        $Camera = $ans
+        Set-Content -Path $LastCamFile -Value $Camera -NoNewline
+        Say "Using camera $Camera" "Green"
+        Say ""
     }
+} elseif ($Camera -eq "") {
+    Say "Camera: off" "DarkGray"
 }
 
 # ---- build arguments ----

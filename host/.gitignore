@@ -4,3 +4,4 @@ logs/
 *.mp4
 *.csv
 *.events.log
+.last_cam
