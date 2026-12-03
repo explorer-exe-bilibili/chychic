@@ -62,6 +62,16 @@ void app_lift_stop(lift_fault_t reason);
 /** 用当前时间 now_ms（毫秒）推进定位。主循环周期调用。 */
 void app_lift_update(uint32_t now_ms);
 
+/**
+ * app_lift_jog：手动点动，直接给占空比，不走定位逻辑。
+ * pwm_permille：有符号千分比，正数上升、负数下降，内部按 ±1000 截断。
+ * now_ms：当前毫秒计数，用于超时保护。
+ * 返回 LIFT_COMMAND_OK 或 LIFT_COMMAND_ESTOP。
+ * 不需要标定和设零——它就是用来验证电机、接线和极性的。
+ * 超过 LIFT_JOG_TIMEOUT_MS 没收到新指令会自动停，防止上位机失联时一直转。
+ */
+lift_command_result_t app_lift_jog(int16_t pwm_permille, uint32_t now_ms);
+
 /** 返回当前状态快照，可用于 UART1 上报。 */
 lift_status_t app_lift_get_status(void);
 

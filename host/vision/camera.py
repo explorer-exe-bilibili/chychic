@@ -36,8 +36,22 @@ class Camera:
         import cv2  # 延迟导入
 
         self._cv2 = cv2
-        self.source = source
-        self.cap = cv2.VideoCapture(source)
+        # 字符串既可能是设备名，也可能是 MJPEG 地址。名字要换成索引，
+        # 因为 OpenCV 只认下标，而下标会随插拔/虚拟摄像头变化。
+        if isinstance(source, str) and "://" not in source and not source.startswith("/dev/"):
+            index = self.resolve_name(source)
+            if index is None:
+                names = self.list_devices()
+                raise RuntimeError(
+                    f"找不到名字含 {source!r} 的摄像头。当前可用：{names or '（枚举失败，试着传数字）'}"
+                )
+            self.source = index
+            self.source_name = source
+        else:
+            self.source = source
+            self.source_name = str(source)
+
+        self.cap = self._open(cv2, self.source)
         if not self.cap.isOpened():
             raise RuntimeError(f"打不开摄像头 source={source!r}")
 
@@ -59,6 +73,47 @@ class Camera:
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._loop, name="camera", daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def list_devices() -> list[str]:
+        """列出 DirectShow 里的摄像头名字，顺序就是 OpenCV 的下标顺序。
+
+        依赖 pygrabber（`pip install pygrabber`）。没有它返回空列表，
+        那就只能按数字下标选。
+        """
+        try:
+            from pygrabber.dshow_graph import FilterGraph
+        except Exception:  # noqa: BLE001
+            return []
+        try:
+            return list(FilterGraph().get_input_devices())
+        except Exception:  # noqa: BLE001
+            return []
+
+    @classmethod
+    def resolve_name(cls, name: str) -> int | None:
+        """按名字（不区分大小写，子串匹配）找设备下标。找不到返回 None。"""
+        target = name.strip().lower()
+        for i, dev in enumerate(cls.list_devices()):
+            if target in (dev or "").lower():
+                return i
+        return None
+
+    @staticmethod
+    def _open(cv2, source):
+        """打开摄像头。Windows 上优先 DirectShow。
+
+        Windows 默认走 MSMF 后端，打开 USB 摄像头经常卡两三秒，有些型号
+        干脆打不开；DirectShow 稳得多。失败再退回默认后端。
+        """
+        import os
+
+        if isinstance(source, int) and os.name == "nt":
+            cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
+            if cap.isOpened():
+                return cap
+            cap.release()
+        return cv2.VideoCapture(source)
 
     def _loop(self) -> None:
         while self._alive:

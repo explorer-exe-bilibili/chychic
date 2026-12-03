@@ -46,6 +46,20 @@ void app_line_follow_start(void);
 void app_line_follow_stop(void);
 
 /**
+ * app_line_follow_set_speed：运行中修改循迹前进速度目标。
+ * speed_mm_s：毫米/秒，超出 [LINE_FOLLOW_SPEED_MIN_MM_S, LINE_FOLLOW_SPEED_MAX_MM_S]
+ *             或为 NaN 时忽略本次设置，保持上一次的值。返回：无。
+ * 只影响「正常循迹」的前进速度；过宽线和找线仍然用各自的上限做钳位。
+ */
+void app_line_follow_set_speed(float speed_mm_s);
+
+/**
+ * app_line_follow_get_speed：读取当前循迹前进速度目标。
+ * 参数：无。返回：毫米/秒。
+ */
+float app_line_follow_get_speed(void);
+
+/**
  * app_line_follow_update：轮询五路输入，生成底盘线速度和角速度目标。
  * dt_ms：本次控制间隔，毫秒，0 时不采样也不更新。返回：无。
  * 在同一主循环先调用本函数，再且仅再调用一次 chassis_update(dt_ms)。

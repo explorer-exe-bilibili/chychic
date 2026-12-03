@@ -106,6 +106,19 @@ class MCU:
     def lift_config(self, counts_per_mm: float, max_height_mm: int) -> None:
         self.link.send_raw(lambda s: p.encode_lift_config(counts_per_mm, max_height_mm, s))
 
+    def lift_jog(self, pwm_permille: int) -> None:
+        """手动点动升降电机。有符号千分比，正上升负下降。
+
+        不需要标定和设零。固件 300ms 收不到新指令会自停，
+        所以按住时要按 10Hz 重发。
+        """
+        self.link.send_raw(lambda s: p.encode_lift_jog(pwm_permille, s))
+
+    # -- 循迹模块 -----------------------------------------------------
+    def set_lf_speed(self, speed_mm_s: float) -> None:
+        """改下位机循迹模块的前进速度（mm/s）。越界由固件忽略。"""
+        self.link.send_raw(lambda s: p.encode_lf_speed(speed_mm_s, s))
+
     # -- 查询 ---------------------------------------------------------
     @property
     def lf_state(self) -> int:

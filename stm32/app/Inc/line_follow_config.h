@@ -25,6 +25,13 @@
 #ifndef LINE_FOLLOW_FORWARD_SPEED_MM_S
 #define LINE_FOLLOW_FORWARD_SPEED_MM_S 120.0f /* 首版低速前进目标，毫米/秒，需实车标定。 */
 #endif
+/* 上位机可以用 CMD_LF_SPEED 在运行中改前进速度，这两个值把改动限在安全范围。 */
+#ifndef LINE_FOLLOW_SPEED_MIN_MM_S
+#define LINE_FOLLOW_SPEED_MIN_MM_S 20.0f
+#endif
+#ifndef LINE_FOLLOW_SPEED_MAX_MM_S
+#define LINE_FOLLOW_SPEED_MAX_MM_S 400.0f
+#endif
 #ifndef LINE_FOLLOW_WIDE_SPEED_MM_S
 #define LINE_FOLLOW_WIDE_SPEED_MM_S 70.0f /* 通过宽线时的车体速度上限，毫米/秒。 */
 #endif

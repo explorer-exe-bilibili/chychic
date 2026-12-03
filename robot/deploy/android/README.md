@@ -1,5 +1,62 @@
 # 用 chroot 跑上位机（不用 Termux）
 
+## 一键部署（日常改完代码就这一条）
+
+```powershell
+cd robot\deploy\android
+.\deploy.ps1                  # 推代码 + 自检，用上次记住的 IP
+.\deploy.ps1 -Start           # 推完顺便重启网页遥控
+.\deploy.ps1 -Stop            # 只停遥控
+.\deploy.ps1 -Rollback        # 自检挂了或者跑飞了，回滚上一版
+.\deploy.ps1 -Ip 10.x.x.x     # 第一次用，指定手机 IP
+```
+
+它做的事和下面手动敲的完全一样，只是把顺序固定了：
+
+1. 连设备（无线连接掉线会自动重试 3 次）
+2. 推到 `/data/local/tmp/hostnew`，顺手清掉 `__pycache__`
+3. 旧的改名 `host.old` 当回滚点，新的换到 `/opt/robot/host`
+4. 在 chroot 里跑 `tools/selfcheck.py`，**失败自动回滚**
+5. `-Start` 时启动 teleop，等端口真的起来才报成功，起不来会打日志末尾
+
+自检会打印每个模块的导入情况、协议常量、以及 cv2/numpy/pyserial 的版本，
+一眼能看出是"代码没推上去"还是"依赖丢了"。
+
+手机 IP 会记在 `.last_ip`（已 gitignore），下次不用再写。
+
+### 常用参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-Port` | `socket://127.0.0.1:9000` | 蓝牙桥。走 USB CH340 时改成 `android` |
+| `-Camera` | `uvc` | USB 摄像头走 libuvc。填 `""` 关视觉，填 `0` 用本机 V4L2，也可填 MJPEG URL |
+| `-LiftCpm` | 空 | 升降标定值，给了才传 `--lift-cpm` |
+| `-LiftMax` | 70 | 升降行程上限 mm |
+| `-LfSpeed` | 120 | 循迹模块前进速度 mm/s |
+| `-HttpPort` | 8000 | 网页端口 |
+| `-NoVerify` | 关 | 跳过自检（不建议） |
+
+## USB 摄像头（`-Camera uvc`）
+
+这台手机的内核没编 `uvcvideo`，Camera2 也没开外接相机，所以走内核和 HAL
+都读不到 USB 摄像头。但 UVC 协议本身不依赖内核——我们用 **libuvc** 在用户态
+直接和摄像头说话，和 AUSBC 是同一套原理。
+
+```bash
+# chroot 里装一次
+apt install -y libuvc-dev
+```
+
+然后 `.\deploy.ps1 -Start` 就会带上 `--camera uvc`。两点注意：
+
+- **AUSBC 之类的相机 App 要先关掉**，USB 设备同一时刻只能被一个进程占用，
+  否则启动时报 `UVC_ERROR_BUSY`
+- 摄像头的等时端点 pyusb 做不了（pyusb 只支持 bulk/interrupt），所以这里
+  必须用 libuvc，不能照搬 CH340 那套写法
+
+换摄像头改 `host/vision/uvc.py` 里的 `DEFAULT_VID/DEFAULT_PID`，
+或者启动时看报错信息里打印的 id。
+
 ## 为什么不用 Termux
 
 Termux 本质也是"用户态 Linux"，只是打包成 App。既然已经有 root，直接 chroot

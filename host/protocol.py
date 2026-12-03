@@ -26,6 +26,8 @@ CMD_LIFT_SET_ZERO = 0x14  # 空，当前位置设为零点
 CMD_LIFT_MOVE = 0x15      # <uint16 target_mm>
 CMD_LIFT_STOP = 0x16      # 空
 CMD_LIFT_CONFIG = 0x17    # <float32 counts_per_mm, uint16 max_height_mm>
+CMD_LF_SPEED = 0x18       # <float32 forward_mm_s>，运行中改循迹前进速度
+CMD_LIFT_JOG = 0x19       # <int16 pwm_permille>，手动点动，300ms 不重发就自停
 
 # --- 下位机 -> 上位机 -------------------------------------------------------
 FB_STATE = 0x80
@@ -155,6 +157,21 @@ def encode_lift_move(target_mm: int, seq: int = 0) -> bytes:
 
 def encode_lift_stop(seq: int = 0) -> bytes:
     return encode(CMD_LIFT_STOP, b"", seq)
+
+
+def encode_lf_speed(speed_mm_s: float, seq: int = 0) -> bytes:
+    """改下位机循迹模块的前进速度。单位 mm/s，越界由固件忽略。"""
+    return encode(CMD_LF_SPEED, struct.pack(">f", float(speed_mm_s)), seq)
+
+
+def encode_lift_jog(pwm_permille: int, seq: int = 0) -> bytes:
+    """手动点动升降电机：有符号千分比，正上升、负下降。
+
+    不需要标定和设零，用来验证电机、接线和极性。固件 300ms 内收不到
+    新指令会自动停，所以按住时要按 10Hz 重发。
+    """
+    value = max(-1000, min(1000, int(pwm_permille)))
+    return encode(CMD_LIFT_JOG, struct.pack(">h", value), seq)
 
 
 #: 升降状态，对应 MCU 的 lift_state_t
