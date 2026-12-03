@@ -81,6 +81,8 @@ LF_LOST = 3
 LF_WIDE_LINE = 4
 LF_AMBIGUOUS = 5
 LF_SEARCHING = 6
+LF_CORNER_APPROACH = 7
+LF_CORNER_TURNING = 8
 
 LF_STATE_CN = {
     LF_DISABLED: "未启用",
@@ -90,6 +92,8 @@ LF_STATE_CN = {
     LF_WIDE_LINE: "宽线",
     LF_AMBIGUOUS: "多线段",
     LF_SEARCHING: "低速找线",
+    LF_CORNER_APPROACH: "直角进弯",
+    LF_CORNER_TURNING: "直角转向",
 }
 
 
