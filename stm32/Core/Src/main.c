@@ -118,7 +118,6 @@ int main(void)
   app_comm_init(&huart1);
   /* last_control_tick_ms：上次采样时刻，毫秒。 */
   uint32_t last_control_tick_ms = Get_tick();
-  chassis_set_velocity(300.0f, 0.0f);
   /* USER CODE END 2 */
 
   /* Infinite loop */

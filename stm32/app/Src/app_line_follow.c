@@ -3,7 +3,6 @@
 #include "chassis.h"
 #include "chassis_config.h"
 #include "line_follow_config.h"
-#include "motor_speed.h"
 #include "pid.h"
 #include <math.h>
 #include <stddef.h>
@@ -30,26 +29,6 @@ static uint8_t stable_samples;
 static uint8_t invalid_samples; /* 已在循迹时连续出现的全白样本数。 */
 static float last_tracking_error; /* 上次生成转向目标时确认的位置偏差。 */
 static uint32_t search_turn_remaining_ms; /* 本次找线剩余的转向时间，毫秒。 */
-enum {
-    LINE_OUTER_LEFT_MASK = 1U << 0,
-    LINE_LEFT_MASK = LINE_OUTER_LEFT_MASK | (1U << 1),
-    LINE_CENTER_MASK = 1U << 2,
-    LINE_OUTER_RIGHT_MASK = 1U << 4,
-    LINE_RIGHT_MASK = (1U << 3) | LINE_OUTER_RIGHT_MASK,
-    LINE_OUTER_MASK = LINE_OUTER_LEFT_MASK | LINE_OUTER_RIGHT_MASK,
-};
-
-/** corner：当前的弯口检测和动作进度。 */
-static struct {
-    uint32_t remaining_ms;      /* 当前检测、进弯或转向阶段的剩余时间。 */
-    int8_t direction;           /* +1 左转，-1 右转，0 表示尚未确定方向。 */
-    uint8_t edge_samples;       /* 同一外探头连续压线的样本数，达到门槛后保留。 */
-    bool side_span;             /* 外探头压线时曾有其他探头同时压线。 */
-    uint8_t center_samples;     /* 检测时计数中间脱线，转向时计数中间重新压线。 */
-    float edge_distance_mm;     /* 首次看到侧边线时的车体里程。 */
-    float pivot_difference_mm;  /* 开始旋转时的右轮里程减左轮里程。 */
-} corner;
-
 /* sensor_weights：左正右负，与 chassis 的逆时针正角速度约定一致。 */
 static const float sensor_weights[LINE_SENSOR_COUNT] = {2.0f, 1.0f, 0.0f, -1.0f, -2.0f};
 
@@ -121,15 +100,6 @@ static uint8_t line_follow_select_segments(uint8_t line_mask, float reference_er
     return selected_mask;
 }
 
-/** line_follow_clear_corner：清空弯口确认和动作计时。参数及返回：无。 */
-static void line_follow_clear_corner(void) {
-    corner.remaining_ms = 0U;
-    corner.direction = 0;
-    corner.edge_samples = 0U;
-    corner.side_span = false;
-    corner.center_samples = 0U;
-}
-
 /** line_follow_reset_tracking：清除线型确认、找线和转向历史。参数及返回：无。 */
 static void line_follow_reset_tracking(void) {
     candidate_line_mask = 0U;
@@ -137,7 +107,6 @@ static void line_follow_reset_tracking(void) {
     invalid_samples = 0U;
     last_tracking_error = 0.0f;
     search_turn_remaining_ms = 0U;
-    line_follow_clear_corner();
     follow_status.position_error = 0.0f;
 #ifdef LINE_FOLLOW_STEERING_PID_GAINS
     pid_reset(&steering_pid_state);
@@ -158,7 +127,6 @@ static void line_follow_set_command(line_follow_state_t state, float speed_mm_s,
 
 /** line_follow_start_search：按上次偏差方向低速找线。参数及返回：无。 */
 static void line_follow_start_search(void) {
-    line_follow_clear_corner();
     invalid_samples = 0U;
     float speed_mm_s = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S);
     float turn_rad_s = 0.0f;
@@ -173,113 +141,6 @@ static void line_follow_start_search(void) {
     steering_elapsed_s = 0.0f;
 #endif
     line_follow_set_command(LINE_FOLLOW_SEARCHING, speed_mm_s, turn_rad_s);
-}
-
-/**
- * line_follow_detect_corner：用中间压线、单侧外探头和中间脱线的顺序确认弯口。
- * dt_ms 为采样间隔。进入低速进弯时返回 true。
- */
-static bool line_follow_detect_corner(uint32_t dt_ms) {
-    uint8_t mask = follow_status.line_mask;
-    uint8_t outer = mask & LINE_OUTER_MASK;
-    bool center_active = (mask & LINE_CENTER_MASK) != 0U;
-    if (center_active && outer == 0U) {
-        line_follow_clear_corner();
-        corner.remaining_ms = LINE_FOLLOW_CORNER_DETECT_MS;
-        return false;
-    }
-    if (dt_ms >= corner.remaining_ms || outer == LINE_OUTER_MASK) {
-        line_follow_clear_corner();
-        return false;
-    }
-    corner.remaining_ms -= dt_ms;
-
-    if (outer != 0U) {
-        int8_t direction = outer == LINE_OUTER_LEFT_MASK ? 1 : -1;
-        if (corner.direction != 0 && corner.direction != direction) {
-            line_follow_clear_corner();
-            return false;
-        }
-        if (corner.edge_samples == 0U) {
-            corner.direction = direction;
-            corner.edge_distance_mm = 0.5f * (motor_speed_get_distance_mm(MOTOR_LEFT) +
-                                              motor_speed_get_distance_mm(MOTOR_RIGHT));
-        }
-        if (corner.edge_samples < LINE_FOLLOW_STABLE_SAMPLES) {
-            ++corner.edge_samples;
-        }
-        corner.side_span |= mask != outer;
-    } else if (corner.edge_samples < LINE_FOLLOW_STABLE_SAMPLES) {
-        /* 外探头偶发信号消失，保留居中时间窗以继续观察。 */
-        corner.edge_samples = 0U;
-        corner.direction = 0;
-        corner.side_span = false;
-        return false;
-    }
-
-    uint8_t opposite_side = corner.direction > 0 ? LINE_RIGHT_MASK : LINE_LEFT_MASK;
-    if ((mask & opposite_side) != 0U) {
-        line_follow_clear_corner();
-        return false;
-    }
-    if (center_active || corner.edge_samples < LINE_FOLLOW_STABLE_SAMPLES ||
-        (!corner.side_span && mask != 0U)) {
-        /* 只有孤立外探头时，等到全白才确认，避免普通偏线触发直角转向。 */
-        corner.center_samples = 0U;
-        return false;
-    }
-    if (++corner.center_samples < LINE_FOLLOW_STABLE_SAMPLES) {
-        return false;
-    }
-
-    corner.remaining_ms = LINE_FOLLOW_CORNER_APPROACH_TIMEOUT_MS;
-    corner.center_samples = 0U;
-    float speed_mm_s = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S);
-    line_follow_set_command(LINE_FOLLOW_CORNER_APPROACH, speed_mm_s, 0.0f);
-    return true;
-}
-
-/**
- * line_follow_update_corner：从缓存里程推进弯口动作。
- * dt_ms 为采样间隔。正在进弯、转向或已转入找线时返回 true。
- * 接到新线时恢复低速直行并返回 false，让本周期开始重新捕获。
- */
-static bool line_follow_update_corner(uint32_t dt_ms) {
-    float left_mm = motor_speed_get_distance_mm(MOTOR_LEFT);
-    float right_mm = motor_speed_get_distance_mm(MOTOR_RIGHT);
-    if (follow_status.state == LINE_FOLLOW_CORNER_APPROACH) {
-        float travel_mm = 0.5f * (left_mm + right_mm) - corner.edge_distance_mm;
-        if (travel_mm >= LINE_FOLLOW_CORNER_SENSOR_AHEAD_MM) {
-            corner.pivot_difference_mm = right_mm - left_mm;
-            corner.remaining_ms = LINE_FOLLOW_CORNER_TURN_TIMEOUT_MS;
-            line_follow_set_command(LINE_FOLLOW_CORNER_TURNING, 0.0f,
-                                    corner.direction * LINE_FOLLOW_MAX_ANGULAR_SPEED_RAD_S);
-            return true;
-        }
-    } else {
-        float angle_rad = corner.direction * (right_mm - left_mm - corner.pivot_difference_mm) /
-                          CHASSIS_TRACK_WIDTH_MM;
-        uint8_t center_and_outer = follow_status.line_mask & (LINE_CENTER_MASK | LINE_OUTER_MASK);
-        if (angle_rad >= LINE_FOLLOW_CORNER_REACQUIRE_RAD && center_and_outer == LINE_CENTER_MASK) {
-            if (++corner.center_samples >= LINE_FOLLOW_STABLE_SAMPLES) {
-                app_line_follow_start();
-                return false;
-            }
-        } else {
-            corner.center_samples = 0U;
-        }
-        if (angle_rad >= LINE_FOLLOW_CORNER_MAX_TURN_RAD) {
-            corner.remaining_ms = 0U;
-        }
-    }
-
-    if (dt_ms >= corner.remaining_ms) {
-        line_follow_reset_tracking();
-        line_follow_start_search();
-    } else {
-        corner.remaining_ms -= dt_ms;
-    }
-    return true;
 }
 
 void app_line_follow_init(void) {
@@ -330,16 +191,6 @@ void app_line_follow_update(uint32_t dt_ms)
     /* 禁用时仍采样供调试，但不抢占手动 chassis_set_velocity 设置的目标。 */
     if (!follow_status.enabled) {
         follow_status.state = LINE_FOLLOW_DISABLED;
-        return;
-    }
-    if ((follow_status.state == LINE_FOLLOW_CORNER_APPROACH ||
-         follow_status.state == LINE_FOLLOW_CORNER_TURNING) &&
-        line_follow_update_corner(dt_ms)) {
-        return;
-    }
-    if ((follow_status.state == LINE_FOLLOW_ACQUIRING ||
-         follow_status.state == LINE_FOLLOW_TRACKING) &&
-        line_follow_detect_corner(dt_ms)) {
         return;
     }
 #ifdef LINE_FOLLOW_STEERING_PID_GAINS

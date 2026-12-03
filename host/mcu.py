@@ -113,13 +113,7 @@ class MCU:
 
     @property
     def following(self) -> bool:
-        return self.lf_state in (
-            p.LF_ACQUIRING,
-            p.LF_TRACKING,
-            p.LF_SEARCHING,
-            p.LF_CORNER_APPROACH,
-            p.LF_CORNER_TURNING,
-        )
+        return self.lf_state in (p.LF_ACQUIRING, p.LF_TRACKING, p.LF_SEARCHING)
 
     @property
     def lost(self) -> bool:

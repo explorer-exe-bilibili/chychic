@@ -37,24 +37,6 @@
 #ifndef LINE_FOLLOW_SEARCH_TURN_MS
 #define LINE_FOLLOW_SEARCH_TURN_MS 350U /* 按上次偏差方向转向的时长，之后继续直行找线，毫秒。 */
 #endif
-#ifndef LINE_FOLLOW_CORNER_SENSOR_AHEAD_MM
-#define LINE_FOLLOW_CORNER_SENSOR_AHEAD_MM 58.0f /* 探头到驱动轮轴线的距离，毫米，需按实物填写。 */
-#endif
-#ifndef LINE_FOLLOW_CORNER_DETECT_MS
-#define LINE_FOLLOW_CORNER_DETECT_MS 200U /* 从居中到确认单侧拐点的最长时间，毫秒。 */
-#endif
-#ifndef LINE_FOLLOW_CORNER_APPROACH_TIMEOUT_MS
-#define LINE_FOLLOW_CORNER_APPROACH_TIMEOUT_MS 1200U /* 进弯未走够距离时退回找线，毫秒。 */
-#endif
-#ifndef LINE_FOLLOW_CORNER_TURN_TIMEOUT_MS
-#define LINE_FOLLOW_CORNER_TURN_TIMEOUT_MS 2200U /* 编码器未走够角度时退回找线，毫秒。 */
-#endif
-#ifndef LINE_FOLLOW_CORNER_REACQUIRE_RAD
-#define LINE_FOLLOW_CORNER_REACQUIRE_RAD 0.96f /* 约 55 度后才允许中间探头确认新线。 */
-#endif
-#ifndef LINE_FOLLOW_CORNER_MAX_TURN_RAD
-#define LINE_FOLLOW_CORNER_MAX_TURN_RAD 2.01f /* 单次转角上限约 115 度。 */
-#endif
 #ifndef LINE_FOLLOW_STEERING_KP_RAD_S
 #define LINE_FOLLOW_STEERING_KP_RAD_S 1.0f /* 每单位位置偏差对应的角速度，弧度/秒。 */
 #endif
