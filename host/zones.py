@@ -75,9 +75,10 @@ class ZoneParams:
     a_contact_width: float = 0.22  # 宽到这个程度才认为铲子已经贴上
     a_approach_v: float = 0.18
     a_align_k: float = 0.9  # 对准方块时的转向增益
-    a_push_v: float = 0.14
-    a_push_w: float = 0.9  # 推的时候的角速度 rad/s
-    a_push_time: float = 0.9  # 转多久，30°~40° 大概是 0.6~0.8s
+    a_push_v: float = 0.20
+    a_push_w: float = 0.9  # 推的时候的角速度 rad/s。和 v 一起走圆弧，不能原地转
+    a_push_time: float = 1.2  # 圆弧走多久（0.2m/s × 1.2s ≈ 240mm 弧长）
+    a_return_v: float = 0.08  # 回线时的前进速度
     a_settle: float = 0.35  # 回正后要稳定这么久才算回到线上
     a_cooldown: float = 1.2  # 推完这段时间内不认新方块，防止反复触发
 
@@ -177,6 +178,16 @@ class Zone:
         return None
 
     # -- B/C 区共用：原地左转正对托盘 ------------------------------------
+    def _enc_deg(self, ctx: Ctx) -> float:
+        """本相位开始以来，编码器积分出来的车体转角（度，左转为正）。"""
+        from params import TICKS_PER_METER, WHEEL_BASE
+
+        if self._enc0 is None:
+            self._enc0 = (ctx.enc_l, ctx.enc_r)
+        dr = ctx.enc_r - self._enc0[1]
+        dl = ctx.enc_l - self._enc0[0]
+        return math.degrees(((dr - dl) / max(1.0, TICKS_PER_METER * WHEEL_BASE)))
+
     def _phase_turn(self, ctx: Ctx) -> Cmd:
         """原地左转，角度由编码器积分算出来。
 
@@ -321,37 +332,46 @@ class ZoneA(Zone):
         return Cmd(self.p.a_approach_v, w, note=self.note)
 
     def _phase_push(self, ctx: Ctx) -> Cmd:
-        self.note = f"推 {self._target_color} 中 {self._phase_t:.1f}s"
+        """顶着方块走圆弧：一边前进一边转，45° 那种。
+
+        实测原地转推不走——车只在原地打转，叉子原地扫过方块，方块跟着
+        转但没有横向位移。必须带前进速度，叉子才会斜着切过去把方块推走。
+        """
+        self._push_deg = abs(self._enc_deg(ctx))
+        self.note = f"推 {self._target_color} 走圆弧 {self._phase_t:.1f}s / {self._push_deg:.0f}°"
         if self._phase_t >= self.p.a_push_time:
             self.pushed += 1
             self._settle = 0.0
             self._set_phase("recover")
-            self.note = f"推完第 {self.pushed} 个，回正"
-            return Cmd(0.0, 0.0, note=self.note)
-        # 边推边进：停下来原地转会把方块顶在车头，往前走一点更容易蹭出去
+            return Cmd(0.0, 0.0, note=f"推完第 {self.pushed} 个，回正")
         return Cmd(self.p.a_push_v, self._turn * self.p.a_push_w, note=self.note)
 
     def _phase_recover(self, ctx: Ctx) -> Cmd:
-        """推完要转回来继续往前——反着转同样的角速度，再找回黑线。"""
+        """把转过的角度原路转回来，再找回黑线。
+
+        原来用「反向转同样的时间」，但圆弧里车已经前进了，同样的时间转
+        不回来（实测转过去转不回来）。现在用编码器积分读实际转了多少度，
+        反着转到同样的度数为止，不依赖时间。
+        """
+        want = getattr(self, "_push_deg", 45.0)
+        turned_back = -self._enc_deg(ctx) * self._turn  # 反着转了多少度（正数）
+        self.note = f"回正 {turned_back:.0f}/{want:.0f}°"
+
+        if turned_back < want and self._phase_t < 3.0:
+            return Cmd(0.0, -self._turn * self.p.a_push_w, note=self.note)
+
+        # 角度回正了，接着往前找线
         if ctx.line is not None and abs(ctx.line) < 0.15 and ctx.conf > 0.35:
             self._settle += ctx.dt
         else:
             self._settle = 0.0
-
         if self._settle >= self.p.a_settle:
             self._cooldown = self.p.a_cooldown
             self._set_phase("track")
             return Cmd(0.0, 0.0, note="已回线")
 
-        # 前半段反向转回来，后半段交给循迹控制器
-        if self._phase_t < self.p.a_push_time:
-            w = -self._turn * self.p.a_push_w
-            self.note = f"反向回正中 {self._phase_t:.1f}s"
-            return Cmd(0.0, w, note=self.note)
-
         out = self._track(ctx)
-        self.note = f"找回黑线 {out.source}"
-        return Cmd(out.v * 0.5, out.w, note=self.note)
+        return Cmd(max(self.p.a_return_v, out.v * 0.5), out.w, note="找回黑线")
 
     # -- 挑选目标 ------------------------------------------------------
     def _pick_block(self, ctx: Ctx, prefer: str = ""):
