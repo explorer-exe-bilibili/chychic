@@ -1,7 +1,6 @@
 #include "app_line_follow.h"
 #include "bsp_line_sensor.h"
 #include "chassis.h"
-#include "chassis_config.h"
 #include "line_follow_config.h"
 #include "main.h"
 #include "motor_speed.h"
@@ -380,11 +379,12 @@ static void test_debounce_reacquisition_and_sampling(void) {
 
 /** test_search_continues：验证居中和偏侧丢线后持续行驶并重新捕获。参数及返回：无。 */
 static void test_search_continues(void) {
-    const uint8_t previous_masks[] = {0x04U, 0x08U};
+    const uint8_t previous_masks[] = {0x04U, 0x08U, 0x10U};
     const float search_speed = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S);
     for (size_t i = 0; i < sizeof(previous_masks) / sizeof(previous_masks[0]); ++i) {
         reset_fixture();
         app_line_follow_start();
+        confirm_line(); /* 包含从居中偏到最外侧探头后再丢线的情况。 */
         set_line_mask(previous_masks[i]);
         confirm_line();
 
@@ -464,160 +464,6 @@ static void test_wide_at_start_and_during_search(void) {
     assert(get_status().angular_speed_rad_s > 0.0f); /* 宽线保留最后确认的方向。 */
 }
 
-/**
- * move_encoders：模拟左右轮转过的距离，单位为毫米，可用负值模拟后退。
- * 仅更新替身寄存器，由下一次 control_tick 按实际控制循环采样。返回：无。
- */
-static void move_encoders(float left_mm, float right_mm) {
-    int32_t left_counts = lroundf(left_mm / MOTOR_DISTANCE_PER_COUNT_MM);
-    int32_t right_counts = lroundf(right_mm / MOTOR_DISTANCE_PER_COUNT_MM);
-    htim3.Instance->CNT = (uint16_t)((int32_t)htim3.Instance->CNT + left_counts);
-    htim2.Instance->CNT = (uint16_t)((int32_t)htim2.Instance->CNT - right_counts);
-}
-
-/** approach_corner：模拟居中循迹后遇到指定 edge_mask 一侧的直角弯。返回：无。 */
-static void approach_corner(uint8_t edge_mask) {
-    reset_fixture();
-    app_line_follow_start();
-    confirm_line();
-    assert(get_status().state == LINE_FOLLOW_TRACKING);
-
-    set_line_mask(edge_mask);
-    confirm_line();
-    assert(get_status().state == LINE_FOLLOW_TRACKING);
-    move_encoders(10.0f, 10.0f);
-    control_tick(10U);
-    set_line_mask(0U);
-    confirm_line();
-    assert(get_status().state == LINE_FOLLOW_CORNER_APPROACH);
-    assert(get_status().linear_speed_mm_s > 0.0f);
-    assert_close(get_status().angular_speed_rad_s, 0.0f);
-}
-
-/** test_corner_turn：验证左右两侧进弯距离、双轮方向和新线确认。参数及返回：无。 */
-static void test_corner_turn(void) {
-    const uint8_t edge_masks[] = {0x07U, 0x1CU};
-    for (size_t i = 0; i < sizeof(edge_masks) / sizeof(edge_masks[0]); ++i) {
-        float direction = i == 0U ? 1.0f : -1.0f;
-        approach_corner(edge_masks[i]);
-        move_encoders(LINE_FOLLOW_CORNER_SENSOR_AHEAD_MM - 15.0f,
-                      LINE_FOLLOW_CORNER_SENSOR_AHEAD_MM - 15.0f);
-        control_tick(10U);
-        control_tick(10U);
-        assert(get_status().state == LINE_FOLLOW_CORNER_APPROACH);
-
-        move_encoders(6.0f, 6.0f);
-        control_tick(10U);
-        control_tick(10U);
-        assert(get_status().state == LINE_FOLLOW_CORNER_TURNING);
-        assert_close(get_status().linear_speed_mm_s, 0.0f);
-        assert_close(get_status().angular_speed_rad_s,
-                     direction * LINE_FOLLOW_MAX_ANGULAR_SPEED_RAD_S);
-        control_tick(100U);
-        float left_target;
-        float right_target;
-        chassis_get_wheel_targets(&left_target, &right_target);
-        assert(direction * left_target < 0.0f && direction * right_target > 0.0f);
-
-        set_line_mask(0x04U);
-        confirm_line();
-        assert(get_status().state == LINE_FOLLOW_CORNER_TURNING); /* 过早看到旧线。 */
-
-        float turn_distance_mm = direction * CHASSIS_TRACK_WIDTH_MM * 1.57f * 0.5f;
-        set_line_mask(LINE_SENSOR_MASK);
-        move_encoders(-turn_distance_mm, turn_distance_mm);
-        control_tick(10U);
-        confirm_line();
-        assert(get_status().state == LINE_FOLLOW_CORNER_TURNING); /* 宽线不结束旋转。 */
-
-        set_line_mask(0x04U);
-        control_tick(10U);
-        if (LINE_FOLLOW_STABLE_SAMPLES > 1U) {
-            assert(get_status().state == LINE_FOLLOW_CORNER_TURNING);
-        }
-        confirm_line();
-        confirm_line();
-        assert(get_status().state == LINE_FOLLOW_TRACKING);
-        assert_close(get_status().linear_speed_mm_s, LINE_FOLLOW_FORWARD_SPEED_MM_S);
-        assert_close(get_status().angular_speed_rad_s, 0.0f);
-    }
-}
-
-/** test_corner_timeout：验证进弯无里程、转向超时或超角后继续找线。参数及返回：无。 */
-static void test_corner_timeout(void) {
-    approach_corner(0x07U);
-    control_tick(LINE_FOLLOW_CORNER_APPROACH_TIMEOUT_MS);
-    assert(get_status().state == LINE_FOLLOW_SEARCHING);
-    assert(get_status().linear_speed_mm_s > 0.0f);
-
-    for (unsigned int timeout = 0U; timeout < 2U; ++timeout) {
-        approach_corner(0x07U);
-        move_encoders(LINE_FOLLOW_CORNER_SENSOR_AHEAD_MM, LINE_FOLLOW_CORNER_SENSOR_AHEAD_MM);
-        control_tick(10U);
-        control_tick(10U);
-        assert(get_status().state == LINE_FOLLOW_CORNER_TURNING);
-        if (timeout != 0U) {
-            control_tick(LINE_FOLLOW_CORNER_TURN_TIMEOUT_MS);
-        } else {
-            float turn_distance_mm = CHASSIS_TRACK_WIDTH_MM *
-                                     (LINE_FOLLOW_CORNER_MAX_TURN_RAD + 0.1f) * 0.5f;
-            move_encoders(-turn_distance_mm, turn_distance_mm);
-            control_tick(10U);
-            control_tick(10U);
-        }
-        assert(get_status().state == LINE_FOLLOW_SEARCHING);
-        assert(get_status().linear_speed_mm_s > 0.0f);
-        assert_close(get_status().angular_speed_rad_s, 0.0f);
-    }
-}
-
-/** test_corner_outer_then_lost：外探头和中间探头之间有间隙时，丢线后仍能进弯。 */
-static void test_corner_outer_then_lost(void) {
-    reset_fixture();
-    app_line_follow_start();
-    confirm_line();
-
-    set_line_mask(0x10U);
-    confirm_line();
-    assert(get_status().state == LINE_FOLLOW_TRACKING);
-    set_line_mask(0U);
-    confirm_line();
-    assert(get_status().state == LINE_FOLLOW_CORNER_APPROACH);
-
-    move_encoders(LINE_FOLLOW_CORNER_SENSOR_AHEAD_MM + 1.0f,
-                  LINE_FOLLOW_CORNER_SENSOR_AHEAD_MM + 1.0f);
-    control_tick(10U);
-    control_tick(10U);
-    assert(get_status().state == LINE_FOLLOW_CORNER_TURNING);
-    assert(get_status().angular_speed_rad_s < 0.0f);
-    app_line_follow_stop();
-    control_tick(10U);
-    assert(get_status().state == LINE_FOLLOW_DISABLED);
-    assert_stopped();
-}
-
-/** test_corner_requires_side：双侧宽线与短暂外探头抖动仍按普通丢线处理。参数及返回：无。 */
-static void test_corner_requires_side(void) {
-    const uint8_t masks[] = {LINE_SENSOR_MASK, 0x0FU, 0x01U};
-    for (size_t i = 0; i < sizeof(masks) / sizeof(masks[0]); ++i) {
-        reset_fixture();
-        app_line_follow_start();
-        confirm_line();
-
-        set_line_mask(masks[i]);
-        control_tick(10U);
-        if (i < 2U) {
-            confirm_line();
-        }
-        set_line_mask(0U);
-        for (unsigned int sample = 0U; sample < LINE_FOLLOW_LOST_CONFIRM_SAMPLES; ++sample) {
-            control_tick(10U);
-        }
-        assert(get_status().state == LINE_FOLLOW_SEARCHING);
-        assert(get_status().linear_speed_mm_s > 0.0f);
-    }
-}
-
 /** main：运行真实循迹和底盘源码的主机回归。参数：无。返回：成功为 0。 */
 int main(void) {
     test_gpio_mapping();
@@ -627,10 +473,6 @@ int main(void) {
     test_debounce_reacquisition_and_sampling();
     test_search_continues();
     test_wide_at_start_and_during_search();
-    test_corner_turn();
-    test_corner_timeout();
-    test_corner_outer_then_lost();
-    test_corner_requires_side();
-    puts("PASS: line patterns, wide passage, corner turns, steering, search, stops, debounce and manual mode");
+    puts("PASS: line patterns, wide passage, steering, search, stops, debounce and manual mode");
     return 0;
 }

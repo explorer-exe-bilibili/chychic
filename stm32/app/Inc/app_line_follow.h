@@ -13,8 +13,6 @@ typedef enum {
     LINE_FOLLOW_WIDE_LINE,    /* 旧版宽线等待状态，保留协议值。 */
     LINE_FOLLOW_AMBIGUOUS,   /* 旧版多线段停车状态，保留协议值。 */
     LINE_FOLLOW_SEARCHING,   /* 已确认丢线，正在低速找线。 */
-    LINE_FOLLOW_CORNER_APPROACH, /* 检出直角弯候选，低速进弯。 */
-    LINE_FOLLOW_CORNER_TURNING   /* 两轮反向转，等待中心探头重新压线。 */
 } line_follow_state_t;
 
 /** line_follow_status_t：循迹缓存快照；查询返回副本，不触发新的 GPIO 读取。 */
@@ -70,7 +68,6 @@ float app_line_follow_get_speed(void);
  * 行驶中确认单段宽线后慢速直行通过，确认普通线型后恢复转向。
  * 连续全白达到门槛后低速找线，有历史偏差时先按原方向转向，再直行。
  * 找线期间保持行驶，稳定线型恢复后自动继续循迹。
- * 确认单侧直角时按编码器距离进弯、估算转角，中心探头连续压线后恢复循迹。
  */
 void app_line_follow_update(uint32_t dt_ms);
 
