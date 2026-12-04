@@ -72,17 +72,19 @@ class ZoneParams:
     #: 够了，拿它当距离判据会让车在 2 米外就开始转向。宽度随距离变化明显得多：
     #: 100mm 方块在 0.5m 处约占 17%，2m 处只有 4%。
     a_min_width: float = 0.10  # 小于这个宽度就当没看见，继续循迹
-    a_contact_width: float = 0.22  # 宽到这个程度才认为铲子已经贴上
+    a_contact_width: float = 0.30  # 宽到这个程度才认为铲子已经贴上
     a_approach_v: float = 0.18
     a_align_k: float = 0.9  # 对准方块时的转向增益
-    a_push_v: float = 0.20
-    a_push_w: float = 0.9  # 推的时候的角速度 rad/s。和 v 一起走圆弧，不能原地转
+    a_push_v: float = 0.10
+    a_push_w: float = 0.45  # 推的时候的角速度 rad/s。和 v 一起走圆弧，不能原地转
     #: 圆弧要转过的角度（度）。用编码器积分闭环，不用时间——同样的时间
     #: 电量不同转过的角度差很多。
-    a_push_deg: float = 100.0
+    a_push_deg: float = 120.0
     #: 兜底：这么久还没转够就停（编码器没反馈/打滑时别卡死）
     a_push_time_max: float = 5.0
-    a_return_v: float = 0.08  # 回线时的前进速度
+    #: 回正时的前进速度。**不能太小**：0.08 时轮子克服不了底盘死区，几乎
+    #: 不往前走，而转向照转，看起来就是原地打转。和推块保持同一量级。
+    a_return_v: float = 0.16
     a_settle: float = 0.35  # 回正后要稳定这么久才算回到线上
     a_cooldown: float = 1.2  # 推完这段时间内不认新方块，防止反复触发
 
@@ -101,7 +103,17 @@ class ZoneParams:
     #: 宽度随距离明显变化；B 区物料偏在侧边（实测 offset 约 -0.73），车开过去
     #: 它只是往边上滑，宽度一直停在 5~8%，靠它判断远近完全不可用。
     #: 这里只当作「看清楚了吗」的门槛，真正的时机是「看见就转」。
-    b_min_width: float = 0.05
+    b_min_width: float = 0.02
+    #: 单点测距标定（**兜底**）：把物料放在离车 **b_ref_mm** 的地方，看它在
+    #: 画面里宽 **b_ref_px** 像素，填这两个数。之后任意宽度都能反算距离：
+    #:     Z = b_ref_mm × b_ref_px / 当前像素宽
+    #: 和相机内参是同一个公式，只是把 fx 和实际尺寸折进了一个常数。
+    #: **有 params.CALIB_FILE 时不用它**——标定出来的 fx 换分辨率、换物料
+    #: 都还能用，这个常数不能。这里只是没标定时的退路，一把尺子就够。
+    b_ref_mm: float = 400.0
+    b_ref_px: float = 90.0
+    #: 距离多近开始左转（毫米）。想更晚转就调小。
+    b_turn_dist_mm: float = 400.0
     #: 连续这么多拍都看到才转。颜色检测会闪断（实测有几秒完全检不到），
     #: 单帧触发会被误检带走。
     b_seen_ticks: int = 5
@@ -183,14 +195,19 @@ class Zone:
 
     # -- B/C 区共用：原地左转正对托盘 ------------------------------------
     def _enc_deg(self, ctx: Ctx) -> float:
-        """本相位开始以来，编码器积分出来的车体转角（度，左转为正）。"""
-        from params import TICKS_PER_METER, WHEEL_BASE
+        """本相位开始以来，编码器积分出来的车体转角（度，左转为正）。
+
+        乘 params.TURN_GAIN 修正：TICKS_PER_METER / WHEEL_BASE 没实测时，
+        公式算出来的角度和真实转角差得很远（实测命令 100° 只转了 60° 左右）。
+        """
+        from params import TICKS_PER_METER, TURN_GAIN, WHEEL_BASE
 
         if self._enc0 is None:
             self._enc0 = (ctx.enc_l, ctx.enc_r)
         dr = ctx.enc_r - self._enc0[1]
         dl = ctx.enc_l - self._enc0[0]
-        return math.degrees(((dr - dl) / max(1.0, TICKS_PER_METER * WHEEL_BASE)))
+        raw = math.degrees(((dr - dl) / max(1.0, TICKS_PER_METER * WHEEL_BASE)))
+        return raw * TURN_GAIN
 
     def _phase_turn(self, ctx: Ctx) -> Cmd:
         """原地左转，角度由编码器积分算出来。
@@ -363,7 +380,9 @@ class ZoneA(Zone):
         self.note = f"回正 {turned_back:.0f}/{want:.0f}°"
 
         if turned_back < want and self._phase_t < 3.0:
-            return Cmd(0.0, -self._turn * self.p.a_push_w, note=self.note)
+            # 回正也走圆弧：边前进边转回来。原地转的话车会退到原来的位置
+            # 附近打转，而拉不回线上——实测「转过去转不回来」就是这个。
+            return Cmd(-self.p.a_return_v, -self._turn * self.p.a_push_w, note=self.note)
 
         # 角度回正了，接着往前找线
         if ctx.line is not None and abs(ctx.line) < 0.15 and ctx.conf > 0.35:
@@ -459,15 +478,76 @@ class ZoneB(Zone):
 
         触发必须早：等开到跟前再转，叉子已经在物料旁边了，原地一转就把它
         扫倒（视频 4:12 第一个能量单元就是这么倒的）。
+
+        note 里把「看到几个物料」和「目标是谁」都打出来：计数一直是 0 时，
+        一眼能分清是没任务码、还是颜色阈值没认出来。
         """
-        block = _find_color(ctx.blocks, target)
-        enough = block is not None and block.width / max(1, ctx.frame_w) >= self.p.b_min_width
-        self._seen = getattr(self, "_seen", 0) + 1 if enough else 0
-        self.note = f"循迹找{target}（看见计数 {self._seen}/{self.p.b_seen_ticks}）"
-        if self._seen >= self.p.b_seen_ticks:
+        # 没任务码就按三种颜色都算，否则 target 是空串、永远匹配不到
+        order = self.order or ["green", "darkblue", "lightblue"]
+        visible = [b for b in ctx.blocks if b.color in order]
+        enough = None
+        for color in order:
+            cand = [b for b in visible if b.color == color
+                    and b.width / max(1, ctx.frame_w) >= self.p.b_min_width]
+            if cand:
+                enough = max(cand, key=lambda b: b.width)
+                target = color
+                break
+
+        self._seen = (self._seen + 1) if enough is not None else 0
+        dist, src = self._range_mm(enough, ctx)
+        if dist is None:
+            far_enough = self._seen >= self.p.b_seen_ticks
+            dist_text = "无标定"
+        else:
+            far_enough = self._seen >= self.p.b_seen_ticks and dist <= self.p.b_turn_dist_mm
+            dist_text = f"{dist:.0f}mm/{src}"
+
+        self.note = (f"找{target or '物料'}：看到 {len(visible)} 个，"
+                     f"{dist_text}，合格 {self._seen}/{self.p.b_seen_ticks}")
+        if far_enough:
+            self._target = target
             self._set_phase("turn")
-            return Cmd(0.0, self.p.turn_w, note=f"看到{target}了，左转")
+            return Cmd(0.0, self.p.turn_w, note=f"看到{target}（{dist_text}），左转")
         return Cmd(mode="track", note=self.note)
+
+    def _range_mm(self, block, ctx) -> tuple[float | None, str]:
+        """估「车到物料」的距离（毫米），顺带说明用的是哪套算法。
+
+        优先级（``vision.distance.block_distance_mm`` 里统一实现，网页也走
+        同一条路，两边读数不会打架）：
+
+        1. ``地面``：地面标定 + 物料底边行号。相机斜装时这个才准——底边在
+           画面里的行号只由它在地面上的位置决定，和物料多大、偏左偏右无关。
+        2. ``fx``：相机内参 + 像素宽度。没做过地面标定时的退路。
+        3. ``单点``：``b_ref_mm``/``b_ref_px`` 那个常数，两样都没有才用。
+
+        参数
+        ----
+        block : vision.blocks.Block；None 时返回 (None, "")
+        ctx   : zones.Ctx，需要 frame_w / frame_h
+
+        返回
+        ----
+        (距离毫米, 依据)；都不可用时 (None, "")
+        """
+        if block is None:
+            return None, ""
+
+        try:
+            from params import MATERIAL_WIDTH_MM
+            from vision.distance import block_distance_mm
+
+            z, src = block_distance_mm(block, ctx.frame_w, ctx.frame_h, MATERIAL_WIDTH_MM)
+            if z:
+                return z, src
+        except Exception:  # noqa: BLE001 - 测距挂了不能把整个区拖死
+            pass
+
+        # 兜底：单点标定把 fx 和物料宽度折成了一个常数
+        if self.p.b_ref_px > 0:
+            return self.p.b_ref_mm * self.p.b_ref_px / max(1.0, block.width), "单点"
+        return None, ""
 
     def _phase_align(self, ctx: Ctx, target: str) -> Cmd:
         """对准到缺口正上方再进叉。
@@ -476,6 +556,7 @@ class ZoneB(Zone):
         细腰才能进缺口、法兰才能从叉子下面滑过去。偏了就会顶在物料身上，
         力作用在重心之上，直接推倒——4:14 那段蓝料就是这么倒的。
         """
+        target = getattr(self, "_target", target)
         block = _find_color(ctx.blocks, target)
         if block is None:
             # 被车头挡住说明已经贴上了

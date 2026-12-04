@@ -22,6 +22,7 @@ import json
 import os
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -173,11 +174,24 @@ def _placeholder_jpeg() -> bytes:
 def _vision_payload() -> dict:
     """视觉线程的摘要，网页上显示一行就够。"""
     snap = _vision_snapshot()
+    # 测距：取画面里最宽的那个物料。地面标定优先（相机斜装时只有它准），
+    # 没标定就退回 fx + 宽度，再没有就是 None，网页上不显示这一段。
+    dist = None
+    if snap["blocks"]:
+        widest = max(snap["blocks"], key=lambda b: b.width)
+        try:
+            from params import MATERIAL_WIDTH_MM
+            from vision.distance import block_distance_mm
+
+            dist, _src = block_distance_mm(widest, snap["w"], snap["h"], MATERIAL_WIDTH_MM)
+        except Exception:  # noqa: BLE001
+            dist = None
     return {
         "line": None if snap["line"] is None else round(snap["line"], 3),
         "conf": round(snap["conf"], 2),
         "blocks": len(snap["blocks"]),
         "rings": len(snap["rings"]),
+        "dist": None if dist is None else int(round(dist)),
         "age": round(snap["age"], 2),
         "err": snap["err"],
     }
@@ -228,6 +242,219 @@ def _stop_zone(reason: str = "") -> None:
         _run["obj"] = None
         if reason:
             _run["note"] = reason
+
+
+# ---------------------------------------------------------------- 剧本（mission.py）
+
+#: 剧本运行状态。剧本跑在**独立线程**里，只改「期望命令」；真正 50Hz 下发
+#: 在下面的 MissionLink.pump() 里。这样剧本里 wait(3) 睡三秒，主循环照常
+#: 发包，下位机 200ms 看门狗不会刹车。
+_mission = {"name": "", "active": False, "note": "", "t0": 0.0}
+_mission_lock = threading.Lock()
+_mission_link: "MissionLink | None" = None
+
+
+class MissionLink:
+    """api.py 和 50Hz 主循环之间的桥。
+
+    api 那边只认几个动作：``go`` / ``track`` / ``halt`` / ``snapshot``；
+    这边把「期望命令」记下来，由主循环每拍取一次真正发给下位机；同时负责
+    起线程跑剧本、接住 Stopped（摇杆接管/急停/网页停止）、结束时保证停车。
+    """
+
+    #: 网页上的名字 → mission.py 里的函数
+    FUNCS = {
+        "a": "start_a",
+        "b": "start_b",
+        "c": "start_c",
+        "d": "start_d",
+        "all": "start_all",
+    }
+
+    def __init__(self, mcu) -> None:
+        self.mcu = mcu
+        self._lock = threading.Lock()
+        self._mode = "stop"  # manual / track / stop
+        self._v = 0.0
+        self._w = 0.0
+        self._lf_speed: float | None = None
+        self._lift_cfg = False
+        self._alive = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._stop_reason = ""
+
+    # -- api.py 调这些 --------------------------------------------------
+    def running(self) -> bool:
+        return self._alive.is_set()
+
+    def go(self, v: float, w: float) -> None:
+        with self._lock:
+            self._mode, self._v, self._w = "manual", v, w
+
+    def track(self, speed_mm_s: float | None) -> None:
+        with self._lock:
+            self._mode = "track"
+            if speed_mm_s is not None:
+                self._lf_speed = float(speed_mm_s)
+
+    def halt(self) -> None:
+        with self._lock:
+            self._mode, self._v, self._w = "stop", 0.0, 0.0
+
+    def enc(self) -> tuple[int, int]:
+        st = self.mcu.state
+        return (st.enc_l, st.enc_r) if st else (0, 0)
+
+    def lift_to(self, mm: int) -> None:
+        self.mcu.lift_move(int(mm))
+
+    def lift_state(self) -> int:
+        return int(getattr(self.mcu.lift, "state", -1))
+
+    def set_note(self, text: str) -> None:
+        with _mission_lock:
+            _mission["note"] = str(text)
+
+    def snapshot(self) -> dict:
+        """最新一帧视觉，转成纯 dict 给剧本用（剧本不该碰 dataclass）。"""
+        snap = _vision_snapshot()
+        w = max(1, snap["w"])
+        blocks = [
+            {
+                "color": b.color,
+                "cx": float(b.cx),
+                "cy": float(b.cy),
+                "width": int(b.width),
+                "height": int(b.height),
+                "area": int(b.area),
+                "fill": float(b.fill),
+                "offset": b.offset(w),
+                "bottom": b.bottom(),
+            }
+            for b in snap["blocks"]
+        ]
+        rings = [
+            {
+                "number": int(r.number),
+                "cx": float(r.cx),
+                "cy": float(r.cy),
+                "radius": float(r.radius),
+                "circles": int(r.circles),
+                "score": float(r.score),
+                "offset": r.offset(w),
+            }
+            for r in snap["rings"]
+        ]
+        return {
+            "blocks": blocks,
+            "rings": rings,
+            "line": snap["line"],
+            "conf": snap["conf"],
+            "w": w,
+            "h": snap["h"],
+            "age": snap["age"],
+        }
+
+    # -- 主循环每拍调一次 ------------------------------------------------
+    def pump(self, mcu) -> None:
+        if not self._lift_cfg and params.LIFT_COUNTS_PER_MM > 0 and mcu.is_online():
+            mcu.lift_config(params.LIFT_COUNTS_PER_MM, params.LIFT_MAX_MM)
+            self._lift_cfg = True
+        with self._lock:
+            mode, v, w, lf = self._mode, self._v, self._w, self._lf_speed
+        if mode == "manual":
+            mcu.manual(v, w)
+        elif mode == "track":
+            if lf is not None:
+                mcu.set_lf_speed(float(lf))
+            mcu.start_line_follow()
+        else:
+            mcu.stop()
+
+    def active(self) -> bool:
+        return self._alive.is_set()
+
+    # -- 起停 -----------------------------------------------------------
+    def start(self, name: str) -> tuple[bool, str]:
+        import mission as mission_mod
+
+        func = getattr(mission_mod, self.FUNCS.get(name, ""), None)
+        if func is None:
+            return False, f"mission.py 里没有 {self.FUNCS.get(name, name)}()"
+        self.stop("")  # 之前有在跑的，先干净停掉
+        self._stop_reason = ""
+        self._alive.set()
+        with _mission_lock:
+            _mission.update(name=name, active=True, note=f"{func.__name__}() 启动",
+                            t0=time.monotonic())
+        self._thread = threading.Thread(
+            target=self._run, args=(func,), name=f"mission-{name}", daemon=True
+        )
+        self._thread.start()
+        return True, f"{func.__name__}() 已启动"
+
+    def _run(self, func) -> None:
+        import api as api_mod
+
+        try:
+            func()
+        except api_mod.Stopped:
+            self._finish("已停止")
+            return
+        except api_mod.Aborted as exc:
+            self._finish(f"中止：{exc}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            self._finish(f"出错：{type(exc).__name__}: {exc}")
+            return
+        self._finish("正常结束")
+
+    def _finish(self, text: str) -> None:
+        self._alive.clear()
+        self.halt()
+        # 被 stop() 叫停过：状态和日志它已经写好了，别再覆盖一遍
+        if text == "已停止" and self._stop_reason:
+            return
+        with _mission_lock:
+            _mission["active"] = False
+            _mission["note"] = text
+        print(f"  [剧本] {text}", flush=True)
+
+    def stop(self, reason: str = "") -> None:
+        if not self._alive.is_set():
+            return
+        self._stop_reason = reason
+        self._alive.clear()
+        self.halt()
+        with _mission_lock:
+            _mission["active"] = False
+            if reason:
+                _mission["note"] = reason
+        if reason:
+            print(f"  [剧本] {reason}", flush=True)
+
+
+def _mission_payload() -> dict:
+    with _mission_lock:
+        return {
+            "name": _mission["name"],
+            "active": bool(_mission["active"]),
+            "note": _mission["note"],
+            "t": round(time.monotonic() - _mission["t0"], 1) if _mission["active"] else 0.0,
+        }
+
+
+def _mission_start(name: str) -> tuple[bool, str]:
+    if _mission_link is None:
+        return False, "车还没连上"
+    _stop_zone("剧本接管")  # 剧本一跑，老的区域相位机就让位
+    return _mission_link.start(name)
+
+
+def _mission_stop(reason: str = "") -> None:
+    if _mission_link is not None:
+        _mission_link.stop(reason or "剧本已手动停止")
 
 
 
@@ -311,8 +538,9 @@ PAGE = r"""<!DOCTYPE html>
   #runbox summary::-webkit-details-marker{display:none}
   .zbtn{padding:8px 14px;font-size:15px}
   .zbtn.on{background:#1f5f2a;border-color:#3a8f4a;color:#dff}
-  #rstate{color:#888;font-size:14px;margin-left:8px}
-  #rmsg{font-size:13px;color:#8fd18f;margin-top:6px;min-height:16px}
+  #rstate,#mstate{color:#888;font-size:14px;margin-left:8px}
+  #rmsg,#mmsg{font-size:13px;color:#8fd18f;margin-top:6px;min-height:16px}
+  #mnote{font-size:13px;color:#7f9f8f;margin-top:4px;font-variant-numeric:tabular-nums}
   #rvis{font-size:12px;color:#7f9f8f;margin-top:4px;font-variant-numeric:tabular-nums}
   .lrow{display:flex;gap:8px;margin-top:8px;align-items:center}
   .lrow input{flex:1;min-width:0;background:#111;color:#ddd;border:1px solid #444;
@@ -396,6 +624,21 @@ PAGE = r"""<!DOCTYPE html>
     </div>
     <div id="rmsg"></div>
     <div id="rvis">视觉 未启动</div>
+  </details>
+  <details id="missionbox">
+    <summary>剧本 <span id="mstate">未运行</span></summary>
+    <div class="lrow" id="mrow">
+      <button class="zbtn" data-mission="a">A 区</button>
+      <button class="zbtn" data-mission="b">B 区</button>
+      <button class="zbtn" data-mission="c">C 区</button>
+      <button class="zbtn" data-mission="d">D 区</button>
+      <button class="zbtn" data-mission="all">整个任务</button>
+    </div>
+    <div class="lrow">
+      <button id="mstop">停止剧本</button>
+    </div>
+    <div id="mmsg">跑 mission.py 里的 start_a / start_b / …，函数体自己写</div>
+    <div id="mnote"></div>
   </details>
   <div id="footbar">
     <a href="/calib" class="mbtn linkbtn">标定页 →</a>
@@ -617,6 +860,34 @@ function showRun(r){
   }
 }
 
+// ---- 剧本（mission.py）--------------------------------------------------
+const mstate=document.getElementById('mstate'), mmsg=document.getElementById('mmsg'),
+      mnote=document.getElementById('mnote');
+document.querySelectorAll('[data-mission]').forEach(b=>{
+  b.onclick=async()=>{
+    mmsg.textContent='启动中…';
+    try{
+      const r=await (await fetch('/mission?name='+b.dataset.mission,{method:'POST'})).json();
+      mmsg.textContent=r.ok?r.msg:('失败：'+(r.msg||''));
+    }catch(e){ mmsg.textContent='断连'; }
+  };
+});
+document.getElementById('mstop').onclick=async()=>{
+  try{ await fetch('/mission/stop',{method:'POST'}); mmsg.textContent='已停止'; }
+  catch(e){ mmsg.textContent='断连'; }
+};
+function showMission(m){
+  if(!m) return;
+  if(m.active){
+    mstate.textContent='运行中 '+m.name+' '+m.t.toFixed(1)+'s';
+    mstate.className='ok';
+  }else{
+    mstate.textContent=m.name?('已停止 '+m.name):'未运行';
+    mstate.className='';
+  }
+  if(m.note) mnote.textContent=m.note;
+}
+
 const rvis=document.getElementById('rvis');
 const camstate=document.getElementById('camstate');
 function showVision(v){
@@ -633,6 +904,7 @@ function showVision(v){
   camstate.textContent=(v.age*1000|0)+'ms';
   const line=(v.line===null||v.line===undefined)?'—':(v.line>=0?'+':'')+v.line.toFixed(2);
   rvis.textContent='视觉 线 '+line+' (置信 '+v.conf.toFixed(2)+')  块 '+v.blocks+'  环 '+v.rings
+                   +(v.dist?'  距 '+v.dist+'mm':'')
                    +'  '+(v.age*1000|0)+'ms';
 }
 
@@ -670,6 +942,7 @@ async function send(){
     if(!s.ok){linkEl.textContent='下位机无响应';linkEl.className='bad';}
     showLift(s.lift);
     showRun(s.run);
+  showMission(s.mission);
     showVision(s.vision);
   }catch(e){linkEl.textContent='断连';linkEl.className='bad';}
 }
@@ -700,6 +973,28 @@ CALIB_PAGE = r"""<!DOCTYPE html>
   <div>编码器实时值</div>
   <div class="num">L <span id="el">—</span>　R <span id="er">—</span></div>
   <div class="hint" id="lnk">未连接</div>
+</div>
+
+<h2>⓪ 相机标定（测距用，有 fx 就不用管下面这步）</h2>
+<div class="box">
+  <div class="hint">棋盘格标定给出像素焦距 <b>fx</b>，测距就是
+  <b>Z = fx × 实物宽 / 像素宽</b>。和单点标定不同：换分辨率 fx 按比例缩放、
+  换物料只改实物宽，都不用重标。</div>
+  <div class="hint">标定在命令行跑一次（<b>不是点下面的按钮</b>）。它调的是
+  <code>rm_cube_vision/tools/calib_board.py</code>，结果自动落到
+  <code>host/calibration_result.npz</code>：<br>
+  <code>python tools/calibrate_camera.py</code>　默认相机索引沿用启动器上次选的<br>
+  <code>python tools/calibrate_camera.py --index 1</code>　指定相机<br>
+  <code>python tools/calibrate_camera.py --images D:\\imgs</code>　用现成图片标定<br>
+  标定完回这个页面点「重新读取」，上面的 fx 变了就是接上了（不用重启服务）。</div>
+  <div class="num" id="camOut">—</div>
+  <div class="hint" id="camHint"></div>
+  <div class="hint">相机是<b>斜装</b>的，宽度公式算出来的是光轴斜距、不是地面距离（350mm 处只读 300），
+  所以 B 区触发用的是下面的<b>地面标定</b>：把物料摆在 3 个距离各读一次底边行号，
+  拟合出来的映射顺便把俯角、安装高度都吸收了。<br>
+  <code>python tools/calib_floor.py</code>　三个距离默认 300/400/500mm</div>
+  <div class="hint" id="floorOut">地面标定 —</div>
+  <div class="row"><button id="camRe">重新读取</button></div>
 </div>
 
 <h2>① 标 TICKS_PER_METER（车自己直行）</h2>
@@ -779,6 +1074,30 @@ async function tick(){
   }catch(e){ $('lnk').textContent='断连'; }
 }
 setInterval(tick,100); tick();
+
+// 相机标定状态：进页面读一次，标定完点「重新读取」（服务端只 stat 文件，不用重启）
+async function camStatus(){
+  try{
+    const r=await (await fetch('/calib/status')).json();
+    if(r.ok){
+      $('camOut').textContent='fx '+r.fx.toFixed(0)+'　'+r.width+'x'+r.height;
+      let hint='重投影误差 '+(r.mean_error===null?'?':r.mean_error.toFixed(2))+' px　'
+        +'文件 '+r.file.split(/[\\/]/).pop()+'　'+r.mtime;
+      const b=r.floor_band;
+      if(b) hint+='　地面可见 '+(b[1]===null?('>'+b[0]):(b[0]+'~'+b[1]))+'mm';
+      $('camHint').textContent=hint;
+    }else{
+      $('camOut').textContent='未标定';
+      $('camHint').textContent=r.error||'没有标定文件';
+    }
+    const f=r.floor||{};
+    $('floorOut').textContent = f.ok
+      ? '地面标定 '+f.points+' 点，残差 '+f.rms_mm+'mm，'+f.updated
+      : '地面标定：'+(f.error||'未做（宽度公式会虚高/偏低 15%+）');
+  }catch(e){ $('camHint').textContent='读取失败（服务端没起来？）'; }
+}
+$('camRe').onclick=camStatus;
+camStatus();
 
 async function move(v,w,ms){
   await fetch('/calib/move?v='+v+'&w='+w+'&ms='+ms,{method:'POST'});
@@ -931,6 +1250,7 @@ class Handler(BaseHTTPRequestHandler):
                 "error": _state.get("error", ""),
                 "lift": _lift_payload(self.mcu),
                 "run": _run_payload(),
+                "mission": _mission_payload(),
                 "vision": _vision_payload(),
             }
             self._send(200, json.dumps(data).encode(), "application/json")
@@ -1066,6 +1386,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"ok": True, "v": v, "w": w, "ms": ms}).encode(), "application/json")
             return
 
+        if u.path == "/calib/status":
+            # 相机标定状态（fx / 分辨率 / 重投影误差）+ 地面标定状态。标定页
+            # 进来读一次，标完不用重启：distance 那边每次只 stat 一下文件。
+            try:
+                from vision import distance as _distance
+
+                body = _distance.status()
+                body["floor"] = _distance.floor_status()
+            except Exception as exc:  # noqa: BLE001
+                body = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            self._send(200, json.dumps(body, ensure_ascii=False).encode(), "application/json")
+            return
+
         if u.path == "/calib/save":
             # 写 host/params.json：params.load_override() 启动时读它，
             # 所以标定结果不用改代码就能生效。
@@ -1108,6 +1441,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({"ok": False, "msg": str(exc)}).encode(), "application/json")
                 return
             self._send(200, json.dumps({"ok": True, "path": path, "data": old}).encode(), "application/json")
+            return
+
+        if u.path == "/mission":
+            # 跑剧本：mission.py 里的 start_a / start_b / ... 由用户自己写
+            name = q.get("name", [""])[0].strip()
+            if name not in MissionLink.FUNCS:
+                self._send(
+                    400,
+                    json.dumps({"ok": False, "msg": f"没有这个剧本：{name}"}, ensure_ascii=False).encode(),
+                    "application/json",
+                )
+                return
+            ok, msg = _mission_start(name)
+            self._send(
+                200,
+                json.dumps({"ok": ok, "msg": msg, "mission": _mission_payload()},
+                           ensure_ascii=False).encode(),
+                "application/json",
+            )
+            return
+
+        if u.path == "/mission/stop":
+            _mission_stop("网页停止")
+            self._send(
+                200,
+                json.dumps({"ok": True, "mission": _mission_payload()}).encode(),
+                "application/json",
+            )
             return
 
         if u.path == "/run":
@@ -1159,6 +1520,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if u.path == "/stoprun":
             _stop_zone("手动停止")
+            _mission_stop("网页停止")
             self._send(200, json.dumps({"ok": True}).encode(), "application/json")
             return
 
@@ -1272,9 +1634,13 @@ class Handler(BaseHTTPRequestHandler):
             if dead:
                 v = w = 0.0
 
-            # 摇杆一动就抢回控制权：区域任务跑着的时候人手推杆必须能接管
-            if (v or w) and _run["active"]:
-                _stop_zone("摇杆接管，区域任务已停止")
+            # 摇杆一动就抢回控制权：区域任务/剧本跑着的时候人手推杆必须能接管。
+            # 注意这里必须真的**动了杆**（v/w 非零）才抢，否则网页 20Hz 的
+            # 空闲上报（v=w=0）会每秒几十次把刚启动的剧本打掉。
+            if v or w:
+                if _run["active"]:
+                    _stop_zone("摇杆接管，区域任务已停止")
+                _mission_stop("摇杆接管，剧本已停止")
 
             with _lock:
                 _state["v"] = v
@@ -1295,6 +1661,7 @@ class Handler(BaseHTTPRequestHandler):
                         "error": _state.get("error", ""),
                         "lift": _lift_payload(self.mcu),
                         "run": _run_payload(),
+                        "mission": _mission_payload(),
                         "vision": _vision_payload(),
                     }
                 ).encode(),
@@ -1336,6 +1703,13 @@ def main() -> int:
     Handler.follower = follower
     Handler.zone_params = zones.ZoneParams()
     Handler.mcu = mcu
+
+    # ---- 剧本：mission.py 里的 start_xxx() 由 api.py 的原语拼出来 ----
+    global _mission_link
+    _mission_link = MissionLink(mcu)
+    import api as api_mod
+
+    api_mod.bind(_mission_link)
 
     # ---- 视觉线程：只有给了 --camera 才开，否则区域任务只能靠红外 ----
     cam = None
@@ -1400,11 +1774,18 @@ def main() -> int:
                 calib_v, calib_w = _calib["v"], _calib["w"]
 
             if latched:
-                # 急停锁定中：只发零速，不碰模式，MCU 停在 ESTOP
+                # 急停锁定中：只发零速，不碰模式，MCU 停在 ESTOP。
+                # 正在跑的剧本也趁机叫停（它会抛 Stopped 退出，不会卡着）。
+                if _mission_link is not None and _mission_link.active():
+                    _mission_stop("急停")
                 link.send_vel(0.0, 0.0)
             elif calib_active:
                 # 标定运动优先：车自己走，不用手推，不会打滑
                 mcu.manual(calib_v, calib_w)
+            elif _mission_link is not None and _mission_link.active():
+                # 剧本模式：剧本只改期望值，真正下发在这里（50Hz 不中断，
+                # 剧本 wait 多久都不会让下位机看门狗刹车）
+                _mission_link.pump(mcu)
             elif zone_active and zone is not None:
                 if not lift_cfg_sent and params.LIFT_COUNTS_PER_MM > 0 and mcu.is_online():
                     mcu.lift_config(params.LIFT_COUNTS_PER_MM, params.LIFT_MAX_MM)

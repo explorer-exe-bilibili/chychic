@@ -5,3 +5,6 @@ logs/
 *.csv
 *.events.log
 .last_cam
+# 标定脚本的绝对路径（每台机器不一样）和采图目录
+.calib_script
+calib_imgs/
