@@ -1,6 +1,7 @@
 #include "app_line_follow.h"
 #include "bsp_line_sensor.h"
 #include "chassis.h"
+#include "chassis_config.h"
 #include "line_follow_config.h"
 #include "main.h"
 #include "motor_speed.h"
@@ -92,6 +93,124 @@ static void confirm_line(void) {
     }
 }
 
+/** confirm_strong_turn：采满大转向确认时间。参数及返回：无。 */
+static void confirm_strong_turn(void) {
+    for (uint32_t elapsed_ms = 0U; elapsed_ms < LINE_FOLLOW_STRONG_TURN_CONFIRM_MS;
+         elapsed_ms += CHASSIS_CONTROL_PERIOD_MS) {
+        control_tick(CHASSIS_CONTROL_PERIOD_MS);
+    }
+}
+
+/** test_strong_turn_guard：验证短误检、左右交替、低速限幅和持续偏差后的放开。 */
+static void test_strong_turn_guard(void) {
+    for (unsigned int side = 0U; side < 2U; ++side) {
+        const uint8_t near_mask = side == 0U ? 0x02U : 0x08U;
+        const float direction = side == 0U ? 1.0f : -1.0f;
+        reset_fixture();
+        app_line_follow_start();
+        confirm_line();
+        set_line_mask(near_mask);
+        for (unsigned int sample = 0U; sample < 3U; ++sample) {
+            control_tick(CHASSIS_CONTROL_PERIOD_MS);
+            line_follow_status_t status = get_status();
+            assert_close(status.linear_speed_mm_s, LINE_FOLLOW_PENDING_SPEED_MM_S);
+            assert(fabsf(status.angular_speed_rad_s) <= LINE_FOLLOW_PENDING_TURN_RAD_S);
+            float left_target, right_target;
+            chassis_get_wheel_targets(&left_target, &right_target);
+            assert(left_target > 0.0f && right_target > 0.0f);
+        }
+
+        set_line_mask(0x04U);
+        confirm_line();
+        control_tick(CHASSIS_CONTROL_PERIOD_MS);
+        assert_close(get_status().angular_speed_rad_s, 0.0f);
+        assert_close(get_status().linear_speed_mm_s, LINE_FOLLOW_FORWARD_SPEED_MM_S);
+
+        set_line_mask(near_mask);
+        control_tick(CHASSIS_CONTROL_PERIOD_MS);
+        control_tick(200U); /* 一次调度延迟只带来一次新观测。 */
+        assert_close(get_status().linear_speed_mm_s, LINE_FOLLOW_PENDING_SPEED_MM_S);
+        set_line_mask((uint8_t)(0x0AU ^ near_mask));
+        control_tick(CHASSIS_CONTROL_PERIOD_MS);
+        set_line_mask(near_mask);
+        for (uint32_t elapsed_ms = 0U; elapsed_ms < LINE_FOLLOW_STRONG_TURN_CONFIRM_MS;
+             elapsed_ms += CHASSIS_CONTROL_PERIOD_MS) {
+            control_tick(CHASSIS_CONTROL_PERIOD_MS);
+            assert_close(get_status().linear_speed_mm_s, LINE_FOLLOW_PENDING_SPEED_MM_S);
+        }
+        const float step_rad_s =
+            LINE_FOLLOW_STRONG_TURN_SLEW_RAD_S2 * (float)CHASSIS_CONTROL_PERIOD_MS / 1000.0f;
+        for (unsigned int sample = 0U; sample < 20U; ++sample) {
+            float previous_rad_s = get_status().angular_speed_rad_s;
+            control_tick(CHASSIS_CONTROL_PERIOD_MS);
+            line_follow_status_t status = get_status();
+            assert_close(status.linear_speed_mm_s, LINE_FOLLOW_FORWARD_SPEED_MM_S);
+            assert(fabsf(status.angular_speed_rad_s - previous_rad_s) <= step_rad_s + 0.001f);
+            float left_target, right_target;
+            chassis_get_wheel_targets(&left_target, &right_target);
+            assert(fminf(left_target, right_target) >=
+                   LINE_FOLLOW_FORWARD_SPEED_MM_S * LINE_FOLLOW_MIN_INNER_SPEED_FRACTION - 0.001f);
+        }
+        const float turn_limit = 2.0f * LINE_FOLLOW_FORWARD_SPEED_MM_S *
+                                 (1.0f - LINE_FOLLOW_MIN_INNER_SPEED_FRACTION) /
+                                 CHASSIS_TRACK_WIDTH_MM;
+        assert_close(get_status().angular_speed_rad_s, direction * turn_limit);
+    }
+
+    reset_fixture();
+    app_line_follow_set_speed(LINE_FOLLOW_SPEED_MIN_MM_S);
+    app_line_follow_start();
+    confirm_line();
+    set_line_mask(0x02U);
+    confirm_line();
+    float left_target, right_target;
+    chassis_get_wheel_targets(&left_target, &right_target);
+    assert(left_target >= LINE_FOLLOW_SPEED_MIN_MM_S * 0.5f - 0.001f);
+    assert(right_target >= LINE_FOLLOW_SPEED_MIN_MM_S * 0.5f - 0.001f);
+
+    set_line_mask(0U);
+    for (unsigned int sample = 0U; sample < LINE_FOLLOW_LOST_CONFIRM_SAMPLES; ++sample) {
+        control_tick(CHASSIS_CONTROL_PERIOD_MS);
+    }
+    assert(get_status().state == LINE_FOLLOW_SEARCHING);
+    assert_close(get_status().angular_speed_rad_s, 0.0f); /* 未确认的边缘信号不写入找线方向。 */
+    app_line_follow_set_speed(LINE_FOLLOW_FORWARD_SPEED_MM_S);
+}
+
+/** test_isolated_outer_dropout：直道骤现最外侧单探头时直行找线、超时停车并重新捕获。 */
+static void test_isolated_outer_dropout(void) {
+    reset_fixture();
+    app_line_follow_start();
+    confirm_line();
+
+    set_line_mask(0x01U);
+    for (unsigned int sample = 0U; sample < LINE_FOLLOW_LOST_CONFIRM_SAMPLES; ++sample) {
+        control_tick(CHASSIS_CONTROL_PERIOD_MS);
+        assert_close(get_status().angular_speed_rad_s, 0.0f);
+    }
+    assert(get_status().state == LINE_FOLLOW_SEARCHING);
+    const uint32_t dwell_ms = LINE_FOLLOW_SEARCH_STRAIGHT_MS + LINE_FOLLOW_SEARCH_TURN_MS -
+                              CHASSIS_CONTROL_PERIOD_MS;
+    for (uint32_t elapsed_ms = 0U; elapsed_ms < dwell_ms;
+         elapsed_ms += CHASSIS_CONTROL_PERIOD_MS) {
+        control_tick(CHASSIS_CONTROL_PERIOD_MS);
+        assert(get_status().state == LINE_FOLLOW_SEARCHING);
+        assert(get_status().linear_speed_mm_s > 0.0f);
+    }
+    assert(get_status().angular_speed_rad_s > 0.0f); /* 左外侧引导向左，默认首段向右。 */
+    control_tick(LINE_FOLLOW_SEARCH_TIMEOUT_MS - dwell_ms);
+    assert_close(get_status().linear_speed_mm_s, 0.0f);
+    assert_close(get_status().angular_speed_rad_s, 0.0f);
+    control_tick(CHASSIS_CONTROL_PERIOD_MS);
+    assert(get_status().state == LINE_FOLLOW_SEARCHING);
+    assert_close(get_status().linear_speed_mm_s, 0.0f);
+
+    set_line_mask(0x04U);
+    confirm_line();
+    assert(get_status().state == LINE_FOLLOW_TRACKING);
+    assert_close(get_status().linear_speed_mm_s, LINE_FOLLOW_FORWARD_SPEED_MM_S);
+}
+
 /** wheel_pwm：返回指定 wheel_id 所用两路 PWM 比较值之和。 */
 static uint32_t wheel_pwm(motor_id_t wheel_id) {
     unsigned int channel = 2U * (unsigned int)wheel_id;
@@ -144,8 +263,7 @@ static void test_start_stop_and_manual_mode(void) {
     assert(get_status().state == LINE_FOLLOW_TRACKING);
     assert_close(get_status().linear_speed_mm_s, LINE_FOLLOW_FORWARD_SPEED_MM_S);
     assert_close(get_status().angular_speed_rad_s, 0.0f);
-    assert(wheel_pwm(MOTOR_LEFT) == wheel_pwm(MOTOR_RIGHT));
-    assert(wheel_pwm(MOTOR_LEFT) > 0U);
+    assert(wheel_pwm(MOTOR_LEFT) > 0U && wheel_pwm(MOTOR_RIGHT) > 0U);
 
     app_line_follow_stop();
     assert(!get_status().enabled);
@@ -184,6 +302,7 @@ static void assert_wide_pattern_passes(uint8_t line_mask) {
 
     set_line_mask(0x08U);
     confirm_line();
+    confirm_strong_turn();
     assert_close(get_status().linear_speed_mm_s, LINE_FOLLOW_FORWARD_SPEED_MM_S);
     assert(get_status().angular_speed_rad_s < 0.0f);
 }
@@ -214,8 +333,14 @@ static void test_all_patterns(void) {
         }
 
         app_line_follow_start();
+        if (mask == 0x01U || mask == 0x10U) {
+            set_line_mask(mask == 0x01U ? 0x02U : 0x08U);
+            confirm_line();
+            confirm_strong_turn();
+        }
         set_line_mask(mask);
         confirm_line();
+        confirm_strong_turn();
         control_tick(100U);
         line_follow_status_t status = get_status();
         assert(status.state == LINE_FOLLOW_TRACKING);
@@ -244,6 +369,7 @@ static void test_all_patterns(void) {
         app_line_follow_start();
         set_line_mask(mask);
         confirm_line();
+        confirm_strong_turn();
         for (unsigned int sample = 0U; sample < LINE_FOLLOW_LOST_CONFIRM_SAMPLES; ++sample) {
             control_tick(10U);
             line_follow_status_t status = get_status();
@@ -282,6 +408,7 @@ static void test_segment_selection(void) {
 
     set_line_mask(0x08U);
     confirm_line();
+    confirm_strong_turn();
     assert_close(get_status().position_error, -1.0f);
 
     set_line_mask(0x14U); /* 中间与最右距上次位置相同，沿用上次偏差。 */
@@ -317,9 +444,10 @@ static void test_debounce_reacquisition_and_sampling(void) {
     confirm_line();
     set_line_mask(0x02U);
     confirm_line();
-    float previous_turn = fminf(LINE_FOLLOW_STEERING_KP_RAD_S,
-                                LINE_FOLLOW_MAX_ANGULAR_SPEED_RAD_S);
-    assert_close(get_status().angular_speed_rad_s, previous_turn);
+    confirm_strong_turn();
+    confirm_strong_turn();
+    float previous_turn = get_status().angular_speed_rad_s;
+    assert(previous_turn > 0.0f);
     line_follow_status_t copy = get_status();
     copy.enabled = false;
     assert(copy.enabled != get_status().enabled); /* 修改副本不改变内部状态。 */
@@ -339,9 +467,7 @@ static void test_debounce_reacquisition_and_sampling(void) {
     set_line_mask(0x05U);
     control_tick(10U);
     assert(get_status().state == LINE_FOLLOW_TRACKING);
-    if (LINE_FOLLOW_STABLE_SAMPLES > 1U) {
-        assert_close(get_status().angular_speed_rad_s, previous_turn);
-    }
+    assert(fabsf(get_status().angular_speed_rad_s) <= LINE_FOLLOW_PENDING_TURN_RAD_S);
 
     /* 上一串丢线已被打断，须重新累计连续全白样本。 */
     set_line_mask(0U);
@@ -353,7 +479,7 @@ static void test_debounce_reacquisition_and_sampling(void) {
     assert(get_status().state == LINE_FOLLOW_TRACKING);
     control_tick(10U);
     assert(get_status().state == LINE_FOLLOW_SEARCHING);
-    assert(get_status().angular_speed_rad_s > 0.0f);
+    assert_close(get_status().angular_speed_rad_s, 0.0f); /* 单个次外侧探头不足以转向找线。 */
     assert_close(get_status().linear_speed_mm_s,
                  fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S));
     set_line_mask(0x04U);
@@ -384,9 +510,15 @@ static void test_search_continues(void) {
     for (size_t i = 0; i < sizeof(previous_masks) / sizeof(previous_masks[0]); ++i) {
         reset_fixture();
         app_line_follow_start();
-        confirm_line(); /* 包含从居中偏到最外侧探头后再丢线的情况。 */
+        confirm_line();
+        if (i == 2U) {
+            set_line_mask(0x08U);
+            confirm_line();
+            confirm_strong_turn();
+        }
         set_line_mask(previous_masks[i]);
         confirm_line();
+        confirm_strong_turn();
 
         set_line_mask(0U);
         for (unsigned int sample = 0U; sample < LINE_FOLLOW_LOST_CONFIRM_SAMPLES; ++sample) {
@@ -395,31 +527,62 @@ static void test_search_continues(void) {
         line_follow_status_t status = get_status();
         assert(status.state == LINE_FOLLOW_SEARCHING);
         assert_close(status.linear_speed_mm_s, search_speed);
-        if (i == 0U) {
-            assert_close(status.angular_speed_rad_s, 0.0f);
-        } else {
-            assert(status.angular_speed_rad_s < 0.0f);
-        }
+        assert_close(status.angular_speed_rad_s, 0.0f);
 
-        for (uint32_t elapsed_ms = 1U; elapsed_ms <= LINE_FOLLOW_SEARCH_TURN_MS + 300U;
+        for (uint32_t elapsed_ms = 1U; elapsed_ms < LINE_FOLLOW_SEARCH_TIMEOUT_MS;
              ++elapsed_ms) {
             control_tick(1U);
             status = get_status();
             assert(status.state == LINE_FOLLOW_SEARCHING);
             assert_close(status.linear_speed_mm_s, search_speed);
-            if (i == 0U || elapsed_ms >= LINE_FOLLOW_SEARCH_TURN_MS) {
+            assert(fabsf(status.angular_speed_rad_s) <= LINE_FOLLOW_SEARCH_TURN_RAD_S);
+            if (elapsed_ms < LINE_FOLLOW_SEARCH_STRAIGHT_MS) {
                 assert_close(status.angular_speed_rad_s, 0.0f);
-            } else {
+            }
+            if (elapsed_ms == LINE_FOLLOW_SEARCH_STRAIGHT_MS + LINE_FOLLOW_SEARCH_TURN_MS / 2U) {
                 assert(status.angular_speed_rad_s < 0.0f);
+            }
+            if (elapsed_ms == LINE_FOLLOW_SEARCH_STRAIGHT_MS + 2U * LINE_FOLLOW_SEARCH_TURN_MS) {
+                assert(status.angular_speed_rad_s > 0.0f);
             }
             assert(wheel_pwm(MOTOR_LEFT) > 0U && wheel_pwm(MOTOR_RIGHT) > 0U);
         }
+        control_tick(1U);
+        assert_close(get_status().linear_speed_mm_s, 0.0f);
+        assert_close(get_status().angular_speed_rad_s, 0.0f);
 
         set_line_mask(0x02U);
         confirm_line();
+        confirm_strong_turn();
         assert(get_status().state == LINE_FOLLOW_TRACKING);
         assert_close(get_status().linear_speed_mm_s, LINE_FOLLOW_FORWARD_SPEED_MM_S);
         assert(get_status().angular_speed_rad_s > 0.0f);
+    }
+}
+
+/** test_reacquire_during_search：越过短缺口或扫线途中捕线时恢复巡航。参数及返回：无。 */
+static void test_reacquire_during_search(void) {
+    const uint32_t recovery_times_ms[] = {LINE_FOLLOW_SEARCH_STRAIGHT_MS / 2U,
+                                          LINE_FOLLOW_SEARCH_STRAIGHT_MS +
+                                              LINE_FOLLOW_SEARCH_TURN_MS};
+    for (size_t i = 0; i < sizeof(recovery_times_ms) / sizeof(recovery_times_ms[0]); ++i) {
+        reset_fixture();
+        app_line_follow_start();
+        confirm_line();
+        set_line_mask(0U);
+        for (unsigned int sample = 0U; sample < LINE_FOLLOW_LOST_CONFIRM_SAMPLES; ++sample) {
+            control_tick(CHASSIS_CONTROL_PERIOD_MS);
+        }
+        for (uint32_t elapsed_ms = 0U; elapsed_ms < recovery_times_ms[i];
+             elapsed_ms += CHASSIS_CONTROL_PERIOD_MS) {
+            control_tick(CHASSIS_CONTROL_PERIOD_MS);
+            assert(get_status().linear_speed_mm_s > 0.0f);
+        }
+
+        set_line_mask(0x04U);
+        confirm_line();
+        assert(get_status().state == LINE_FOLLOW_TRACKING);
+        assert_close(get_status().linear_speed_mm_s, LINE_FOLLOW_FORWARD_SPEED_MM_S);
     }
 }
 
@@ -437,13 +600,16 @@ static void test_wide_at_start_and_during_search(void) {
                  fminf(LINE_FOLLOW_WIDE_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S));
     assert(wheel_pwm(MOTOR_LEFT) > 0U && wheel_pwm(MOTOR_RIGHT) > 0U);
 
-    set_line_mask(0x02U);
+    set_line_mask(0x03U);
     confirm_line();
+    confirm_strong_turn();
     set_line_mask(0U);
     for (unsigned int sample = 0U; sample < LINE_FOLLOW_LOST_CONFIRM_SAMPLES; ++sample) {
         control_tick(10U);
     }
     assert(get_status().state == LINE_FOLLOW_SEARCHING);
+    assert_close(get_status().angular_speed_rad_s, 0.0f);
+    control_tick(LINE_FOLLOW_SEARCH_STRAIGHT_MS);
     assert(get_status().angular_speed_rad_s > 0.0f);
 
     set_line_mask(LINE_FOLLOW_MAX_ACTIVE_SENSORS < 4U ? 0x0FU : LINE_SENSOR_MASK);
@@ -461,17 +627,22 @@ static void test_wide_at_start_and_during_search(void) {
         control_tick(10U);
     }
     assert(get_status().state == LINE_FOLLOW_SEARCHING);
+    assert_close(get_status().angular_speed_rad_s, 0.0f);
+    control_tick(LINE_FOLLOW_SEARCH_STRAIGHT_MS);
     assert(get_status().angular_speed_rad_s > 0.0f); /* 宽线保留最后确认的方向。 */
 }
 
 /** main：运行真实循迹和底盘源码的主机回归。参数：无。返回：成功为 0。 */
 int main(void) {
     test_gpio_mapping();
+    test_strong_turn_guard();
+    test_isolated_outer_dropout();
     test_start_stop_and_manual_mode();
     test_all_patterns();
     test_segment_selection();
     test_debounce_reacquisition_and_sampling();
     test_search_continues();
+    test_reacquire_during_search();
     test_wide_at_start_and_during_search();
     puts("PASS: line patterns, wide passage, steering, search, stops, debounce and manual mode");
     return 0;

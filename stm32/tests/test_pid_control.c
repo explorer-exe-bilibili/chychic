@@ -1,6 +1,7 @@
 #include "app_line_follow.h"
 #include "app_motor.h"
 #include "chassis.h"
+#include "chassis_config.h"
 #include "line_follow_config.h"
 #include "main.h"
 #include "pid.h"
@@ -129,41 +130,49 @@ static void test_steering_pid(void) {
     reset_fixture();
     const uint32_t sensor_pins =
         LINE_OUT1_Pin | LINE_OUT2_Pin | LINE_OUT3_Pin | LINE_OUT4_Pin | LINE_OUT5_Pin;
-    test_gpio_b.IDR = sensor_pins & ~LINE_OUT2_Pin;
+    test_gpio_b.IDR = sensor_pins & ~(LINE_OUT2_Pin | LINE_OUT3_Pin);
     app_line_follow_start();
     for (unsigned int sample = 1U; sample < LINE_FOLLOW_STABLE_SAMPLES; ++sample) {
         assert(steering_tick(10U).state == LINE_FOLLOW_ACQUIRING);
     }
-    assert_close(steering_tick(10U).angular_speed_rad_s, 0.21f);
-    assert_close(steering_tick(20U).angular_speed_rad_s, 0.23f);
+    assert_close(steering_tick(10U).angular_speed_rad_s, 0.105f);
+    assert_close(steering_tick(20U).angular_speed_rad_s, 0.115f);
 
-    test_gpio_b.IDR = sensor_pins & ~(LINE_OUT2_Pin | LINE_OUT3_Pin);
-    assert_close(steering_tick(5U).angular_speed_rad_s, 0.23f);
-    assert_close(steering_tick(15U).angular_speed_rad_s, 0.23f);
-    assert_close(steering_tick(20U).angular_speed_rad_s, -0.60f); /* 间隔共 40ms。 */
+    test_gpio_b.IDR = sensor_pins & ~(LINE_OUT3_Pin | LINE_OUT4_Pin);
+    assert_close(steering_tick(5U).angular_speed_rad_s, 0.115f);
+    assert_close(steering_tick(15U).angular_speed_rad_s, 0.115f);
+    assert_close(steering_tick(20U).angular_speed_rad_s, -0.005f); /* 至多向右推进 0.12。 */
+    assert_close(steering_tick(10U).angular_speed_rad_s, -0.09f);
 
-    test_gpio_b.IDR = sensor_pins & ~LINE_OUT1_Pin;
-    for (unsigned int sample = 1U; sample < LINE_FOLLOW_STABLE_SAMPLES; ++sample) {
+    test_gpio_b.IDR = sensor_pins & ~(LINE_OUT1_Pin | LINE_OUT2_Pin);
+    for (uint32_t elapsed_ms = 0U; elapsed_ms < LINE_FOLLOW_STRONG_TURN_CONFIRM_MS;
+         elapsed_ms += 10U) {
+        assert(fabsf(steering_tick(10U).angular_speed_rad_s) <= LINE_FOLLOW_PENDING_TURN_RAD_S);
+    }
+    for (unsigned int sample = 0U; sample < 60U; ++sample) {
         (void)steering_tick(10U);
     }
-    assert_close(steering_tick(10U).angular_speed_rad_s, LINE_FOLLOW_MAX_ANGULAR_SPEED_RAD_S);
+    const float turn_limit = 2.0f * LINE_FOLLOW_FORWARD_SPEED_MM_S *
+                             (1.0f - LINE_FOLLOW_MIN_INNER_SPEED_FRACTION) /
+                             CHASSIS_TRACK_WIDTH_MM;
+    assert_close(steering_tick(10U).angular_speed_rad_s, turn_limit);
 
     test_gpio_b.IDR = LINE_FOLLOW_ACTIVE_LOW ? sensor_pins : 0U;
     for (unsigned int sample = 1U; sample < LINE_FOLLOW_LOST_CONFIRM_SAMPLES; ++sample) {
         line_follow_status_t status = steering_tick(10U);
         assert(status.state == LINE_FOLLOW_TRACKING);
-        assert_close(status.angular_speed_rad_s, LINE_FOLLOW_MAX_ANGULAR_SPEED_RAD_S);
+        assert_close(status.angular_speed_rad_s, turn_limit);
     }
     assert(steering_tick(10U).state == LINE_FOLLOW_SEARCHING);
-    line_follow_status_t status = steering_tick(LINE_FOLLOW_SEARCH_TURN_MS);
+    line_follow_status_t status = steering_tick(LINE_FOLLOW_SEARCH_STRAIGHT_MS / 2U);
     assert(status.state == LINE_FOLLOW_SEARCHING);
     assert(status.linear_speed_mm_s > 0.0f);
     assert_close(status.angular_speed_rad_s, 0.0f);
-    test_gpio_b.IDR = sensor_pins & ~LINE_OUT4_Pin;
+    test_gpio_b.IDR = sensor_pins & ~(LINE_OUT3_Pin | LINE_OUT4_Pin);
     for (unsigned int sample = 1U; sample < LINE_FOLLOW_STABLE_SAMPLES; ++sample) {
         assert(steering_tick(10U).state == LINE_FOLLOW_SEARCHING);
     }
-    assert_close(steering_tick(10U).angular_speed_rad_s, -0.21f);
+    assert_close(steering_tick(10U).angular_speed_rad_s, -0.105f);
 }
 
 /** 验证在线调参只修改目标轮，清除该轮历史，并能上报斜坡后的双轮目标。 */

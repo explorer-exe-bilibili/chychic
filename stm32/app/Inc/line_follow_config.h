@@ -39,10 +39,20 @@
 #define LINE_FOLLOW_SEARCH_SPEED_MM_S 70.0f /* 丢线找线时的车体速度上限，毫米/秒。 */
 #endif
 #ifndef LINE_FOLLOW_SEARCH_TURN_RAD_S
-#define LINE_FOLLOW_SEARCH_TURN_RAD_S 0.45f /* 找线时的转向角速度幅值，弧度/秒。 */
+#define LINE_FOLLOW_SEARCH_TURN_RAD_S 0.35f /* 找线时的角速度幅值，弧度/秒。 */
+#endif
+#ifndef LINE_FOLLOW_SEARCH_STRAIGHT_MS
+#define LINE_FOLLOW_SEARCH_STRAIGHT_MS 200U /* 丢线后先直行跨过短缺口，毫秒。 */
 #endif
 #ifndef LINE_FOLLOW_SEARCH_TURN_MS
-#define LINE_FOLLOW_SEARCH_TURN_MS 350U /* 按上次偏差方向转向的时长，之后继续直行找线，毫秒。 */
+#define LINE_FOLLOW_SEARCH_TURN_MS 350U /* 左右扫线的基本时间，毫秒。 */
+#endif
+#ifndef LINE_FOLLOW_SEARCH_TIMEOUT_MS
+#define LINE_FOLLOW_SEARCH_TIMEOUT_MS (\
+     LINE_FOLLOW_SEARCH_STRAIGHT_MS + 4U * LINE_FOLLOW_SEARCH_TURN_MS)
+#endif
+#ifndef LINE_FOLLOW_SEARCH_MIN_TURN_ERROR
+#define LINE_FOLLOW_SEARCH_MIN_TURN_ERROR 1.5f /* 较大已确认偏差决定第一段扫线方向。 */
 #endif
 #ifndef LINE_FOLLOW_STEERING_KP_RAD_S
 #define LINE_FOLLOW_STEERING_KP_RAD_S 1.0f /* 每单位位置偏差对应的角速度，弧度/秒。 */
@@ -50,13 +60,31 @@
 #ifndef LINE_FOLLOW_MAX_ANGULAR_SPEED_RAD_S
 #define LINE_FOLLOW_MAX_ANGULAR_SPEED_RAD_S 1.2f /* 转向角速度限幅，弧度/秒。 */
 #endif
+#ifndef LINE_FOLLOW_STRONG_TURN_ERROR
+#define LINE_FOLLOW_STRONG_TURN_ERROR 1.0f /* 次外侧单探头也需要确认。 */
+#endif
+#ifndef LINE_FOLLOW_STRONG_TURN_CONFIRM_MS
+#define LINE_FOLLOW_STRONG_TURN_CONFIRM_MS 50U /* 同侧大偏差的持续确认时间，毫秒。 */
+#endif
+#ifndef LINE_FOLLOW_PENDING_SPEED_MM_S
+#define LINE_FOLLOW_PENDING_SPEED_MM_S 100.0f /* 大转向待确认时的车速上限，毫米/秒。 */
+#endif
+#ifndef LINE_FOLLOW_PENDING_TURN_RAD_S
+#define LINE_FOLLOW_PENDING_TURN_RAD_S 0.35f /* 大转向待确认时的角速度上限，弧度/秒。 */
+#endif
+#ifndef LINE_FOLLOW_STRONG_TURN_SLEW_RAD_S2
+#define LINE_FOLLOW_STRONG_TURN_SLEW_RAD_S2 12.0f /* 循迹角速度斜坡，弧度/秒²。 */
+#endif
+#ifndef LINE_FOLLOW_MIN_INNER_SPEED_FRACTION
+#define LINE_FOLLOW_MIN_INNER_SPEED_FRACTION 0.4f /* 循迹和找线时内轮至少为车体速度的此比例。 */
+#endif
 /*
  * 循迹整定时，可定义 LINE_FOLLOW_STEERING_PID_GAINS，使用带 .kp、.ki、.kd 的
  * pid_gains_t 初始化列表。误差为传感器位置偏差，输出为弧度/秒。
  * 该宏未定义时，沿用 LINE_FOLLOW_STEERING_KP_RAD_S 的比例转向。
  */
 #ifndef LINE_FOLLOW_STEERING_PID_GAINS
-#define LINE_FOLLOW_STEERING_PID_GAINS { .kp = 0.6f, .ki = 0.0f, .kd = 0.0f }
+#define LINE_FOLLOW_STEERING_PID_GAINS { .kp = 1.0f, .ki = 0.0f, .kd = 0.0f }
 #endif
 
 #endif
