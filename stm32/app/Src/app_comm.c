@@ -310,9 +310,10 @@ static uint16_t build_plot_telemetry(const motor_feedback_t *feedback_left,
 
     char *out = (char *)s_tx_buf;
     size_t length = app_comm_text_plot(out, sizeof(s_tx_buf), left_target,
-                                        feedback_left->filtered_speed_mm_s, right_target,
-                                        feedback_right->filtered_speed_mm_s,
-                                        line_status.raw_levels);
+                                       feedback_left->filtered_speed_mm_s, right_target,
+                                       feedback_right->filtered_speed_mm_s,
+                                       line_status.raw_levels, line_status.line_mask,
+                                       line_status.position_error, (uint8_t)line_status.state);
     if (length == 0U || s_text_reply == TEXT_REPLY_NONE) {
         return (uint16_t)length;
     }

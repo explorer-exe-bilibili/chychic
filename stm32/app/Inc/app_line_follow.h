@@ -1,6 +1,7 @@
 #ifndef APP_LINE_FOLLOW_H
 #define APP_LINE_FOLLOW_H
 
+#include "bsp_line_sensor.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -19,10 +20,13 @@ typedef enum {
 typedef struct {
     bool enabled;                /* 是否已通过 start 启动。 */
     line_follow_state_t state;   /* 最近一次更新所处的工作状态。 */
-    uint8_t raw_levels;          /* 原始电平：bit0～bit4 对应 OUT1～OUT5，1 为高。 */
-    uint8_t line_mask;           /* 归一化黑线位图：bit0 最左、bit4 最右，1 为黑线。 */
-    uint8_t active_sensor_count; /* 本次检测到黑线的探头数量。 */
-    float position_error;        /* 最新有效位置偏差，左正右负，范围 [-2, 2]。 */
+    uint8_t raw_levels;          /* 最近一次原始电平：bit0～bit4 对应 OUT1～OUT5，1 为高。 */
+    uint8_t raw_line_mask;       /* 最近一次未滤波的归一化黑线位图：bit0 最左、bit4 最右。 */
+    uint8_t line_mask;           /* 经通道滤波后的黑线位图：bit0 最左、bit4 最右，1 为黑线。 */
+    uint8_t active_sensor_count; /* 滤波后检测到黑线的探头数量。 */
+    uint8_t oversample_count;    /* 本控制周期实际累加的过采样次数。 */
+    uint8_t channel_confidence_pct[LINE_SENSOR_COUNT]; /* 各路滤波置信度百分比，0～100，左到右。 */
+    float position_error;        /* 平滑后的有效位置偏差，左正右负，范围 [-2, 2]。 */
     float linear_speed_mm_s;     /* 最近下发的车体线速度目标，毫米/秒。 */
     float angular_speed_rad_s;   /* 最近下发的车体角速度目标，弧度/秒，左转为正。 */
 } line_follow_status_t;
@@ -60,15 +64,21 @@ void app_line_follow_set_speed(float speed_mm_s);
 float app_line_follow_get_speed(void);
 
 /**
- * app_line_follow_update：轮询五路输入，生成底盘线速度和角速度目标。
+ * app_line_follow_sample：采集一次五路原始电平并累加到当前控制周期的过采样窗口。
+ * 参数：无。返回：无。
+ * 仅做整数和位运算，适合在主循环每 1ms 调用一次；
+ * 若本控制周期内尚未调用，app_line_follow_update 会自动回退为即时读取一次。
+ */
+void app_line_follow_sample(void);
+
+/**
+ * app_line_follow_update：结算过采样窗口并执行通道滤波，生成底盘线速度和角速度目标。
  * dt_ms：本次控制间隔，毫秒，0 时不采样也不更新。返回：无。
  * 在同一主循环先调用本函数，再且仅再调用一次 chassis_update(dt_ms)。
- * 未启动时只更新传感器快照；普通新线型确认前保持上一条循迹目标。
- * 大偏差待确认时降低车速，并限制角速度及其变化，连续同侧确认后逐步放开转向。
- * 多个线段分开时，使用最接近上次确认位置的线段；并列时沿用上次偏差。
- * 行驶中确认单段宽线后慢速直行通过，确认普通线型后恢复转向。
- * 全白或孤立的外侧读数达到门槛后低速找线，先直行跨过短缺口，再向两侧扫线。
- * 持续的外侧信号可引导低速找线；稳定线型恢复后继续循迹，找线超时则停车等待。
+ * 未启动时仍更新原始与滤波快照，但不覆盖手动底盘指令。
+ * 每路传感器独立维护低通置信度与施密特迟滞，避免相邻探头抖动卡死转向；
+ * 选中线段后按通道置信度计算软加权质心，并对位置偏差做跳变限幅与低通平滑。
+ * 大偏差确认与丢线确认均采用漏桶衰减机制，防止单帧颠簸毛刺打断确认或误触发找线。
  */
 void app_line_follow_update(uint32_t dt_ms);
 

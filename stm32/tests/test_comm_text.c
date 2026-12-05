@@ -63,17 +63,19 @@ static void test_binary_interleaving(void) {
     assert(feed(&rx, &binary, ping, strlen(ping)).action == COMM_TEXT_PING);
 }
 
-/** 验证四路轮速和五路原始电平的字段顺序，以及输出缓冲边界。 */
+/** 验证四路轮速、五路原始电平与滤波状态的字段顺序，以及输出缓冲边界。 */
 static void test_plot_format(void) {
     const char expected[] = "left_target=100.00,left_actual=92.50,"
                             "right_target=-100.00,right_actual=-94.25,"
-                            "line_out1=1,line_out2=0,line_out3=0,line_out4=1,line_out5=0\n";
+                            "line_out1=1,line_out2=0,line_out3=0,line_out4=1,line_out5=0,"
+                            "line_filt=4,line_err=-0.50,line_state=2\n";
     char line[sizeof(expected)];
-    size_t length =
-        app_comm_text_plot(line, sizeof(line), 100.0f, 92.5f, -100.0f, -94.25f, 0x09U);
+    size_t length = app_comm_text_plot(line, sizeof(line), 100.0f, 92.5f, -100.0f, -94.25f, 0x09U,
+                                       0x04U, -0.5f, 2U);
     assert(length == sizeof(expected) - 1U);
     assert(strcmp(line, expected) == 0);
-    assert(app_comm_text_plot(line, length, 100.0f, 92.5f, -100.0f, -94.25f, 0x09U) == 0);
+    assert(app_comm_text_plot(line, length, 100.0f, 92.5f, -100.0f, -94.25f, 0x09U, 0x04U, -0.5f,
+                              2U) == 0);
 }
 
 int main(void) {

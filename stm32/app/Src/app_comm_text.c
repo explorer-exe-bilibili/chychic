@@ -103,13 +103,17 @@ comm_text_command_t app_comm_text_parse(char *line) {
 }
 
 size_t app_comm_text_plot(char *out, size_t capacity, float left_target, float left_actual,
-                          float right_target, float right_actual, uint8_t raw_line_levels) {
+                          float right_target, float right_actual, uint8_t raw_line_levels,
+                          uint8_t filtered_line_mask, float line_error, uint8_t line_state) {
     unsigned int levels = raw_line_levels;
-    int length = snprintf(out, capacity,
-                          "left_target=%.2f,left_actual=%.2f,right_target=%.2f,right_actual=%.2f,"
-                          "line_out1=%u,line_out2=%u,line_out3=%u,line_out4=%u,line_out5=%u\n",
-                          (double)left_target, (double)left_actual, (double)right_target,
-                          (double)right_actual, levels & 1U, (levels >> 1U) & 1U,
-                          (levels >> 2U) & 1U, (levels >> 3U) & 1U, (levels >> 4U) & 1U);
+    unsigned int filtered = filtered_line_mask & 0x1FU;
+    int length = snprintf(
+        out, capacity,
+        "left_target=%.2f,left_actual=%.2f,right_target=%.2f,right_actual=%.2f,"
+        "line_out1=%u,line_out2=%u,line_out3=%u,line_out4=%u,line_out5=%u,"
+        "line_filt=%u,line_err=%.2f,line_state=%u\n",
+        (double)left_target, (double)left_actual, (double)right_target, (double)right_actual,
+        levels & 1U, (levels >> 1U) & 1U, (levels >> 2U) & 1U, (levels >> 3U) & 1U,
+        (levels >> 4U) & 1U, filtered, (double)line_error, (unsigned int)line_state);
     return length > 0 && (size_t)length < capacity ? (size_t)length : 0U;
 }

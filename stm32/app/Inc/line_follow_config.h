@@ -14,10 +14,29 @@
 #endif
 
 #ifndef LINE_FOLLOW_STABLE_SAMPLES
-#define LINE_FOLLOW_STABLE_SAMPLES 2U /* 相同有效位图连续出现 2 次才采用。 */
+#define LINE_FOLLOW_STABLE_SAMPLES 2U /* 兼容旧配置：典型 10ms 周期下通道确认对应的拍数参考。 */
+#endif
+#ifndef LINE_FOLLOW_CHANNEL_FILTER_TAU_MS
+#define LINE_FOLLOW_CHANNEL_FILTER_TAU_MS 10.0f /* 单路置信度一阶低通时间常数，毫秒；0 为不平滑。 */
+#endif
+#ifndef LINE_FOLLOW_CHANNEL_ON_THRESHOLD
+#define LINE_FOLLOW_CHANNEL_ON_THRESHOLD 0.65f /* 单路置信度达到此高阈值才判为黑线（迟滞上限）。 */
+#endif
+#ifndef LINE_FOLLOW_CHANNEL_OFF_THRESHOLD
+#define LINE_FOLLOW_CHANNEL_OFF_THRESHOLD 0.35f /* 单路置信度低于此低阈值才判为白底（迟滞下限）。 */
+#endif
+#ifndef LINE_FOLLOW_ERROR_FILTER_TAU_MS
+#define LINE_FOLLOW_ERROR_FILTER_TAU_MS 15.0f /* 位置偏差一阶低通时间常数，毫秒；0 为不平滑。 */
+#endif
+#ifndef LINE_FOLLOW_MAX_ERROR_STEP
+#define LINE_FOLLOW_MAX_ERROR_STEP 1.0f /* 单个正常控制周期允许的最大偏差跳变幅值。 */
 #endif
 #ifndef LINE_FOLLOW_LOST_CONFIRM_SAMPLES
-#define LINE_FOLLOW_LOST_CONFIRM_SAMPLES 3U /* 已在循迹时，连续全白达到此值后开始找线。 */
+#define LINE_FOLLOW_LOST_CONFIRM_SAMPLES 3U /* 已在循迹时，滤波后全白达到此拍数后开始找线。 */
+#endif
+#ifndef LINE_FOLLOW_LOST_CONFIRM_MS
+#define LINE_FOLLOW_LOST_CONFIRM_MS                                                                \
+    (LINE_FOLLOW_LOST_CONFIRM_SAMPLES * CHASSIS_CONTROL_PERIOD_MS) /* 丢线漏桶触发找线的累计时间，毫秒。 */
 #endif
 #ifndef LINE_FOLLOW_MAX_ACTIVE_SENSORS
 #define LINE_FOLLOW_MAX_ACTIVE_SENSORS 3U /* 连续 1～3 路视为正常；更多路为宽线。 */
@@ -52,7 +71,7 @@
      LINE_FOLLOW_SEARCH_STRAIGHT_MS + 4U * LINE_FOLLOW_SEARCH_TURN_MS)
 #endif
 #ifndef LINE_FOLLOW_SEARCH_MIN_TURN_ERROR
-#define LINE_FOLLOW_SEARCH_MIN_TURN_ERROR 1.5f /* 较大已确认偏差决定第一段扫线方向。 */
+#define LINE_FOLLOW_SEARCH_MIN_TURN_ERROR 0.5f /* 超过此幅值的已确认偏差按符号决定第一段扫线方向。 */
 #endif
 #ifndef LINE_FOLLOW_STEERING_KP_RAD_S
 #define LINE_FOLLOW_STEERING_KP_RAD_S 1.0f /* 每单位位置偏差对应的角速度，弧度/秒。 */

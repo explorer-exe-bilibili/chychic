@@ -116,8 +116,9 @@ int main(void)
 app_line_follow_start();
   /* 通信初始化：启动 USART1 循环 DMA 接收，上电默认 IDLE，等上位机下模式。 */
   app_comm_init(&huart1);
-  /* last_control_tick_ms：上次采样时刻，毫秒。 */
+  /* last_control_tick_ms / last_sample_tick_ms：上次控制与 1ms 过采样时刻，毫秒。 */
   uint32_t last_control_tick_ms = Get_tick();
+  uint32_t last_sample_tick_ms = last_control_tick_ms;
 
   /* USER CODE END 2 */
 
@@ -131,8 +132,14 @@ app_line_follow_start();
     /* 通信收：每圈都跑，DMA 环形缓冲不会因为控制周期太长而覆盖 */
     app_comm_poll();
 
-    /* 无符号差值可跨 HAL tick 回绕；超期只更新一次，传入实际经过时间。 */
+    /* 无符号差值可跨 HAL tick 回绕；每 1ms 采集一次五路红外用于抗颠簸过采样。 */
     uint32_t current_tick_ms = Get_tick();
+    if (current_tick_ms != last_sample_tick_ms)
+    {
+      last_sample_tick_ms = current_tick_ms;
+      app_line_follow_sample();
+    }
+
     uint32_t elapsed_ms = current_tick_ms - last_control_tick_ms;
     if (elapsed_ms >= CHASSIS_CONTROL_PERIOD_MS)
     {
@@ -140,7 +147,7 @@ app_line_follow_start();
       /* 先跑看门狗与遥测：上位机失联则此处已把模式切回 IDLE 并停车 */
       app_comm_update(elapsed_ms);
       app_lift_update(current_tick_ms);
-      /* 先由循迹模块设置目标，再统一测速、推进斜坡并输出电机 PWM。 */
+      /* 先由循迹模块结算过采样窗口并设置目标，再统一测速、推进斜坡并输出电机 PWM。 */
       app_line_follow_update(elapsed_ms);
       chassis_update(elapsed_ms);
     }
