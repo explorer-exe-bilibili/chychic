@@ -114,6 +114,20 @@ def main() -> int:
     detector = BlockDetector()
     samples: list[tuple[float, float]] = []
 
+    # 和实车保持一致：实车跑的时候画面是先去畸变再检测的，这里采集也要去，
+    # 否则标出来的「底边行号 → 距离」映射和车上差一截（尤其画面边缘）。
+    undist = None
+    try:
+        from vision.distance import load as load_calib
+        from vision.distortion import Undistorter, needed
+
+        cal = load_calib()
+        if cal is not None and needed(cal):
+            undist = Undistorter(cal, alpha=0.0)
+            print(f"  去畸变已开启（fx {cal.fx:.0f} → {und.fx:.0f}），和实车一致")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [warn] 去畸变没开成：{exc}")
+
     print(f"相机 index={index}，标定点 {', '.join(f'{d:.0f}' for d in dists)} mm")
     print("量尺起点固定在车头最前端，三次都一样。空格=记录，ESC=放弃\n")
 
@@ -143,6 +157,8 @@ def main() -> int:
                 time.sleep(0.01)
                 continue
             h = frame.shape[0]
+            if undist is not None:
+                frame = undist(frame)
             blocks = detector.detect(frame)
             draw_blocks(frame, blocks)
             target = dists[len(samples)]

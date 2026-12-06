@@ -5,6 +5,7 @@ from .camera import Camera
 from .line import Detection, LineDetector
 from .qr import QRReader, parse_task
 from .rings import Ring, RingDetector
+from .tags import Tag, TagDetector
 
 __all__ = [
     "Block",
@@ -15,5 +16,7 @@ __all__ = [
     "QRReader",
     "Ring",
     "RingDetector",
+    "Tag",
+    "TagDetector",
     "parse_task",
 ]

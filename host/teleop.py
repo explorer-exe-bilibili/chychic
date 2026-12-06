@@ -20,10 +20,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import threading
 import time
 import traceback
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import link as link_mod
@@ -54,12 +57,18 @@ _active = {"cid": "", "t": 0.0}
 #: 另一页要接管，必须等当前页静默这么久（秒）
 TAKEOVER_S = 0.5
 
+#: 二维码每隔几帧找一次。QRCodeDetector 一次二三十毫秒，每帧都找会把
+#: 视觉线程的节奏拖垮；而且只在启动区需要，拿到一次就不再找了。
+QR_EVERY = 5
+
 #: 视觉线程的最新结果。主循环只读，绝不在控制回路里做图像处理。
 _vision = {
     "line": None,
     "conf": 0.0,
     "blocks": [],
     "rings": [],
+    "tags": [],
+    "qr": "",
     "seq": 0,
     "w": 640,
     "h": 480,
@@ -101,16 +110,56 @@ def _vision_snapshot() -> dict:
     return snap
 
 
-def _vision_worker(cam, line_det, block_det, ring_det, stop_evt: threading.Event) -> None:
-    """相机 -> 三种检测，结果写进 _vision。
+def _make_undistorter(force: bool | None):
+    """有标定文件且畸变系数非零就建一个去畸变器。``force=None`` 表示自动。
+
+    去畸变会裁掉黑边、把画面放大填满，等效内参 fx 也跟着变大——所以这里
+    顺手把新的 3x3 同步给 ``vision.distance``，否则所有测距都会系统性偏小。
+    失败一律降级成「用原始画面」，不能让相机打不开。
+    """
+    if force is False:
+        return None
+    try:
+        from vision import distance as _distance
+        from vision.distortion import Undistorter, needed
+
+        calib = _distance.load()
+        if calib is None:
+            if force:
+                print("  [warn] 要开去畸变但没有标定文件，跳过", flush=True)
+            return None
+        if not needed(calib):
+            if force:
+                print("  [warn] 标定里畸变系数全是 0，没什么可去的", flush=True)
+            return None
+        und = Undistorter(calib, alpha=0.0)
+        _distance.set_matrix_override(und.k)
+        print(f"  去畸变已开启：fx {calib.fx:.0f} → {und.fx:.0f}（裁放后的等效内参）",
+              flush=True)
+        return und
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [warn] 去畸变初始化失败，用原始画面：{exc}", flush=True)
+        return None
+
+
+def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
+                   undistorter, stop_evt: threading.Event) -> None:
+    """相机 -> 线/物块/圆环/tag/二维码，结果写进 _vision。
 
     单开一个线程是因为一次检测要十几毫秒，放在 50Hz 的控制回路里
     会把下发节奏拖成 20Hz，下位机看门狗直接刹车。
+
+    tag 每帧都找（几毫秒，直角转弯靠它判断）；二维码慢（一次二三十毫秒），
+    每 ``QR_EVERY`` 帧找一次，而且只在**还没拿到任务码**的时候找——比赛时
+    只在启动区需要它，之后白花 CPU。
     """
     from vision.blocks import draw as draw_blocks
     from vision.rings import draw as draw_rings
+    from vision.tags import draw as draw_tags
 
     last_seq = -1
+    qr_text = ""
+    frame_no = 0
     while not stop_evt.is_set():
         try:
             frame, seq = cam.read()
@@ -118,17 +167,27 @@ def _vision_worker(cam, line_det, block_det, ring_det, stop_evt: threading.Event
                 time.sleep(0.01)
                 continue
             last_seq = seq
+            frame_no += 1
+            # 先拉直再检测：圆环才像圆、tag 角点才不弯、横向偏移才和角度成正比
+            if undistorter is not None:
+                frame = undistorter(frame)
             det = line_det.detect(frame)
             blocks = block_det.detect(frame)
             rings = ring_det.detect(frame)
+            tags = tag_det.detect(frame) if tag_det is not None else []
+            if qr_reader is not None and not qr_text and frame_no % QR_EVERY == 0:
+                qr_text = qr_reader.read(frame) or ""
             # 画好再存：网页上看到的就是「检测结果」，不用再猜它认到了什么
-            annotated = _overlay(draw_rings(draw_blocks(frame, blocks), rings), det)
+            annotated = draw_tags(draw_rings(draw_blocks(frame, blocks), rings), tags)
+            annotated = _overlay(annotated, det)
             with _vision_lock:
                 _vision.update(
                     line=det.offset if det else None,
                     conf=det.confidence if det else 0.0,
                     blocks=blocks,
                     rings=rings,
+                    tags=tags,
+                    qr=qr_text,
                     seq=seq,
                     h=frame.shape[0],
                     w=frame.shape[1],
@@ -171,6 +230,72 @@ def _placeholder_jpeg() -> bytes:
     return _placeholder_cache
 
 
+def _calib_overview() -> dict:
+    """标定总览：每一项的当前值、来源（标过/默认）、影响什么、什么时候重标。
+
+    数据来自三处：``params.py`` 默认值、``params.json``（标定页存下来的覆盖值）、
+    ``vision.distance``（相机内参文件 + 地面标定文件）。标定页用它渲染一张表。
+    """
+    over: dict = {}
+    try:
+        # 先按启动时的规则应用 params.json，保证显示的就是运行时真正在用的值
+        over = params.load_override() or {}
+    except Exception:  # noqa: BLE001
+        over = {}
+
+    def item(key: str, value, unit: str, what: str, when: str,
+             calibrated: bool | None = None, source: str = "") -> dict:
+        if calibrated is None:
+            calibrated = key in over
+            source = "params.json（标定页存过）" if calibrated else "params.py 默认值"
+        return {"key": key, "value": value, "unit": unit,
+                "calibrated": bool(calibrated), "source": source,
+                "what": what, "when": when}
+
+    try:
+        from vision import distance as _distance
+
+        cam = _distance.status()
+        floor = _distance.floor_status()
+        fx = cam.get("fx")
+        band = cam.get("floor_band")
+        undist = _distance.matrix_override() is not None
+    except Exception:  # noqa: BLE001
+        cam, floor, fx, band = {"ok": False}, {"ok": False}, None, None
+        undist = False
+
+    band_text = ""
+    if band:
+        band_text = f"（能看到的地面 {band[0]}~{band[1] or '∞'}mm）"
+
+    return {
+        "items": [
+            item("TICKS_PER_METER", params.TICKS_PER_METER, "counts/m",
+                 "走多远、转多少度（turn_left/arc 都用它换算）",
+                 "换轮、轮胎磨损明显、或换场地地面材质时"),
+            item("WHEEL_BASE", params.WHEEL_BASE, "m",
+                 "原地转角和推块圆弧的角度",
+                 "改轮距、换底盘结构时"),
+            item("LIFT_COUNTS_PER_MM", params.LIFT_COUNTS_PER_MM, "counts/mm",
+                 "升降抬到某个高度的准头",
+                 "换丝杆、换升降电机时"),
+            item("相机内参 fx", fx, "px",
+                 "tag 测距、物料宽度测距" + band_text,
+                 "换镜头/换相机时（换分辨率不用）",
+                 calibrated=bool(cam.get("ok")),
+                 source=(str(cam.get("file") or "").split("\\")[-1].split("/")[-1]
+                         or "没有标定文件")),
+            item("地面标定", floor.get("range_mm"), "mm",
+                 "物料距离、B 区触发距离（相机斜装时只有它准）",
+                 "**相机支架/俯角一旦改动就要重标**",
+                 calibrated=bool(floor.get("ok")),
+                 source=floor.get("updated") or "没有 floor_calib.json"),
+        ],
+        "lift_max": params.LIFT_MAX_MM,
+        "undistort": undist,
+    }
+
+
 def _vision_payload() -> dict:
     """视觉线程的摘要，网页上显示一行就够。"""
     snap = _vision_snapshot()
@@ -191,6 +316,8 @@ def _vision_payload() -> dict:
         "conf": round(snap["conf"], 2),
         "blocks": len(snap["blocks"]),
         "rings": len(snap["rings"]),
+        "tags": [t.tag_id for t in snap.get("tags") or []],
+        "qr": snap.get("qr", ""),
         "dist": None if dist is None else int(round(dist)),
         "age": round(snap["age"], 2),
         "err": snap["err"],
@@ -253,6 +380,102 @@ _mission = {"name": "", "active": False, "note": "", "t0": 0.0}
 _mission_lock = threading.Lock()
 _mission_link: "MissionLink | None" = None
 
+#: 剧本文件。**每次启动剧本都重新编译它**，改完保存就能用，不用重启服务。
+MISSION_FILE = Path(__file__).with_name("mission.py")
+#: api.py 的 mtime，变了就热加载 + 重新 bind
+_api_mtime: float | None = None
+
+
+def _reload_api(force: bool = False) -> tuple[bool, str]:
+    """api.py 改过就热加载，然后重新绑上控制器。返回 (是否可用, 提示语)。
+
+    不用 ``importlib.reload``：那个是在**原模块字典**上重跑，删掉的名字会残留
+    （改了函数名，旧名字还在，很容易踩）。这里和剧本一样，读源码编译到一个
+    全新模块里，成功了才顶替 ``sys.modules["api"]``——失败则旧模块原封不动，
+    一个笔误不会把正在服务的整车弄停。
+
+    新模块的 ``_ctl`` 是 None，必须紧接着 ``bind()``；异常类在
+    不参与热加载的 ``api_errors`` 里，身份不变（详见那个文件）。
+    """
+    global _api_mtime
+
+    import api as api_mod
+
+    path = getattr(api_mod, "__file__", None)
+    if not path:
+        return True, ""
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return True, ""
+    if not force:
+        if _api_mtime is None:          # 第一次调用：只记基准，不 reload
+            _api_mtime = mtime
+            return True, ""
+        if mtime == _api_mtime:
+            return True, ""
+
+    try:
+        source = Path(path).read_text(encoding="utf-8")
+        code = compile(source, path, "exec")
+    except (OSError, SyntaxError) as exc:
+        return False, f"api.py 没加载上（继续用旧版本）：{type(exc).__name__}: {exc}"
+
+    mod = types.ModuleType("api")
+    mod.__file__ = path
+    try:
+        exec(code, mod.__dict__)  # noqa: S102 - 跑的是项目自己的 api.py
+    except Exception as exc:  # noqa: BLE001
+        return False, f"api.py 执行出错（继续用旧版本）：{type(exc).__name__}: {exc}"
+
+    mod.bind(_mission_link)             # 新模块的 _ctl 还是 None，先绑上
+    sys.modules["api"] = mod            # 之后 import api 拿到的就是新的
+    _api_mtime = mtime
+    print("  [剧本] api.py 已热加载", flush=True)
+    return True, "api.py 已重新加载"
+
+
+def _load_mission(name: str, check_only: bool = False):
+    """读 mission.py 源码，编译执行到**全新命名空间**，取出 start_xxx 函数。
+
+    每次都重新读文件，所以改完脚本保存就生效。不用 ``importlib.reload``
+    是为了避开模块缓存和旧函数对象那些麻烦：每次都是一份干净的。
+    """
+    func_name = MissionLink.FUNCS.get(name, "")
+    if not func_name:
+        raise RuntimeError(f"没有这个剧本：{name}")
+    try:
+        source = MISSION_FILE.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"读不到 {MISSION_FILE.name}：{exc}")
+
+    try:
+        code = compile(source, str(MISSION_FILE), "exec")
+    except SyntaxError as exc:
+        raise RuntimeError(f"mission.py 第 {exc.lineno} 行语法错误：{exc.msg}")
+
+    mod = types.ModuleType("mission")
+    mod.__file__ = str(MISSION_FILE)
+    try:
+        exec(code, mod.__dict__)  # noqa: S102 - 跑的就是用户自己的剧本文件
+    except Exception as exc:  # noqa: BLE001
+        # 找出出错行：文件顶部 import 挂了也要报得准，不然很难查
+        lineno, tb = 0, exc.__traceback__
+        while tb is not None:
+            if tb.tb_frame.f_code.co_filename == str(MISSION_FILE):
+                lineno = tb.tb_lineno
+            tb = tb.tb_next
+        where = f"第 {lineno} 行" if lineno else ""
+        raise RuntimeError(f"mission.py {where}出错：{type(exc).__name__}: {exc}")
+
+    sys.modules["mission"] = mod      # 剧本里若 import mission 也拿到新的
+    if check_only:
+        return None
+    func = getattr(mod, func_name, None)
+    if func is None:
+        raise RuntimeError(f"mission.py 里没有 {func_name}()")
+    return func
+
 
 class MissionLink:
     """api.py 和 50Hz 主循环之间的桥。
@@ -305,6 +528,11 @@ class MissionLink:
         st = self.mcu.state
         return (st.enc_l, st.enc_r) if st else (0, 0)
 
+    def line_mask(self) -> int:
+        """五路红外位图（bit0 最左，1 = 压到黑线）。没遥测就是 0。"""
+        st = self.mcu.state
+        return int(getattr(st, "line_mask", 0)) if st else 0
+
     def lift_to(self, mm: int) -> None:
         self.mcu.lift_move(int(mm))
 
@@ -348,6 +576,17 @@ class MissionLink:
         return {
             "blocks": blocks,
             "rings": rings,
+            "tags": [
+                {
+                    "id": int(t.tag_id),
+                    "cx": float(t.cx),
+                    "cy": float(t.cy),
+                    "size": float(t.size),
+                    "offset": t.offset(w),
+                }
+                for t in (snap.get("tags") or [])
+            ],
+            "qr": snap.get("qr", ""),
             "line": snap["line"],
             "conf": snap["conf"],
             "w": w,
@@ -376,11 +615,14 @@ class MissionLink:
 
     # -- 起停 -----------------------------------------------------------
     def start(self, name: str) -> tuple[bool, str]:
-        import mission as mission_mod
-
-        func = getattr(mission_mod, self.FUNCS.get(name, ""), None)
-        if func is None:
-            return False, f"mission.py 里没有 {self.FUNCS.get(name, name)}()"
+        # 先看看 api.py 有没有改过（改了就热加载），再重新编译剧本
+        ok, msg = _reload_api()
+        if not ok:
+            return False, msg
+        try:
+            func = _load_mission(name)
+        except RuntimeError as exc:
+            return False, str(exc)
         self.stop("")  # 之前有在跑的，先干净停掉
         self._stop_reason = ""
         self._alive.set()
@@ -394,14 +636,15 @@ class MissionLink:
         return True, f"{func.__name__}() 已启动"
 
     def _run(self, func) -> None:
-        import api as api_mod
+        # 异常类从不参与热加载，所以这里 except 的身份永远有效
+        from api_errors import Aborted, Stopped
 
         try:
             func()
-        except api_mod.Stopped:
+        except Stopped:
             self._finish("已停止")
             return
-        except api_mod.Aborted as exc:
+        except Aborted as exc:
             self._finish(f"中止：{exc}")
             return
         except Exception as exc:  # noqa: BLE001
@@ -636,8 +879,9 @@ PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="lrow">
       <button id="mstop">停止剧本</button>
+      <button id="mreload">重新加载</button>
     </div>
-    <div id="mmsg">跑 mission.py 里的 start_a / start_b / …，函数体自己写</div>
+    <div id="mmsg">跑 mission.py 里的 start_a / start_b / …，函数体自己写；改完保存点「重新加载」即可，不用重启服务</div>
     <div id="mnote"></div>
   </details>
   <div id="footbar">
@@ -876,6 +1120,14 @@ document.getElementById('mstop').onclick=async()=>{
   try{ await fetch('/mission/stop',{method:'POST'}); mmsg.textContent='已停止'; }
   catch(e){ mmsg.textContent='断连'; }
 };
+document.getElementById('mreload').onclick=async()=>{
+  try{
+    const r=await (await fetch('/mission/reload',{method:'POST'})).json();
+    mmsg.textContent = r.ok
+      ? ('已重新加载：'+(r.api||'mission.py 编译通过'))
+      : ('加载失败：'+(r.error||r.api||''));
+  }catch(e){ mmsg.textContent='断连'; }
+};
 function showMission(m){
   if(!m) return;
   if(m.active){
@@ -904,6 +1156,8 @@ function showVision(v){
   camstate.textContent=(v.age*1000|0)+'ms';
   const line=(v.line===null||v.line===undefined)?'—':(v.line>=0?'+':'')+v.line.toFixed(2);
   rvis.textContent='视觉 线 '+line+' (置信 '+v.conf.toFixed(2)+')  块 '+v.blocks+'  环 '+v.rings
+                   +(v.tags&&v.tags.length?('  tag'+v.tags.join(',')):'')
+                   +(v.qr?('  码 '+v.qr):'')
                    +(v.dist?'  距 '+v.dist+'mm':'')
                    +'  '+(v.age*1000|0)+'ms';
 }
@@ -975,6 +1229,11 @@ CALIB_PAGE = r"""<!DOCTYPE html>
   <div class="hint" id="lnk">未连接</div>
 </div>
 
+<h2>标定总览（这个页面上所有标定的当前状态）</h2>
+<div class="box" id="ovBox"><div class="hint">读取中…</div></div>
+<div class="hint" style="margin-top:-6px">"未标"不代表不能用，只代表用的是 <code>params.py</code> 里的默认值——
+默认值是按模型/上一次实测推算的，换了轮子或改了相机支架就会偏。</div>
+
 <h2>⓪ 相机标定（测距用，有 fx 就不用管下面这步）</h2>
 <div class="box">
   <div class="hint">棋盘格标定给出像素焦距 <b>fx</b>，测距就是
@@ -1001,6 +1260,9 @@ CALIB_PAGE = r"""<!DOCTYPE html>
 <div class="box">
   <div class="hint">地面贴一条胶带做标记。点「前进」，<b>车自己走</b>（不用手推，打滑会算错），
   停下后用卷尺量<b>实际走了多少 mm</b>。</div>
+  <div class="hint">影响：<b>走多远、转多少度</b>（原地左转的角度就是用它换算的）。
+  换轮子、轮胎磨损明显、换了场地地面材质，都要重标。</div>
+  <div class="hint" id="tpmNow"></div>
   <div class="row">
     <button id="go1">前进 2 秒</button>
     <button id="m0">记起点</button>
@@ -1015,6 +1277,9 @@ CALIB_PAGE = r"""<!DOCTYPE html>
 <div class="box">
   <div class="hint">在车头正对的地面贴一条胶带。点「转一圈」，车自己转完停下，
   再点「记终点」。<b>看车头最后偏了多少</b>，填进去。</div>
+  <div class="hint">影响：<b>原地转角</b>（转 90° 准不准）和推块圆弧的角度。
+  改了轮距、换了底盘结构才需要重标。</div>
+  <div class="hint" id="wbNow"></div>
   <div class="row">
     <button id="go2">原地转一圈</button>
     <button id="r0">记起点</button>
@@ -1029,6 +1294,9 @@ CALIB_PAGE = r"""<!DOCTYPE html>
 <div class="box">
   <div class="hint">点动走一段（<b>不需要先标定</b>，点动是直接给占空比的），
   停下后用尺子量载物台实际升了多少 mm。</div>
+  <div class="hint">影响：<b>升降抬到某个高度的准头</b>（铲物料抬 40mm、放下降到 0）。
+  换丝杆、换升降电机后重标。</div>
+  <div class="hint" id="liftNow"></div>
   <div class="hint" id="lst">升降 —</div>
   <div class="row">
     <button id="ljup">↑ 点动上升</button>
@@ -1064,6 +1332,40 @@ let cur={el:0,er:0}, m0=null, m1=null, r0=null, r1=null;
 const $=id=>document.getElementById(id);
 const TPM0=__TPM__, WB0=__WB__;
 
+// ---- 标定总览 ---------------------------------------------------------
+async function loadOverview(){
+  try{
+    const r = await (await fetch('/calib/overview')).json();
+    const items = r.items || [];
+    const val = it => Array.isArray(it.value)
+        ? (it.value.join('~') + (it.unit ? (' ' + it.unit) : ''))
+        : (it.value === null || it.value === undefined
+            ? '—' : it.value + (it.unit ? (' ' + it.unit) : ''));
+    $('ovBox').innerHTML = items.map(it=>{
+      const mark = it.calibrated
+        ? '<span class="ok">&#10004; 已标</span>' : '<span class="warn">&#9888; 未标</span>';
+      return '<div style="margin:8px 0;padding-bottom:6px;border-bottom:1px solid #262626">'
+        + mark + ' <b>' + it.key + '</b> = <span class="num" style="font-size:16px">' + val(it) + '</span>'
+        + (it.source ? ' <span class="hint">' + it.source + '</span>' : '')
+        + '<div class="hint">' + it.what + '　·　什么时候重标：' + it.when + '</div></div>';
+    }).join('')
+      + (r.undistort
+          ? '<div class="hint ok">已开启去畸变：画面先拉直再检测（四角圆环/tag 才认得准）</div>'
+          : '<div class="hint warn">未去畸变：四角畸变会让圆环被拉成椭圆、tag 角点变弯；标定完会自动开启</div>');
+    const by = {};
+    items.forEach(it => by[it.key] = it);
+    if (by['TICKS_PER_METER']) $('tpmNow').textContent =
+      '当前：TICKS_PER_METER = ' + by['TICKS_PER_METER'].value
+      + '（' + by['TICKS_PER_METER'].source + '）';
+    if (by['WHEEL_BASE']) $('wbNow').textContent =
+      '当前：WHEEL_BASE = ' + by['WHEEL_BASE'].value + ' m（' + by['WHEEL_BASE'].source + '）';
+    if (by['LIFT_COUNTS_PER_MM']) $('liftNow').textContent =
+      '当前：' + by['LIFT_COUNTS_PER_MM'].value + ' counts/mm，行程上限 '
+      + r.lift_max + ' mm（' + by['LIFT_COUNTS_PER_MM'].source + '）';
+  }catch(e){ $('ovBox').innerHTML = '<div class="hint">读取失败：' + e + '</div>'; }
+}
+loadOverview();
+
 async function tick(){
   try{
     const r=await (await fetch('/enc')).json();
@@ -1096,7 +1398,7 @@ async function camStatus(){
       : '地面标定：'+(f.error||'未做（宽度公式会虚高/偏低 15%+）');
   }catch(e){ $('camHint').textContent='读取失败（服务端没起来？）'; }
 }
-$('camRe').onclick=camStatus;
+$('camRe').onclick=()=>{ camStatus(); loadOverview(); };
 camStatus();
 
 async function move(v,w,ms){
@@ -1254,6 +1556,21 @@ class Handler(BaseHTTPRequestHandler):
                 "vision": _vision_payload(),
             }
             self._send(200, json.dumps(data).encode(), "application/json")
+        elif self.path.split("?")[0] == "/calib/overview":
+            # 标定总览：所有标定项的值、来源、是否已标（GET，标定页打开就读）
+            self._send(200, json.dumps(_calib_overview(), ensure_ascii=False).encode(),
+                       "application/json")
+        elif self.path.split("?")[0] == "/calib/status":
+            # 相机标定状态（fx / 分辨率 / 重投影误差）+ 地面标定状态。标定页
+            # 进来读一次，标完不用重启：distance 那边每次只 stat 一下文件。
+            try:
+                from vision import distance as _distance
+
+                body = _distance.status()
+                body["floor"] = _distance.floor_status()
+            except Exception as exc:  # noqa: BLE001
+                body = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            self._send(200, json.dumps(body, ensure_ascii=False).encode(), "application/json")
         elif self.path.split("?")[0] == "/calib":
             html = CALIB_PAGE.replace("__TPM__", f"{params.TICKS_PER_METER:g}").replace(
                 "__WB__", f"{params.WHEEL_BASE:g}"
@@ -1386,19 +1703,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"ok": True, "v": v, "w": w, "ms": ms}).encode(), "application/json")
             return
 
-        if u.path == "/calib/status":
-            # 相机标定状态（fx / 分辨率 / 重投影误差）+ 地面标定状态。标定页
-            # 进来读一次，标完不用重启：distance 那边每次只 stat 一下文件。
-            try:
-                from vision import distance as _distance
-
-                body = _distance.status()
-                body["floor"] = _distance.floor_status()
-            except Exception as exc:  # noqa: BLE001
-                body = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            self._send(200, json.dumps(body, ensure_ascii=False).encode(), "application/json")
-            return
-
         if u.path == "/calib/save":
             # 写 host/params.json：params.load_override() 启动时读它，
             # 所以标定结果不用改代码就能生效。
@@ -1441,6 +1745,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({"ok": False, "msg": str(exc)}).encode(), "application/json")
                 return
             self._send(200, json.dumps({"ok": True, "path": path, "data": old}).encode(), "application/json")
+            return
+
+        if u.path == "/mission/reload":
+            # 前端「重新加载」按钮：强制热加载 api.py，并试编译一遍 mission.py
+            ok, msg = _reload_api(force=True)
+            err = ""
+            try:
+                _load_mission("a", check_only=True)
+            except RuntimeError as exc:
+                err = str(exc)
+            self._send(
+                200,
+                json.dumps({"ok": ok and not err, "api": msg, "error": err},
+                           ensure_ascii=False).encode(),
+                "application/json",
+            )
             return
 
         if u.path == "/mission":
@@ -1687,6 +2007,19 @@ def main() -> int:
         default="",
         help="相机：uvc（USB 摄像头走 libuvc）/ 0（本机 V4L2）/ MJPEG URL；不给就不开视觉",
     )
+    ap.add_argument(
+        "--undistort",
+        dest="undistort",
+        action="store_true",
+        default=None,
+        help="强制开启去畸变（默认：有标定文件且畸变系数非零就自动开）",
+    )
+    ap.add_argument(
+        "--no-undistort",
+        dest="undistort",
+        action="store_false",
+        help="关闭去畸变（调试用：想看到原始画面时）",
+    )
     args = ap.parse_args()
 
     params.load_override()
@@ -1705,19 +2038,25 @@ def main() -> int:
     Handler.mcu = mcu
 
     # ---- 剧本：mission.py 里的 start_xxx() 由 api.py 的原语拼出来 ----
-    global _mission_link
+    global _mission_link, _api_mtime
     _mission_link = MissionLink(mcu)
     import api as api_mod
 
     api_mod.bind(_mission_link)
+    try:  # 记下当前 api.py 的时间戳，之后变了就热加载
+        _api_mtime = os.path.getmtime(api_mod.__file__)
+    except OSError:
+        _api_mtime = None
 
     # ---- 视觉线程：只有给了 --camera 才开，否则区域任务只能靠红外 ----
     cam = None
     vision_stop = threading.Event()
+    undistorter = None
     if args.camera:
         try:
-            from vision import BlockDetector, Camera, LineDetector
+            from vision import BlockDetector, Camera, LineDetector, QRReader
             from vision.rings import RingDetector
+            from vision.tags import TagDetector
 
             # uvc = USB 摄像头走 libuvc；数字 = 本机 V4L2；其它当 URL 处理
             if args.camera.lower() in ("uvc", "usb"):
@@ -1728,9 +2067,13 @@ def main() -> int:
                 cam = Camera(int(args.camera))
             else:
                 cam = Camera(args.camera)
+
+            # ---- 去畸变：广角相机四角畸变很重，不去畸变圆环/tag 都认不好 ----
+            undistorter = _make_undistorter(args.undistort)
             threading.Thread(
                 target=_vision_worker,
-                args=(cam, LineDetector(), BlockDetector(), RingDetector(), vision_stop),
+                args=(cam, LineDetector(), BlockDetector(), RingDetector(),
+                      TagDetector(), QRReader(), undistorter, vision_stop),
                 name="vision",
                 daemon=True,
             ).start()

@@ -21,6 +21,47 @@ from api import *  # noqa: F401,F403  原语都在 api.py 里
 
 
 # ==========================================================================
+#  原语速查（全部可打断，摇杆一动就停）
+# ==========================================================================
+#
+#  运动     go(v, w) / stop() / track(速度mm/s) / wait(s) / follow_for(s)
+#           turn_left(deg) / turn_right(deg) / turn_to(deg)
+#           push_arc(deg, v, w, sign) / arc_back(deg, sign)
+#           arc_back_until_line(min_deg, max_deg, sign)   ← 回正，中间红外压线就交给循迹
+#           approach_until(颜色, width_frac)
+#
+#  感知     snapshot() / blocks() / find_block(*颜色) / wait_block(...)
+#           rings() / line() / ir() / ir_bits() / on_line() / vision_age()
+#           dist_of(block) / width_frac_of(block) / offset_of(block)
+#
+#  tag      tags() / find_tag(id) / wait_tag(id, seen, timeout)
+#           tag_distance_mm(tag, tag_mm) / align_tag(id, tag_mm, dist_mm)
+#
+#  二维码   qr()（已扫到的，解析好） / wait_qr(timeout)  → {"colors": [...], "rings": [...]}
+#
+#  物料     wait_material(颜色, within_mm=..., min_width=..., seen=..., timeout=...)
+#           align_material(颜色, dist_mm=... 或 width_frac=...)
+#
+#  圆环     align_ring(number=None, radius_frac=0.18)   ← 单个环
+#  三点对准 align_three("material"|"ring", colors=/numbers=, near=...)
+#           ← B 区三个物料对三个凹槽、C 区三个环对三个内圈，必须用这个
+#
+#  对准结果 align_* 返回 AlignResult（bool() 为 True 表示到位）：
+#             res.reason = "ok" / "close_misaligned" / "lost" / "timeout"
+#             close_misaligned = 够近了但没对正、退了几次还不行 —— 这时
+#             **绝对不能再往前**（会把物料撞倒），要么放弃要么重新找。
+#
+#  升降     lift_to(mm) / lift_wait(timeout)
+#
+#  杂项     note(文字) 打到网页状态栏 / alive() 手动检查是否该退出 / log(...)
+#
+#  对准类函数（align_*）是「扫地机器人回充」那套闭环：目标在画面右就往右转、
+#  偏得多就减速、目标丢了原地慢慢转着找、连续几帧既居中又够近才算到位。
+#  dist_mm / tag_mm 依赖相机标定（tools/calibrate_camera.py）和地面标定
+#  （tools/calib_floor.py）；没标定会自动退回按「大小比例」判断。
+
+
+# ==========================================================================
 #  整个任务
 # ==========================================================================
 
@@ -32,6 +73,10 @@ def start_all() -> None:
     每个区自己负责把车停稳再返回。
     """
     note("整个任务开始")
+    # 正式比赛：先在启动区等二维码，拿到颜色顺序和环号再动
+    #   task = wait_qr(timeout=60)
+    #   if task is None: note("没扫到二维码"); return
+    #   log("任务码", task["raw"], task["colors"], task["rings"])
     start_a()
     start_b()
     start_c()
@@ -48,7 +93,8 @@ def start_all() -> None:
 #
 #  下面是照 zones.ZoneA 抄下来的参考实现，验证过的行为：
 #  宽度 >= 10% 才开始接近，宽度 >= 22% 认为铲子贴上了，推的时候走圆弧
-#  （不能原地转），推完反向圆弧转回来再找回黑线。
+#  （不能原地转），推完反向圆弧回正——转够 90° 后红外一压到线就停手，
+#  把控制权交回循迹模块。
 #  想改逻辑直接改，改坏了删掉整段也行。
 
 
@@ -68,20 +114,21 @@ def start_a() -> None:
         sign = +1.0 if color == "red" else -1.0   # 红推右=左转，黄推左=右转
         note(f"A 区：看到{color}，接近")
 
-        # 1) 边走边瞄，宽度到 22% 认为贴上（宽度比下沿靠谱：相机俯视时
+        # 1) 边走边瞄，宽度到 40% 认为贴上（宽度比下沿靠谱：相机俯视时
         #    下沿在很远处就已经偏下了）
-        approach_until(color, width_frac=0.22, v=0.18)
+        approach_until(color, width_frac=0.4, v=0.18)
 
-        # 2) 圆弧推走：边前进边转，转到 100° 停
+        # 2) 圆弧推走：边前进边转，转到 140° 停
         note(f"A 区：推{color}")
-        got = push_arc(deg=120.0, v=0.20, w=0.9, sign=sign)
+        got = push_arc(deg=140.0, v=0.10, w=0.45, sign=sign)
 
-        # 3) 反向圆弧转回来，然后往前找回黑线
+        # 3) 反向圆弧回正：转够 90° 之后，**最中间那一路**红外压到黑线就
+        #    停手，剩下的回线交给循迹模块（这个函数里会自己 track()）
         note(f"A 区：回正（推了 {got:.0f}°）")
-        arc_back(got, sign=sign, v=-0.16, w=0.9)
-        track()
+        back = arc_back_until_line(min_deg=90.0, max_deg=max(90.0, got),
+                                   sign=sign, v=-0.10, w=0.4)
+        note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
         wait(0.8)                # 让循迹模块把车拉回线中央
-        stop()
 
         pushed += 1
         note(f"A 区：推完 {pushed} 个")
@@ -106,16 +153,50 @@ def start_a() -> None:
 #    grab  : 0.06 m/s 顶着走 1.8s
 #    lift  : 抬到 40mm，等升降到位
 #
-#  任务码颜色顺序从哪拿：teleop 解析完会存成 ctx.task，剧本里暂时还没有
-#  直接读取的入口——要用的话告诉我，我给 api.py 加个 task()。
+#  用新原语大致这么写（示意，距离/比例按实测改）：
 #
-#  常用原语：find_block / wait_block / dist_of / approach_until /
-#           turn_left / go / wait
+#      task = qr() or {}                        # 启动区扫到的任务码
+#      order = task.get("colors") or ["green", "darkblue", "lightblue"]
+#      target = order[0]
+#
+#      track()                                  # 先沿黑线往里开
+#      b = wait_material(target, within_mm=400, min_width=0.02, seen=5, timeout=30)
+#      if b is None: raise Aborted("没看到物料")
+#
+#      turn_left(90)                            # 转完三个托盘横着排开
+#      res = align_three("material", colors=order, near=0.62)   # 三个物料一起对
+#      if not res:
+#          # close_misaligned = 够近了但三个点对不齐，转也转不正、退也退不好
+#          # 这种时候**千万别再往前**，叉子会把哑铃撞倒
+#          note(f"没对上：{res.reason}")
+#          raise Aborted("B 区这个物料放弃")
+#      go(0.06, 0.0); wait(1.8); stop()         # 慢慢进叉
+#      lift_to(40); lift_wait(4.0)
+#
+#  常用原语：wait_material / align_material / find_block / turn_left / lift_to
 
 
 def start_b() -> None:
     note("B 区：剧本还没写")
     stop()
+
+
+# ==========================================================================
+#  直角转弯（B 区 → C 区之间）
+# ==========================================================================
+#
+#  规则里 D 区（从 C→D 的直角弯开始）禁止贴 tag，B→C 这个弯可以贴。
+#  贴一个 tag 当路标，看到就知道弯到了：
+#
+#      tag = wait_tag(5, seen=2, timeout=20)    # id 换成你们实际贴的
+#      if tag is None: ...                      # 没看到就按时间兜底
+#      stop()                                   # 或者 align_tag(5, dist_mm=300)
+#      turn_left(90)                            # 或者 turn_right，看弯的朝向
+#
+#  想停在 tag 前固定距离再转，用 align_tag（回充式对准，会自己摆正车头）：
+#
+#      align_tag(5, tag_mm=40, dist_mm=300)     # tag_mm = 打印边长的毫米数
+#      turn_left(90)
 
 
 # ==========================================================================
@@ -130,7 +211,18 @@ def start_b() -> None:
 #  注意：环上的数字现在没读，rings() 里的 number 是按检测顺序硬编的
 #  （RING_NUMBERS=(1,2,3)），左右顺序一反就会放错环——真要用编号得另做识别。
 #
-#  常用原语：rings() / turn_left / go / wait / lift_to
+#  用新原语大致这么写：
+#
+#      while len(rings()) < 2:          # 沿黑线开到看见环
+#          alive(); track(); wait(0.05)
+#      turn_left(90)                    # 正对三个环
+#      res = align_three("ring", near=0.18)   # 三个环一起对（不是只对中间）
+#      if not res:                      # close_misaligned / lost / timeout
+#          note(f"没对上：{res.reason}"); return
+#      lift_to(0); wait(0.3)            # 降到低位
+#      go(-0.10, 0.0); wait(1.0); stop()    # 倒车把物料留在环里
+#
+#  常用原语：rings / align_ring / turn_left / lift_to / go
 
 
 def start_c() -> None:

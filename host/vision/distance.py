@@ -53,6 +53,21 @@ HOST_DIR = _HERE.parent
 #: 第二个兼容以前用 calib_board.py 自己命名的文件。
 DEFAULT_NAMES = ("calibration_result.npz", "camera_calib.npz")
 
+#: 去畸变之后画面被裁放，等效内参变了。teleop 启动时把去畸变用的 newK 同步
+#: 到这里，宽度/tag 测距才不会因为「放大填满」而系统性偏小。
+_matrix_override: np.ndarray | None = None
+
+
+def set_matrix_override(k) -> None:
+    """同步去畸变后的等效内参（3x3）。传 None 取消。"""
+    global _matrix_override
+    _matrix_override = None if k is None else np.asarray(k, dtype=np.float64).reshape(3, 3)
+
+
+def matrix_override() -> np.ndarray | None:
+    """当前的等效内参（没开去畸变就是 None）。"""
+    return _matrix_override
+
 
 class Calib:
     """一份相机内参，以及由它派生的测距。
@@ -102,10 +117,13 @@ class Calib:
 
         标定时是 1280 宽、现在跑 640 宽，fx 就减半——小孔成像里 fx 和
         分辨率是线性关系，不用重新标定。
+
+        开了去畸变（画面被裁放）时用等效内参的 fx，否则距离会系统性偏小。
         """
+        fx = float(_matrix_override[0, 0]) if _matrix_override is not None else self.fx
         if not frame_w or self.w <= 0:
-            return self.fx
-        return self.fx * float(frame_w) / float(self.w)
+            return fx
+        return fx * float(frame_w) / float(self.w)
 
     def depth_mm(
         self,
@@ -496,7 +514,8 @@ def visible_floor_mm(calib: Calib | None, height_mm: float, pitch_deg: float,
     fh = frame_h or calib.h or 0
     if fh <= 0:
         return None
-    fy = calib.fy * fh / calib.h if calib.h else calib.fy
+    base_fy = float(_matrix_override[1, 1]) if _matrix_override is not None else calib.fy
+    fy = base_fy * fh / calib.h if calib.h else base_fy
     half = math.degrees(math.atan((fh / 2.0) / fy)) if fy else 0.0
     near = height_mm / math.tan(math.radians(min(pitch_deg + half, 89.0)))
     top = pitch_deg - half
