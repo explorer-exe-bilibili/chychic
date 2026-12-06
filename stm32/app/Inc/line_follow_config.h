@@ -55,20 +55,19 @@
 #define LINE_FOLLOW_WIDE_SPEED_MM_S 70.0f /* 通过宽线时的车体速度上限，毫米/秒。 */
 #endif
 #ifndef LINE_FOLLOW_SEARCH_SPEED_MM_S
-#define LINE_FOLLOW_SEARCH_SPEED_MM_S 70.0f /* 丢线找线时的车体速度上限，毫米/秒。 */
+#define LINE_FOLLOW_SEARCH_SPEED_MM_S 90.0f /* 丢线找线时的车体速度上限，毫米/秒。 */
 #endif
 #ifndef LINE_FOLLOW_SEARCH_TURN_RAD_S
-#define LINE_FOLLOW_SEARCH_TURN_RAD_S 0.35f /* 找线时的角速度幅值，弧度/秒。 */
+#define LINE_FOLLOW_SEARCH_TURN_RAD_S 0.50f /* 找线时的角速度幅值，弧度/秒。 */
 #endif
 #ifndef LINE_FOLLOW_SEARCH_STRAIGHT_MS
-#define LINE_FOLLOW_SEARCH_STRAIGHT_MS 200U /* 丢线后先直行跨过短缺口，毫秒。 */
+#define LINE_FOLLOW_SEARCH_STRAIGHT_MS 200U /* 居中丢线后先直行跨过短缺口，毫秒。 */
 #endif
 #ifndef LINE_FOLLOW_SEARCH_TURN_MS
-#define LINE_FOLLOW_SEARCH_TURN_MS 350U /* 左右扫线的基本时间，毫秒。 */
+#define LINE_FOLLOW_SEARCH_TURN_MS 500U /* 左右扫线的基本时间，毫秒。 */
 #endif
 #ifndef LINE_FOLLOW_SEARCH_TIMEOUT_MS
-#define LINE_FOLLOW_SEARCH_TIMEOUT_MS (\
-     LINE_FOLLOW_SEARCH_STRAIGHT_MS + 4U * LINE_FOLLOW_SEARCH_TURN_MS)
+#define LINE_FOLLOW_SEARCH_TIMEOUT_MS 0U /* 0 表示持续低速扫线不停车；正数表示总寻线超时毫秒。 */
 #endif
 #ifndef LINE_FOLLOW_SEARCH_MIN_TURN_ERROR
 #define LINE_FOLLOW_SEARCH_MIN_TURN_ERROR 0.5f /* 超过此幅值的已确认偏差按符号决定第一段扫线方向。 */

@@ -172,10 +172,15 @@ static void test_steering_pid(void) {
     line_follow_status_t status = steering_tick(LINE_FOLLOW_SEARCH_STRAIGHT_MS / 2U);
     assert(status.state == LINE_FOLLOW_SEARCHING);
     assert(status.linear_speed_mm_s > 0.0f);
-    assert_close(status.angular_speed_rad_s, 0.0f);
+    assert(status.angular_speed_rad_s > 0.0f); /* 从左侧 0x03 丢线，立刻向左回扫。 */
     test_gpio_b.IDR = sensor_pins & ~(LINE_OUT3_Pin | LINE_OUT4_Pin);
     assert(steering_tick(10U).state == LINE_FOLLOW_SEARCHING);
-    assert_close(steering_tick(10U).angular_speed_rad_s, -0.105f);
+    status = steering_tick(10U);
+    assert(status.state == LINE_FOLLOW_TRACKING);
+    for (unsigned int sample = 0U; sample < 4U; ++sample) {
+        status = steering_tick(10U);
+    }
+    assert(status.angular_speed_rad_s < -0.1f);
 }
 
 /** 验证在线调参只修改目标轮，清除该轮历史，并能上报斜坡后的双轮目标。 */

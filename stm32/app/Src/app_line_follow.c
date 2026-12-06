@@ -18,9 +18,10 @@ _Static_assert(LINE_FOLLOW_LOST_CONFIRM_SAMPLES > 0U &&
                "LINE_FOLLOW_LOST_CONFIRM_SAMPLES must be in [1, 255]");
 _Static_assert(LINE_FOLLOW_LOST_CONFIRM_MS > 0U, "Line lost confirmation must be positive");
 _Static_assert(LINE_FOLLOW_SEARCH_TURN_MS > 0U, "Line search turn duration must be positive");
-_Static_assert(LINE_FOLLOW_SEARCH_TIMEOUT_MS >
-                   LINE_FOLLOW_SEARCH_STRAIGHT_MS + LINE_FOLLOW_SEARCH_TURN_MS,
-               "Line search timeout must allow scanning both sides");
+_Static_assert(LINE_FOLLOW_SEARCH_TIMEOUT_MS == 0U ||
+                   LINE_FOLLOW_SEARCH_TIMEOUT_MS >
+                       LINE_FOLLOW_SEARCH_STRAIGHT_MS + LINE_FOLLOW_SEARCH_TURN_MS,
+               "Non-zero line search timeout must allow scanning both sides");
 _Static_assert(LINE_FOLLOW_STRONG_TURN_CONFIRM_MS > 0U,
                "Strong turn confirmation must be positive");
 _Static_assert(LINE_FOLLOW_MAX_ACTIVE_SENSORS > 0U &&
@@ -46,7 +47,9 @@ static float last_tracking_error; /* 上次生成有效转向目标时确认的�
 static int strong_turn_direction; /* 正数为左、负数为右、零为无大偏差。 */
 static uint32_t strong_turn_elapsed_ms; /* 同侧大偏差漏桶累计确认时间，毫秒。 */
 static bool was_strong_turn_pending; /* 上一周期是否处于大转向待确认态，避免反复复位 PID。 */
-static uint32_t search_remaining_ms; /* 本次找线剩余的总时间，毫秒。 */
+static bool search_active;           /* 是否正在主动低速寻线。 */
+static uint32_t search_elapsed_ms;   /* 本次寻线已推进的时间（无超时模式下自动周期回绕），毫秒。 */
+static uint32_t search_straight_ms;  /* 本次寻线开头的直行时长，偏侧丢线时为 0。 */
 /* forward_speed_mm_s：循迹前进速度目标，默认取宏，运行中可由上位机改。 */
 static float forward_speed_mm_s = LINE_FOLLOW_FORWARD_SPEED_MM_S;
 /* sensor_weights：左正右负，与 chassis 的逆时针正角速度约定一致。 */
@@ -278,7 +281,9 @@ static void line_follow_reset_tracking(void) {
     strong_turn_direction = 0;
     strong_turn_elapsed_ms = 0U;
     was_strong_turn_pending = false;
-    search_remaining_ms = 0U;
+    search_active = false;
+    search_elapsed_ms = 0U;
+    search_straight_ms = 0U;
     follow_status.oversample_count = 0U;
     follow_status.position_error = 0.0f;
 #ifdef LINE_FOLLOW_STEERING_PID_GAINS
@@ -298,12 +303,16 @@ static void line_follow_set_command(line_follow_state_t state, float speed_mm_s,
     chassis_set_velocity(speed_mm_s, turn_rad_s);
 }
 
-/** line_follow_start_search：低速直行开始找线。参数及返回：无。 */
+/** line_follow_start_search：低速进入寻线状态；居中丢线先直行，偏侧丢线立刻向偏出侧扫。 */
 static void line_follow_start_search(void) {
     missing_line_ms = 0U;
     has_filtered_error = false;
     was_strong_turn_pending = false;
-    search_remaining_ms = LINE_FOLLOW_SEARCH_TIMEOUT_MS;
+    search_active = true;
+    search_elapsed_ms = 0U;
+    search_straight_ms = fabsf(last_tracking_error) >= LINE_FOLLOW_SEARCH_MIN_TURN_ERROR
+                             ? 0U
+                             : LINE_FOLLOW_SEARCH_STRAIGHT_MS;
     float speed_mm_s = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, forward_speed_mm_s);
 #ifdef LINE_FOLLOW_STEERING_PID_GAINS
     pid_reset(&steering_pid_state);
@@ -313,25 +322,41 @@ static void line_follow_start_search(void) {
 }
 
 /**
- * line_follow_update_search：推进低速扫线，超时停车。
+ * line_follow_update_search：推进低速左右循环扫线；仅在配置了正超时时才超时停车。
  * dt_ms 为找线计时增量，turn_step_ms 为本次角速度斜坡可计入的时间。返回：无。
  */
 static void line_follow_update_search(uint32_t dt_ms, uint32_t turn_step_ms) {
-    if (search_remaining_ms == 0U) {
-        return;
-    }
-    if (dt_ms >= search_remaining_ms) {
-        search_remaining_ms = 0U;
-        line_follow_set_command(LINE_FOLLOW_SEARCHING, 0.0f, 0.0f);
-        return;
-    }
-    search_remaining_ms -= dt_ms;
-    uint32_t elapsed_ms = LINE_FOLLOW_SEARCH_TIMEOUT_MS - search_remaining_ms;
-    if (elapsed_ms < LINE_FOLLOW_SEARCH_STRAIGHT_MS) {
+    if (!search_active) {
         return;
     }
 
-    uint32_t sweep_ms = elapsed_ms - LINE_FOLLOW_SEARCH_STRAIGHT_MS;
+    const uint32_t sweep_cycle_ms = 4U * LINE_FOLLOW_SEARCH_TURN_MS;
+    if (LINE_FOLLOW_SEARCH_TIMEOUT_MS > 0U) {
+        if (dt_ms >= LINE_FOLLOW_SEARCH_TIMEOUT_MS - search_elapsed_ms) {
+            search_active = false;
+            search_elapsed_ms = LINE_FOLLOW_SEARCH_TIMEOUT_MS;
+            line_follow_set_command(LINE_FOLLOW_SEARCHING, 0.0f, 0.0f);
+            return;
+        }
+        search_elapsed_ms += dt_ms;
+    } else if (search_elapsed_ms < search_straight_ms) {
+        uint32_t straight_left = search_straight_ms - search_elapsed_ms;
+        if (dt_ms < straight_left) {
+            search_elapsed_ms += dt_ms;
+            return;
+        }
+        uint32_t overflow_ms = dt_ms - straight_left;
+        search_elapsed_ms = search_straight_ms + (overflow_ms % sweep_cycle_ms);
+    } else {
+        uint32_t wrapped_sweep_ms = (search_elapsed_ms - search_straight_ms + dt_ms) % sweep_cycle_ms;
+        search_elapsed_ms = search_straight_ms + wrapped_sweep_ms;
+    }
+
+    if (search_elapsed_ms < search_straight_ms) {
+        return;
+    }
+
+    uint32_t sweep_ms = (search_elapsed_ms - search_straight_ms) % sweep_cycle_ms;
     /* 对称按上次确认偏差的符号决定首段扫线方向；居中无明显偏向时默认先向右扫。 */
     int first_direction = -1;
     if (last_tracking_error >= LINE_FOLLOW_SEARCH_MIN_TURN_ERROR) {
@@ -340,14 +365,14 @@ static void line_follow_update_search(uint32_t dt_ms, uint32_t turn_step_ms) {
         first_direction = -1;
     }
 
-    /* 先向一侧，再给反方向双倍时间越过原航向，最后向第一侧收回。 */
+    /* 以 4T 为周期对称左右循环扫线：[0,T) 与 [3T,4T) 向首侧，[T,3T) 向反侧，不停车。 */
     bool opposite_sweep = sweep_ms >= LINE_FOLLOW_SEARCH_TURN_MS &&
                           sweep_ms < 3U * LINE_FOLLOW_SEARCH_TURN_MS;
     int direction = opposite_sweep ? -first_direction : first_direction;
     if (line_follow_isolated_outer(follow_status.line_mask) &&
         strong_turn_direction != 0 &&
         strong_turn_elapsed_ms >= LINE_FOLLOW_STRONG_TURN_CONFIRM_MS) {
-        /* 外侧探头保持有效时对准它，同时保留找线状态和总时限。 */
+        /* 外侧探头保持有效时持续对准它，引导把黑线拉回视野。 */
         direction = strong_turn_direction;
     }
 
@@ -462,9 +487,9 @@ void app_line_follow_update(uint32_t dt_ms) {
     bool has_line = follow_status.active_sensor_count != 0U;
     bool wide_line = line_segment_count == 1U &&
                      follow_status.active_sensor_count > LINE_FOLLOW_MAX_ACTIVE_SENSORS;
-    line_follow_update_search(dt_ms, step_ms);
     bool tracking = follow_status.state == LINE_FOLLOW_TRACKING;
     if (!has_line) {
+        line_follow_update_search(dt_ms, step_ms);
         line_follow_note_missing_line(step_ms);
         return;
     }
@@ -486,7 +511,7 @@ void app_line_follow_update(uint32_t dt_ms) {
     /* 从中心或另一侧直接跳到最外侧时，需要先看到同侧内一格的线型。 */
     bool isolated_outer = line_follow_isolated_outer(control_line_mask) &&
                           (!tracking || raw_error * last_tracking_error <= 0.0f);
-    if (isolated_outer && search_remaining_ms == 0U) {
+    if (isolated_outer && !search_active) {
         follow_status.position_error = raw_error;
         line_follow_note_missing_line(step_ms);
         return;
@@ -521,18 +546,22 @@ void app_line_follow_update(uint32_t dt_ms) {
             line_follow_set_command(LINE_FOLLOW_TRACKING, speed_mm_s,
                                     line_follow_ramp_turn(requested_rad_s, turn_limit_rad_s,
                                                           step_ms));
+        } else {
+            line_follow_update_search(dt_ms, step_ms);
         }
         return;
     }
     was_strong_turn_pending = false;
     if (isolated_outer) {
         follow_status.position_error = raw_error;
+        line_follow_update_search(dt_ms, step_ms);
         return;
     }
 
     missing_line_ms = 0U;
     if (wide_line) {
-        search_remaining_ms = 0U;
+        search_active = false;
+        search_elapsed_ms = 0U;
         follow_status.position_error = last_tracking_error;
         float speed_mm_s = fminf(LINE_FOLLOW_WIDE_SPEED_MM_S, forward_speed_mm_s);
 #ifdef LINE_FOLLOW_STEERING_PID_GAINS
@@ -565,7 +594,8 @@ void app_line_follow_update(uint32_t dt_ms) {
 #endif
     angular_speed_rad_s = line_follow_ramp_turn(angular_speed_rad_s, turn_limit_rad_s, step_ms);
     last_tracking_error = smoothed_error;
-    search_remaining_ms = 0U;
+    search_active = false;
+    search_elapsed_ms = 0U;
     /* 测速、斜坡和 PWM 仍由主循环的 chassis_update 完成。 */
     line_follow_set_command(LINE_FOLLOW_TRACKING, forward_speed_mm_s, angular_speed_rad_s);
 }

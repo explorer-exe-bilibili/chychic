@@ -209,7 +209,7 @@ static void test_strong_turn_guard(void) {
     app_line_follow_set_speed(LINE_FOLLOW_FORWARD_SPEED_MM_S);
 }
 
-/** test_isolated_outer_dropout：直道骤现最外侧单探头时直行找线、超时停车并重新捕获。 */
+/** test_isolated_outer_dropout：直道骤现最外侧单探头时持续找线引导并重新捕获。 */
 static void test_isolated_outer_dropout(void) {
     reset_fixture();
     app_line_follow_start();
@@ -225,20 +225,14 @@ static void test_isolated_outer_dropout(void) {
     }
     assert(get_status().state == LINE_FOLLOW_SEARCHING);
     const uint32_t dwell_ms =
-        LINE_FOLLOW_SEARCH_STRAIGHT_MS + LINE_FOLLOW_SEARCH_TURN_MS - CHASSIS_CONTROL_PERIOD_MS;
+        LINE_FOLLOW_SEARCH_STRAIGHT_MS + 6U * LINE_FOLLOW_SEARCH_TURN_MS;
     for (uint32_t elapsed_ms = 0U; elapsed_ms < dwell_ms;
          elapsed_ms += CHASSIS_CONTROL_PERIOD_MS) {
         control_tick(CHASSIS_CONTROL_PERIOD_MS);
         assert(get_status().state == LINE_FOLLOW_SEARCHING);
-        assert(get_status().linear_speed_mm_s > 0.0f);
+        assert(get_status().linear_speed_mm_s > 0.0f); /* 持续低速寻线，不因超时停车。 */
     }
-    assert(get_status().angular_speed_rad_s > 0.0f); /* 左外侧持续有效时引导向左。 */
-    control_tick(LINE_FOLLOW_SEARCH_TIMEOUT_MS - dwell_ms);
-    assert_close(get_status().linear_speed_mm_s, 0.0f);
-    assert_close(get_status().angular_speed_rad_s, 0.0f);
-    control_tick(CHASSIS_CONTROL_PERIOD_MS);
-    assert(get_status().state == LINE_FOLLOW_SEARCHING);
-    assert_close(get_status().linear_speed_mm_s, 0.0f);
+    assert(get_status().angular_speed_rad_s > 0.0f); /* 左外侧持续有效时一直引导向左。 */
 
     set_line_mask(0x04U);
     confirm_line();
@@ -539,7 +533,7 @@ static void test_debounce_reacquisition_and_sampling(void) {
     assert(feedback.total_counts == 10);
 }
 
-/** test_search_continues：验证居中和偏右丢线后持续行驶并重新捕获。参数及返回：无。 */
+/** test_search_continues：验证居中和偏右丢线后持续循环扫线不停车，并能重新捕获。 */
 static void test_search_continues(void) {
     const uint8_t previous_masks[] = {0x04U, 0x08U, 0x10U};
     const float search_speed = fminf(LINE_FOLLOW_SEARCH_SPEED_MM_S, LINE_FOLLOW_FORWARD_SPEED_MM_S);
@@ -565,26 +559,29 @@ static void test_search_continues(void) {
         assert_close(status.linear_speed_mm_s, search_speed);
         assert_close(status.angular_speed_rad_s, 0.0f);
 
-        for (uint32_t elapsed_ms = 1U; elapsed_ms < LINE_FOLLOW_SEARCH_TIMEOUT_MS; ++elapsed_ms) {
+        const uint32_t expected_straight_ms = i == 0U ? LINE_FOLLOW_SEARCH_STRAIGHT_MS : 0U;
+        /* 连续运行超过两个完整 4T 扫线周期，验证不会停死且能周期左右摆头。 */
+        const uint32_t total_ms = expected_straight_ms + 9U * LINE_FOLLOW_SEARCH_TURN_MS;
+        for (uint32_t elapsed_ms = 1U; elapsed_ms <= total_ms; ++elapsed_ms) {
             control_tick(1U);
             status = get_status();
             assert(status.state == LINE_FOLLOW_SEARCHING);
             assert_close(status.linear_speed_mm_s, search_speed);
             assert(fabsf(status.angular_speed_rad_s) <= LINE_FOLLOW_SEARCH_TURN_RAD_S + 0.001f);
-            if (elapsed_ms < LINE_FOLLOW_SEARCH_STRAIGHT_MS) {
+            if (elapsed_ms < expected_straight_ms) {
                 assert_close(status.angular_speed_rad_s, 0.0f);
             }
-            if (elapsed_ms == LINE_FOLLOW_SEARCH_STRAIGHT_MS + LINE_FOLLOW_SEARCH_TURN_MS / 2U) {
+            if (elapsed_ms == expected_straight_ms + LINE_FOLLOW_SEARCH_TURN_MS / 2U) {
                 assert(status.angular_speed_rad_s < 0.0f);
             }
-            if (elapsed_ms == LINE_FOLLOW_SEARCH_STRAIGHT_MS + 2U * LINE_FOLLOW_SEARCH_TURN_MS) {
+            if (elapsed_ms == expected_straight_ms + 2U * LINE_FOLLOW_SEARCH_TURN_MS) {
                 assert(status.angular_speed_rad_s > 0.0f);
+            }
+            if (elapsed_ms == expected_straight_ms + 6U * LINE_FOLLOW_SEARCH_TURN_MS) {
+                assert(status.angular_speed_rad_s > 0.0f); /* 第二轮循环继续对称扫线。 */
             }
             assert(wheel_pwm(MOTOR_LEFT) > 0U && wheel_pwm(MOTOR_RIGHT) > 0U);
         }
-        control_tick(1U);
-        assert_close(get_status().linear_speed_mm_s, 0.0f);
-        assert_close(get_status().angular_speed_rad_s, 0.0f);
 
         set_line_mask(0x02U);
         confirm_line();
@@ -595,7 +592,7 @@ static void test_search_continues(void) {
     }
 }
 
-/** test_symmetric_left_search_direction：验证偏左丢线（如 +1.0）先向左扫线。返回：无。 */
+/** test_symmetric_left_search_direction：验证偏左丢线（如 +1.0）立即向左扫线。返回：无。 */
 static void test_symmetric_left_search_direction(void) {
     reset_fixture();
     app_line_follow_start();
@@ -611,13 +608,11 @@ static void test_symmetric_left_search_direction(void) {
     assert(get_status().position_error >= LINE_FOLLOW_SEARCH_MIN_TURN_ERROR);
 
     trigger_lost_search();
-    for (uint32_t elapsed_ms = 0U;
-         elapsed_ms <= LINE_FOLLOW_SEARCH_STRAIGHT_MS + LINE_FOLLOW_SEARCH_TURN_MS / 2U;
-         elapsed_ms += CHASSIS_CONTROL_PERIOD_MS) {
-        control_tick(CHASSIS_CONTROL_PERIOD_MS);
-    }
+    /* 偏侧丢线跳过直行段，下一拍立刻向左回扫。 */
+    control_tick(CHASSIS_CONTROL_PERIOD_MS);
     assert(get_status().state == LINE_FOLLOW_SEARCHING);
-    assert(get_status().angular_speed_rad_s > 0.0f); /* 必须先向左扫，而不是向右。 */
+    assert(get_status().linear_speed_mm_s > 0.0f);
+    assert(get_status().angular_speed_rad_s > 0.0f);
 }
 
 /** test_reacquire_during_search：越过短缺口或扫线途中捕线时恢复巡航。参数及返回：无。 */
