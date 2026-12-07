@@ -56,12 +56,19 @@ DEFAULT_NAMES = ("calibration_result.npz", "camera_calib.npz")
 #: 去畸变之后画面被裁放，等效内参变了。teleop 启动时把去畸变用的 newK 同步
 #: 到这里，宽度/tag 测距才不会因为「放大填满」而系统性偏小。
 _matrix_override: np.ndarray | None = None
+#: 上面这份内参对应的画面尺寸。相机实际分辨率和标定分辨率可能不同
+#: （比如标定 1280x720、相机开成 640x480），`for_width` 得知道基准是谁。
+_override_size: tuple[int, int] = (0, 0)
 
 
-def set_matrix_override(k) -> None:
-    """同步去畸变后的等效内参（3x3）。传 None 取消。"""
-    global _matrix_override
-    _matrix_override = None if k is None else np.asarray(k, dtype=np.float64).reshape(3, 3)
+def set_matrix_override(k, size: tuple[int, int] | None = None) -> None:
+    """同步去畸变后的等效内参（3x3）和它对应的画面尺寸。传 None 取消。"""
+    global _matrix_override, _override_size
+    if k is None:
+        _matrix_override, _override_size = None, (0, 0)
+        return
+    _matrix_override = np.asarray(k, dtype=np.float64).reshape(3, 3)
+    _override_size = (int(size[0]), int(size[1])) if size else (0, 0)
 
 
 def matrix_override() -> np.ndarray | None:
@@ -120,10 +127,15 @@ class Calib:
 
         开了去畸变（画面被裁放）时用等效内参的 fx，否则距离会系统性偏小。
         """
-        fx = float(_matrix_override[0, 0]) if _matrix_override is not None else self.fx
-        if not frame_w or self.w <= 0:
-            return fx
-        return fx * float(frame_w) / float(self.w)
+        if _matrix_override is not None:
+            base_fx = float(_matrix_override[0, 0])
+            base_w = _override_size[0] or self.w
+        else:
+            base_fx = self.fx
+            base_w = self.w
+        if not frame_w or base_w <= 0:
+            return base_fx
+        return base_fx * float(frame_w) / float(base_w)
 
     def depth_mm(
         self,
@@ -514,8 +526,13 @@ def visible_floor_mm(calib: Calib | None, height_mm: float, pitch_deg: float,
     fh = frame_h or calib.h or 0
     if fh <= 0:
         return None
-    base_fy = float(_matrix_override[1, 1]) if _matrix_override is not None else calib.fy
-    fy = base_fy * fh / calib.h if calib.h else base_fy
+    if _matrix_override is not None:
+        base_fy = float(_matrix_override[1, 1])
+        base_h = _override_size[1] or calib.h
+    else:
+        base_fy = calib.fy
+        base_h = calib.h
+    fy = base_fy * fh / base_h if base_h else base_fy
     half = math.degrees(math.atan((fh / 2.0) / fy)) if fy else 0.0
     near = height_mm / math.tan(math.radians(min(pitch_deg + half, 89.0)))
     top = pitch_deg - half

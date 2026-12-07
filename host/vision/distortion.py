@@ -41,10 +41,20 @@ class Undistorter:
         import cv2
 
         self._cv2 = cv2
-        h = size[1] if size else (calib.h or 720)
-        w = size[0] if size else (calib.w or 1280)
-        K = calib.camera_matrix
+        h = int(size[1]) if size else int(calib.h or 720)
+        w = int(size[0]) if size else int(calib.w or 1280)
+        K = np.asarray(calib.camera_matrix, dtype=np.float64).copy()
         D = np.asarray(calib.dist, dtype=np.float64).reshape(1, -1)
+
+        # 标定分辨率和实际画面不一致时，先把内参按比例缩放到实际画面。
+        # 不做这一步的话，映射表按标定尺寸建，画面却小一圈——内容会缩在
+        # 左上角、其余全黑（就是 640x480 相机配 1280x720 标定的样子）。
+        if calib.w and calib.h and (calib.w != w or calib.h != h):
+            sx, sy = w / float(calib.w), h / float(calib.h)
+            K[0, 0] *= sx
+            K[0, 2] *= sx
+            K[1, 1] *= sy
+            K[1, 2] *= sy
 
         # alpha=0：裁掉黑边，尽量放大有效区域填满画面
         new_k, roi = cv2.getOptimalNewCameraMatrix(K, D, (w, h), alpha, (w, h))

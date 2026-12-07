@@ -110,15 +110,13 @@ def _vision_snapshot() -> dict:
     return snap
 
 
-def _make_undistorter(force: bool | None):
-    """有标定文件且畸变系数非零就建一个去畸变器。``force=None`` 表示自动。
+def _build_undistorter(frame, force: bool | None = None):
+    """按**第一帧的实际分辨率**建去畸变器，失败就降级成原始画面。
 
-    去畸变会裁掉黑边、把画面放大填满，等效内参 fx 也跟着变大——所以这里
-    顺手把新的 3x3 同步给 ``vision.distance``，否则所有测距都会系统性偏小。
-    失败一律降级成「用原始画面」，不能让相机打不开。
+    为什么要等第一帧：标定分辨率（1280x720）和相机实际打开的尺寸不一定一样
+    （Windows 上 DirectShow 默认常常是 640x480）。映射表如果按标定尺寸建、
+    画面却小一圈，重映射后内容会缩在左上角、其余全黑。
     """
-    if force is False:
-        return None
     try:
         from vision import distance as _distance
         from vision.distortion import Undistorter, needed
@@ -132,10 +130,13 @@ def _make_undistorter(force: bool | None):
             if force:
                 print("  [warn] 标定里畸变系数全是 0，没什么可去的", flush=True)
             return None
-        und = Undistorter(calib, alpha=0.0)
-        _distance.set_matrix_override(und.k)
-        print(f"  去畸变已开启：fx {calib.fx:.0f} → {und.fx:.0f}（裁放后的等效内参）",
-              flush=True)
+
+        h, w = frame.shape[:2]
+        und = Undistorter(calib, alpha=0.0, size=(w, h))
+        # 等效内参是「实际画面」尺度，把尺寸一起同步过去，测距才能正确缩放
+        _distance.set_matrix_override(und.k, (w, h))
+        print(f"  去畸变已开启：画面 {w}x{h}（标定 {calib.w}x{calib.h}），"
+              f"fx {calib.fx:.0f} → {und.fx:.0f}", flush=True)
         return und
     except Exception as exc:  # noqa: BLE001
         print(f"  [warn] 去畸变初始化失败，用原始画面：{exc}", flush=True)
@@ -143,7 +144,7 @@ def _make_undistorter(force: bool | None):
 
 
 def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
-                   undistorter, stop_evt: threading.Event) -> None:
+                   undistort, stop_evt: threading.Event) -> None:
     """相机 -> 线/物块/圆环/tag/二维码，结果写进 _vision。
 
     单开一个线程是因为一次检测要十几毫秒，放在 50Hz 的控制回路里
@@ -160,6 +161,8 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
     last_seq = -1
     qr_text = ""
     frame_no = 0
+    undist = None
+    und_tried = False
     while not stop_evt.is_set():
         try:
             frame, seq = cam.read()
@@ -168,9 +171,13 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                 continue
             last_seq = seq
             frame_no += 1
+            # 第一帧到了才知道相机真实分辨率，去畸变器按它建（不是按标定尺寸）
+            if not und_tried and undistort is not False:
+                und_tried = True
+                undist = _build_undistorter(frame, undistort)
             # 先拉直再检测：圆环才像圆、tag 角点才不弯、横向偏移才和角度成正比
-            if undistorter is not None:
-                frame = undistorter(frame)
+            if undist is not None:
+                frame = undist(frame)
             det = line_det.detect(frame)
             blocks = block_det.detect(frame)
             rings = ring_det.detect(frame)
@@ -2020,7 +2027,17 @@ def main() -> int:
         action="store_false",
         help="关闭去畸变（调试用：想看到原始画面时）",
     )
+    ap.add_argument(
+        "--cam-size",
+        default="1280x720",
+        help="相机分辨率 WxH，要和标定一致（默认 1280x720；设备不支持时会退回它自己的默认）",
+    )
     args = ap.parse_args()
+
+    try:
+        cam_w, cam_h = (int(v) for v in args.cam_size.lower().replace("*", "x").split("x"))
+    except Exception:  # noqa: BLE001
+        raise SystemExit(f"--cam-size 格式不对：{args.cam_size}（应该像 1280x720）")
 
     params.load_override()
 
@@ -2051,7 +2068,6 @@ def main() -> int:
     # ---- 视觉线程：只有给了 --camera 才开，否则区域任务只能靠红外 ----
     cam = None
     vision_stop = threading.Event()
-    undistorter = None
     if args.camera:
         try:
             from vision import BlockDetector, Camera, LineDetector, QRReader
@@ -2062,18 +2078,17 @@ def main() -> int:
             if args.camera.lower() in ("uvc", "usb"):
                 from vision.uvc import UvcCamera
 
-                cam = UvcCamera()
+                cam = UvcCamera(width=cam_w, height=cam_h)
             elif args.camera.isdigit():
-                cam = Camera(int(args.camera))
+                cam = Camera(int(args.camera), width=cam_w, height=cam_h)
             else:
                 cam = Camera(args.camera)
 
-            # ---- 去畸变：广角相机四角畸变很重，不去畸变圆环/tag 都认不好 ----
-            undistorter = _make_undistorter(args.undistort)
+            # 去畸变不在这里建：要等第一帧拿到真实分辨率（见 _build_undistorter）
             threading.Thread(
                 target=_vision_worker,
                 args=(cam, LineDetector(), BlockDetector(), RingDetector(),
-                      TagDetector(), QRReader(), undistorter, vision_stop),
+                      TagDetector(), QRReader(), args.undistort, vision_stop),
                 name="vision",
                 daemon=True,
             ).start()
