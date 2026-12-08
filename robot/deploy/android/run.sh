@@ -5,11 +5,11 @@
 # /dev/bus/usb（u:object_r:usb_device:s0 只有 magisk 域放行）。
 #
 # 用法：
-#   su -c "/data/local/tmp/run.sh /opt/robot/host 'python3 main.py --port android'"
+#   su -c "/data/local/tmp/run.sh /opt/robot/host 'python3 teleop.py --port android'"
 
 set -e
 
-ROOT="${ROOT:-/data/local/linux}"
+ROOT="${ROOT:-/data/linux/ubuntu}"
 
 if [ "$(id -u)" != "0" ]; then
     echo "必须用 root 运行（su -c）" >&2

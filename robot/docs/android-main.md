@@ -59,7 +59,7 @@ su -c "python ~/android_ch340.py --selftest"
 ## 3. 接真车
 
 ```bash
-su -c "python main.py --port android --camera 'http://127.0.0.1:8080/video'"
+su -c "python teleop.py --port android --camera 'http://127.0.0.1:8080/video'"
 ```
 
 `--port android` 会走 `android_ch340.Ch340`，主循环其余部分和树莓派上完全一样。

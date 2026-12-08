@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""上车标定：一条命令走完，输出能直接抄进 params.py 的数值。
+"""上车标定：一条命令走完，输出能直接写进 params.py 或 params.json 的数值。
 
     python3 tools/bringup.py --port /dev/ttyUSB0
 
@@ -195,14 +195,17 @@ def main() -> int:
             pass
         link.close()
 
+    # 固件那边用的是「毫米/计数」，和这里的 TICKS_PER_METER 互为倒数，先换算好
+    per_count_mm = 1000.0 / tpm if tpm else 0.0
     print("\n" + "=" * 58)
-    print("把下面几行抄进 host/params.py（固件里的 APP_* 也要同步）：")
+    print("把下面几行抄进 host/params.py 或写进 params.json（启动时覆盖 params.py）；"
+          "chassis_config.h 里的宏也要同步：")
     print("=" * 58)
     print(f"WHEEL_BASE      = {b:.3f}")
     print(f"TICKS_PER_METER = {tpm:.0f}")
-    print(f"// firmware/App/Src/app.c")
-    print(f"#define APP_WHEEL_BASE      {b:.3f}f")
-    print(f"#define APP_TICKS_PER_METER {tpm:.0f}f")
+    print(f"// stm32/app/Inc/chassis_config.h")
+    print(f"#define CHASSIS_TRACK_WIDTH_MM       {b * 1000.0:.1f}f")
+    print(f"#define MOTOR_DISTANCE_PER_COUNT_MM  {per_count_mm:.6f}f")
     print("=" * 58)
     return 0
 

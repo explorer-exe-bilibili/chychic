@@ -1,11 +1,11 @@
-"""上下位机通信协议 —— 与 firmware/App/Src/protocol.c 严格对应。
+"""上下位机通信协议 —— 与 stm32/app/Src/protocol.c 严格对应。
 
 帧格式（大端）
 
     0xAA 0x55 | SEQ | CMD | LEN | PAYLOAD(LEN) | CRC_H | CRC_L
 
 CRC16 = CCITT-FALSE (poly=0x1021, init=0xFFFF)，覆盖 SEQ..PAYLOAD。
-详见 docs/protocol.md
+详见 robot/docs/protocol.md
 """
 
 from __future__ import annotations

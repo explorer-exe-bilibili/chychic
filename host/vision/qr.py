@@ -18,9 +18,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-
-from fsm import Task
+from dataclasses import dataclass, field
 
 COLOR_MAP = {"1": "green", "2": "darkblue", "3": "lightblue"}
 COLOR_CN = {"green": "绿色", "darkblue": "深蓝色", "lightblue": "浅蓝色"}
@@ -28,6 +26,18 @@ COLOR_CN = {"green": "绿色", "darkblue": "深蓝色", "lightblue": "浅蓝色"
 # "reversed" = 按手册文字描述（第二段从后往前对应）
 # "direct"   = 按位置对应
 RING_ORDER = "reversed"
+
+
+@dataclass
+class Task:
+    """二维码解析结果。"""
+
+    raw: str = ""
+    colors: list[str] = field(default_factory=list)   # 抓取顺序
+    rings: list[int] = field(default_factory=list)    # 放置环号
+
+    def __str__(self) -> str:
+        return f"Task({self.raw!r} colors={self.colors} rings={self.rings})"
 
 
 def parse_task(text: str) -> Task | None:

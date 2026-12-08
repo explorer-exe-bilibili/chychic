@@ -102,7 +102,7 @@ curl -O https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases
 ### 2. 推到手机并解开
 
 ```bash
-ROOT=/data/local/linux
+ROOT=/data/linux/ubuntu
 adb push ubuntu-base-22.04.5-base-arm64.tar.gz /data/local/tmp/
 adb shell su -c "mkdir -p $ROOT && tar -xzf /data/local/tmp/ubuntu-base-22.04.5-base-arm64.tar.gz -C $ROOT"
 adb push robot/deploy/android/run.sh /data/local/tmp/run.sh
@@ -147,7 +147,7 @@ python3 -c "import usb.core; print(usb.core.find(idVendor=0x1a86, idProduct=0x75
 ### 5. 部署代码
 
 ```bash
-adb push host /data/local/linux/opt/robot/host
+adb push host /data/linux/ubuntu/opt/robot/host
 adb shell su -c "/data/local/tmp/run.sh /opt/robot/host 'python3 android_ch340.py --selftest'"
 ```
 
@@ -162,7 +162,7 @@ adb shell su -c "mkdir -p /data/adb/service.d"
 adb shell su -c "cat > /data/adb/service.d/robot.sh <<'EOF'
 #!/system/bin/sh
 sleep 20
-/data/local/tmp/run.sh /opt/robot/host 'python3 main.py --port android --camera http://127.0.0.1:8080/video' >> /data/local/tmp/robot.log 2>&1 &
+/data/local/tmp/run.sh /opt/robot/host 'python3 teleop.py --port android --camera http://127.0.0.1:8080/video' >> /data/local/tmp/robot.log 2>&1 &
 EOF
 chmod 755 /data/adb/service.d/robot.sh"
 ```
@@ -192,7 +192,7 @@ chroot 和 Android 共享网络命名空间，`127.0.0.1` 是通的，不用担�
 ## 已知坑
 
 1. **不要在 `/data/local/tmp` 里解压 rootfs**：那是 `shell_data_file` 标签，
-   挂载和权限都可能出问题，用 `/data/local/linux` 或 `/data/linux/ubuntu`。
+   挂载和权限都可能出问题，用 `/data/linux/ubuntu`（本机实际路径）。
 2. **`/dev` `/proc` `/sys` 三个都要 bind**。
    只绑 `/dev` 时 `pyusb` 会返回 `设备数: 0` 且**不报错**——因为 libusb 是靠扫
    `/sys/bus/usb/devices` 枚举设备的，`/dev/bus/usb` 只是打开节点用。

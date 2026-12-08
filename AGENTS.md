@@ -25,7 +25,7 @@
 - stm32/Drivers: HAL 与 CMSIS 驱动
 - stm32/tests: 主机端单元测试，用 stubs 替身直接跑真实应用层代码
 - stm32/CMakeLists.txt: CMake 构建文件
-- host: 上位机 Python（视觉、状态机、遥控、标定工具）
+- host: 上位机 Python（视觉、网页遥控、比赛剧本、标定与自检工具），运行入口是 host/teleop.py
 - robot/android、robot/deploy、robot/docs: 蓝牙桥 App、手机上部署脚本、文档
 - README.md: 项目说明文件
 - .gitignore: git 忽略文件

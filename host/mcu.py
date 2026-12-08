@@ -20,7 +20,7 @@
 
 - 上位机内部：**m/s**、rad/s
 - 线路上（和 MCU 的 chassis 接口）：**mm/s**、rad/s
-- 换算只在 `link.SerialLink.send_vel` 一处做，别到处乘 1000
+- 换算只在链路层的 `send_vel` 里做（`link.SerialLink` / `ble_link.BleLink`），别到处乘 1000
 """
 
 from __future__ import annotations

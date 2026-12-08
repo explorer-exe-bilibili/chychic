@@ -1,7 +1,7 @@
 # 上下位机通信协议 v1.0
 
 > 上位机（ARM64 Linux / 树莓派 / RK）= 算法，下位机（STM32）= 电控。
-> 参考实现：`host/protocol.py` ↔ `firmware/App/Src/protocol.c`，两端 CRC 必须一致。
+> 参考实现：`host/protocol.py` ↔ `stm32/app/Src/protocol.c`，两端 CRC 必须一致。
 
 ## 1. 物理层
 
@@ -31,12 +31,16 @@
 | CMD | 名称 | 频率 | Payload |
 |---|---|---|---|
 | `0x10` | `CMD_VEL` | 仅 MANUAL 模式，50 Hz | `<float32 v_mm_s, float32 w_rad_s>` |
-| `0x11` | `CMD_MODE` | 变化时 + 1 Hz 重发 | `<uint8 mode>` |
+| `0x11` | `CMD_MODE` | 变化时发送 | `<uint8 mode>` |
 | `0x12` | `CMD_ESTOP` | 事件 | 空 |
 | `0x13` | `CMD_PING` | **20 Hz，常发** | 空 |
+| `0x18` | `CMD_LF_SPEED` | 事件触发（循迹时随主循环重发） | `<float32 forward_mm_s>`，运行中改下位机循迹前进速度；越界由固件忽略 |
+| `0x19` | `CMD_LIFT_JOG` | 按住时 10 Hz 重发 | `<int16 pwm_permille>`，正升负降；300 ms 不重发固件自停 |
+
+> `0x14`–`0x17` 是四条升降指令，见第 7 节。
 
 `CMD_VEL` 的单位是 **mm/s**（对齐 MCU 的 `chassis_set_velocity`），
-上位机内部用 m/s，换算只在 `link.SerialLink.send_vel` 一处做。
+上位机内部用 m/s，换算只在链路层的 `send_vel` 里做（`link.SerialLink` / `ble_link.BleLink`）。
 
 `mode`：
 
@@ -53,10 +57,14 @@
 
 ### 下位机 → 上位机
 
-| CMD | 名称 | 频率 | Payload（大端，共 36 字节） |
+> `FB_STATE` / `FB_ACK` / `FB_LIFT_STATE` 由 MCU 产生；`FB_IMU` 由手机蓝牙桥产生，走同一条链路。
+
+| CMD | 名称 | 频率 | Payload（大端） |
 |---|---|---|---|
-| `0x80` | `FB_STATE` | 20–50 Hz | 见下 |
+| `0x80` | `FB_STATE` | 20 Hz | 36 字节，见下 |
 | `0x81` | `FB_ACK` | 收到即回 | `<uint8 acked_cmd>` |
+| `0x82` | `FB_LIFT_STATE` | 20 Hz（50 ms 一批） | 20 字节，字段见第 7 节 |
+| `0x83` | `FB_IMU` | 50 Hz | 28 字节，见下；由手机蓝牙桥产生，**不是 MCU 发的** |
 
 ```
 偏移  类型      字段            说明
@@ -99,6 +107,8 @@
 | 2 | 看门狗超时（最近 300ms 没收到上位机帧） |
 | 3 | 急停生效 |
 | 4 | 电机堵转 |
+
+`FB_IMU`（`0x83`）由手机上的蓝牙桥（`robot/android/btbridge`）产生，MCU 不发。payload 28 字节，依次为大端 `uint32 t_ms`（手机开机毫秒数，`elapsedRealtime`）、`float32 gx/gy/gz`（陀螺仪角速度，rad/s）、`float32 ax/ay/az`（加速度计，m/s²）。上位机（`host/imu.py`）用加速度计估出重力方向，把陀螺投影到竖直轴后积分成航向；左转的正负号由实测确定。
 
 ## 4. 安全规则（务必实现）
 
@@ -168,13 +178,13 @@ FF FF FF 88  -120
 60 58        CRC16
 ```
 
-**下位机自测方法**：在 `app_comm.c` 里临时用上面这组值调一次
+**下位机自测方法**：在 `stm32/app/Src/app_comm.c` 里临时用上面这组值调一次
 `proto_build_state()`，把输出打到串口，和这段 hex 对拍。不一致就说明
 字段顺序、大小端或 CRC 范围有一处错了——不用接上位机，三十秒能定位。
 
 ## 7. 丝杆升降
 
-丝杆由 `PA8 / TIM1_CH1` 和 `PA11 / TIM1_CH4` 驱动。`PA4` 的 A 相上升沿读取 `PA5` 的 B 相。标定时可在电机停止的情况下移动一段已知距离，用两次原始计数的差除以位移。上升时编码器计数应增加，极性可在 `app/Inc/lift_config.h` 校正。
+丝杆由 `PA8 / TIM1_CH1` 和 `PA11 / TIM1_CH4` 驱动。`PA4` 的 A 相上升沿读取 `PA5` 的 B 相。标定时可在电机停止的情况下移动一段已知距离，用两次原始计数的差除以位移。上升时编码器计数应增加，极性可在 `stm32/app/Inc/lift_config.h` 校正。
 
 | 命令 | ID | 载荷 |
 |---|---|---|
@@ -232,6 +242,6 @@ left_target=100.00,left_actual=94.10,right_target=100.00,right_actual=96.30,line
 
 调参时用快捷发送面板每 `50 ms` 循环发送 `!ping#`，其余指令单发。已有二进制控制帧在绘图模式下仍可接收。没有有效命令超过 `300 ms` 时，链路看门狗停止底盘和丝杆。实验结束先单发 `!idle#`，再停止循环发送。切回二进制上位机前发 `!plot off#`。
 
-成功修改或查询增益时，下位机会回显一行 `OK PID left kp(...) ki(...) kd(...) right kp(...) ki(...) kd(...)`。该行不会创建绘图曲线。每次写入的三个数按 `Kp Ki Kd` 排列，接受有限的非负数。修改立即生效，并清除对应轮子的积分和误差历史。掉电后恢复 `app/Inc/chassis_config.h` 定义的默认值。
+成功修改或查询增益时，下位机会回显一行 `OK PID left kp(...) ki(...) kd(...) right kp(...) ki(...) kd(...)`。该行不会创建绘图曲线。每次写入的三个数按 `Kp Ki Kd` 排列，接受有限的非负数。修改立即生效，并清除对应轮子的积分和误差历史。掉电后恢复 `stm32/app/Inc/chassis_config.h` 定义的默认值。
 
 

@@ -116,7 +116,8 @@ class SimLink:
     """仿真链路：不需要任何硬件就能把整条算法链路跑通。
 
     用一个简化的独轮+红外模型：给定 (v, w) 就按赛道几何推进，
-    红外位根据横向偏移生成。目的是验证状态机/日志/视觉接口，不是验证控制效果。
+    红外位根据横向偏移生成。目的是验证遥控、协议和视觉接口，不是验证控制效果。
+    ``teleop.py --port sim`` 仍然在用它，所以保留。
     """
 
     def __init__(self, seed_ir: str = "00100", ticks_per_meter: float = 5253.0) -> None:
@@ -261,7 +262,7 @@ class SimLink:
         self._step_lift(dt)
 
         mask = self._ir_word()
-        # 仿真里也走一遍真实 MCU 的状态判定，方便上位机调试状态机
+        # 仿真里也走一遍真实 MCU 的循迹状态判定，方便上位机调试
         if self.mode != p.MODE_LINE_FOLLOW:
             lf_state = p.LF_DISABLED
         elif mask == 0:
