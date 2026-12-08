@@ -1,36 +1,32 @@
-"""C 区圆环检测：找放置点，并按从左到右的顺序贴上编号。
+"""C 区圆环检测：梯度中心投票 + 径向剖面验证。
 
 实物长什么样
-    不是"蓝外环/绿中环/红内环"那种彩色圆，而是**一张白纸上印的六七道
-    黑色细同心圆**，圆心印着数字 1/2/3。实测截图（track.mp4 第 446 帧）
-    上每个靶标直径 50 像素左右，三道之间间距 150mm。
+    白纸上印着五六道很密的黑色同心圆，圆心印着数字 1/2/3；三个靶标横排，
+    间距 150mm。图案线条细、在 1280×720 上只有一两像素宽。
 
-怎么找
-    灰度 + 中值滤波后跑霍夫圆，会一次找出六七道同心圆；把圆心聚在一起
-    的归成一组，组内圆数太少的是噪声（真靶标至少 3 道）。外圈半径取组内
-    最大值。
+为什么不用霍夫圆（试过，不行）
+    霍夫对"密而细的同心圆"很不友好：它会把每一道圆环各拟合成一个圆，圆心
+    互相错开几十像素，导致一帧报出八、九个重叠的假靶标，而且**帧间乱跳**——
+    对准时圆心一直在动，`align_three` 拿到的 mean/skew 全是噪声。
 
-为什么不认数字
-    数字又小又斜，640×480 下 OCR 基本不靠谱。但三个靶标是等距排列的，
-    顺序固定，所以按画面里的横向位置推编号，比认数字稳得多。
-    规则附录里三处缺口从左到右印的是 3、2、1，默认按这个来。
+现在怎么找
+    同心圆有个很强的性质：**每一条边缘的梯度方向都指向同一个圆心**。所以
 
-为什么半径用画面高度比例
-    摄像头一换、装高一点低一点，靶标在画面里的像素大小就变了。
-    写死像素范围换个机位就废，用比例省事。
+    1. 算 Sobel，取梯度最强的若干像素（默认前 8%）；
+    2. 让每个边缘像素沿梯度（正反两侧）向里/向外投票，累加成一张"圆心票数图"；
+    3. 票数图的局部极大值就是候选圆心；
+    4. 对每个候选，沿半径取一圈灰度剖面：**真靶标会出现很多次明暗交替**
+       （实测真靶标 5~8 次，白纸/地面/靶标之间只有 1 次），顺便量出外径。
 
-干扰长什么样（2026-12 实测）
-    光靠「几道同心圆」会把**黑色线缆的弯环**和**叉子的圆角**当成靶标：
-    实测一张 C 区画面里霍夫同时报了两个假环（线缆一个、叉子一个）。所以
-    加了三道闸：整圆必须在画面内、圆心附近必须是浅色纸面（排除黑叉子和
-    深色线缆）、一帧里至少 ``min_targets`` 个候选（C 区本来就是三个一排，
-    孤零零的一个基本都是干扰）。真靶标更远、更小的时候如果被误杀，
-    把 ``min_targets`` 调回 1 或者把 ``min_inner`` 调低即可。
+    实测这张画面：投票 19ms，前三个峰值正好是三个靶标，后续候选的交替次数
+    全是 1，区分得非常干净。
+
+代价
+    半分辨率下每帧约 25~30ms，比原来的霍夫略慢，但圆心稳定、不跳。
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import cv2
@@ -50,170 +46,195 @@ class Ring:
     cx: float
     cy: float
     radius: float  # 外圈半径
-    circles: int  # 这一组里检测到几道同心圆
-    score: float  # 霍夫累加器强度之和，可以当置信度看
+    circles: int  # 径向剖面上明暗交替了几次（= 大致几道环）
+    score: float  # 圆心票数，可以当置信度看
 
     def offset(self, frame_width: int) -> float:
-        """相对画面中线的横向偏移，-1 最左、+1 最右。"""
+        """相对画面中线的横向偏移，-1 最左、0 正中、+1 最右。"""
         return (self.cx - frame_width * 0.5) / (frame_width * 0.5)
 
     def describe(self, frame_width: int) -> str:
         return (
             f"#{self.number} off={self.offset(frame_width):+.2f} "
-            f"r={self.radius:.0f} 圆数={self.circles} 强度={self.score:.0f}"
+            f"r={self.radius:.0f} 环数={self.circles} 票={self.score:.0f}"
         )
 
 
 class RingDetector:
-    """按同心圆结构找放置点，再按从左到右的顺序贴编号。"""
+    """梯度投票找圆心，再用径向剖面确认是不是同心圆靶标。
+
+    参数
+    ----
+    downscale          : 先缩小几倍再算，省时间（0.5 精度已经够）
+    edge_percentile    : 只让梯度最强的这部分像素投票（92 = 前 8%）
+    vote_step          : 投票时沿梯度每走几像素投一票
+    peak_ratio         : 票数达到最高峰的多少倍才算候选
+    min_alternations   : 径向剖面至少明暗交替几次才算靶标（真靶标 5~8）
+    min_contrast       : 剖面灰度标准差下限，太"平"的不要
+    max_candidates     : 最多验证几个候选
+    """
 
     def __init__(
         self,
-        min_radius_frac: float = 0.015,
-        max_radius_frac: float = 0.20,
-        downscale: float = 0.5,
-        dp: float = 1.2,
-        param1: float = 120.0,
-        param2: float = 20.0,
-        min_dist_frac: float = 0.008,
-        merge_frac: float = 0.45,
-        min_circles: int = 3,
-        min_inner: float = 95.0,
-        min_targets: int = 2,
+        target_short: int = 210,
+        downscale: float | None = None,
+        edge_percentile: float = 92.0,
+        vote_step: int = 3,
+        peak_ratio: float = 0.30,
+        min_alternations: int = 4,
+        min_contrast: float = 6.0,
+        max_candidates: int = 6,
+        interval: int = 1,
+        max_radius_frac: float = 0.45,
     ) -> None:
-        self.min_radius_frac = min_radius_frac
-        self.max_radius_frac = max_radius_frac
-        self.downscale = downscale
-        self.dp = dp
-        self.param1 = param1
-        self.param2 = param2
-        #: 霍夫圆的圆心最小间距。**必须给小**：同心圆之间只差几个像素，
-        #: 给大了每个靶标只会返回一道圆，后面的「至少 3 道」判据就全废。
-        self.min_dist_frac = min_dist_frac
-        #: 两圆心距离小于「较大半径 × merge_frac」就归成同一组
-        self.merge_frac = merge_frac
-        #: 一组里至少几道同心圆才算真靶标
-        self.min_circles = min_circles
-        #: 圆心附近（0.45r）的平均灰度下限：真靶标是白纸，黑叉子/深色线缆过不了
-        self.min_inner = min_inner
-        #: 一帧里至少要有几个候选靶标才认。C 区本来就是三个一排，少于两个
-        #: 的孤立检测基本都是干扰（实测叉子的圆角、线缆的弯环都能骗过霍夫）。
-        self.min_targets = min_targets
+        #: 检测用的短边像素数。投票开销和"短边立方"成正比，所以固定工作分辨率
+        #: 而不是固定缩放比：1280x720 会缩到约 0.29 倍，763x463 缩到 0.45 倍，
+        #: 两种情况下每帧耗时都在 20ms 左右。
+        self.target_short = int(target_short)
+        self.downscale = None if downscale is None else float(downscale)
+        self.edge_percentile = float(edge_percentile)
+        self.vote_step = max(1, int(vote_step))
+        self.peak_ratio = float(peak_ratio)
+        self.min_alternations = int(min_alternations)
+        self.min_contrast = float(min_contrast)
+        self.max_candidates = int(max_candidates)
+        #: 每几次调用才真正跑一遍检测。半分辨率下投票约 20~40ms，每帧都跑会把
+        #: 视觉线程拖慢一半；对准用 15Hz 的位置完全够，所以默认隔一次跑一次。
+        self.interval = max(1, int(interval))
+        self._calls = 0
+        self._last: list[Ring] = []
+        self.max_radius_frac = float(max_radius_frac)
 
+    # ---------------------------------------------------------------- 检测
     def detect(self, frame_bgr: np.ndarray) -> list[Ring]:
-        """返回画面里的放置点，按从左到右排序并贴上编号。"""
+        """返回画面里的靶标，按从左到右排序并贴上编号。"""
         if frame_bgr is None:
             return []
-        h, w = frame_bgr.shape[:2]
-        if self.downscale != 1.0:
-            small = cv2.resize(frame_bgr, None, fx=self.downscale, fy=self.downscale)
-        else:
-            small = frame_bgr
-        sh, sw = small.shape[:2]
-
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        gray = cv2.medianBlur(gray, 5)
-
-        min_r = max(4, int(sh * self.min_radius_frac))
-        max_r = max(min_r + 4, int(sh * self.max_radius_frac))
-
-        circles = cv2.HoughCircles(
-            gray,
-            cv2.HOUGH_GRADIENT,
-            dp=self.dp,
-            minDist=max(3, int(sh * self.min_dist_frac)),
-            param1=self.param1,
-            param2=self.param2,
-            minRadius=min_r,
-            maxRadius=max_r,
-        )
-        if circles is None:
-            return []
-
-        groups: list[dict] = []
-        for cx, cy, r in circles[0]:
-            placed = False
-            for g in groups:
-                limit = max(r, g["r"]) * self.merge_frac
-                if (cx - g["cx"]) ** 2 + (cy - g["cy"]) ** 2 <= limit * limit:
-                    n = g["n"]
-                    g["cx"] = (g["cx"] * n + cx) / (n + 1)
-                    g["cy"] = (g["cy"] * n + cy) / (n + 1)
-                    g["r"] = max(g["r"], r)
-                    g["n"] = n + 1
-                    g["radii"].append(float(r))
-                    placed = True
-                    break
-            if not placed:
-                groups.append(
-                    {
-                        "cx": float(cx),
-                        "cy": float(cy),
-                        "r": float(r),
-                        "n": 1,
-                        "radii": [float(r)],
-                    }
-                )
-
-        targets = []
-        for g in groups:
-            distinct = _count_distinct(g["radii"])
-            if distinct < self.min_circles:
-                continue
-            # 同心圆的半径不会差太多；差距大的说明是把背景里的圆凑到一起了
-            rmin, rmax = min(g["radii"]), max(g["radii"])
-            if rmin > 0 and rmax / rmin > 2.5:
-                continue
-            if not self._looks_printed(gray, g):
-                continue
-            g["distinct"] = distinct
-            g["score"] = float(sum(1 for _ in g["radii"]))
-            targets.append(g)
-
-        targets.sort(key=lambda g: g["cx"])
-        # 孤立的一个「环」基本都是干扰：C 区永远是一排好几个
-        if len(targets) < self.min_targets:
-            return []
-
-        scale = 1.0 / self.downscale
-        rings: list[Ring] = []
-        for i, g in enumerate(targets):
-            number = RING_NUMBERS[i] if i < len(RING_NUMBERS) else i + 1
-            rings.append(
-                Ring(
-                    number=number,
-                    cx=g["cx"] * scale,
-                    cy=g["cy"] * scale,
-                    radius=g["r"] * scale,
-                    circles=int(g["distinct"]),
-                    score=g["score"],
-                )
-            )
+        self._calls += 1
+        if self._calls % self.interval != 0:
+            return self._last
+        rings = self._detect_once(frame_bgr)
+        self._last = rings
         return rings
 
-    def _looks_printed(self, gray, g: dict) -> bool:
-        """中心必须是浅色纸面——用来排除黑色叉子、深色线缆这类干扰。
+    def _detect_once(self, frame_bgr) -> list[Ring]:
+        if self.downscale is not None:
+            ds = self.downscale
+        else:
+            short = min(frame_bgr.shape[:2])
+            ds = max(0.15, min(1.0, self.target_short / float(short)))
+        self._ds = ds
+        small = (frame_bgr if ds >= 0.999
+                 else cv2.resize(frame_bgr, None, fx=ds, fy=ds, interpolation=cv2.INTER_AREA))
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (3, 3), 0)
+        h, w = blur.shape
 
-        真正的放置靶标是白纸上印的黑同心圆，圆心附近是纸（或被物料挡住，
-        那是 B 区的情况，这里只服务 C 区）；叉子的圆角、线缆的弯环虽然能被
-        霍夫凑成同心圆，但圆心落在深色物体上，平均灰度很低。
+        cands = self._vote_centers(blur)
+        if not cands:
+            return []
+
+        scale_back = 1.0 / self._ds
+        found: list[Ring] = []
+        for score, cx, cy in cands[: self.max_candidates]:
+            alternations, contrast, outer = self._profile(gray, cx, cy)
+            if alternations < self.min_alternations or contrast < self.min_contrast:
+                continue
+            found.append((score, cx, cy, outer, alternations))
+
+        found.sort(key=lambda t: t[1])          # 从左到右
+        return [
+            Ring(
+                number=RING_NUMBERS[i] if i < len(RING_NUMBERS) else i + 1,
+                cx=cx * scale_back,
+                cy=cy * scale_back,
+                radius=outer * scale_back,
+                circles=int(alternations),
+                score=float(score),
+            )
+            for i, (score, cx, cy, outer, alternations) in enumerate(found)
+        ]
+
+    # ---------------------------------------------------------------- 内部
+    def _vote_centers(self, blur: np.ndarray):
+        """梯度投票，返回按票数从高到低的候选圆心 [(票数, x, y), ...]。"""
+        gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
+        mag = cv2.magnitude(gx, gy)
+        h, w = blur.shape
+        ys, xs = np.where(mag > np.percentile(mag, self.edge_percentile))
+        if len(xs) < 50:
+            return []
+        safe = np.maximum(mag[ys, xs], 1e-3)
+        ux = gx[ys, xs] / safe
+        uy = gy[ys, xs] / safe
+
+        acc = np.zeros(h * w, np.float32)
+        r_max = int(min(h, w) * self.max_radius_frac)
+        for r in range(4, r_max, self.vote_step):
+            for sign in (1, -1):
+                xi = np.round(xs + sign * r * ux).astype(np.int32)
+                yi = np.round(ys + sign * r * uy).astype(np.int32)
+                ok = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
+                # bincount 比 np.add.at 快一个数量级
+                acc += np.bincount(yi[ok] * w + xi[ok], minlength=h * w)
+        acc = cv2.GaussianBlur(acc.reshape(h, w), (0, 0), 3)
+
+        dil = cv2.dilate(acc, np.ones((17, 17), np.uint8))
+        mask = (acc >= dil - 1e-6) & (acc >= acc.max() * self.peak_ratio)
+        py, px = np.where(mask)
+        cands = sorted(
+            [(float(acc[y, x]), int(x), int(y)) for y, x in zip(py, px)],
+            key=lambda t: -t[0],
+        )
+        return cands
+
+    @staticmethod
+    def _profile(gray: np.ndarray, cx: float, cy: float, r_max: float = 80.0):
+        """沿半径取灰度剖面，返回 (明暗交替次数, 对比度, 外径)。
+
+        一次性把所有采样点铺开算（numpy 向量化），比逐半径循环快一个数量级：
+        这个函数每个候选都要调一次，写成 Python 循环会成为整帧的瓶颈。
         """
-        cx, cy, r = g["cx"], g["cy"], g["r"]
-        h, w = gray.shape[:2]
-        # 整个圆必须落在画面内：贴着画面边缘的「半圆」多半是别的东西的轮廓，
-        # 而且真要对准它也不需要它压在边上。
-        if cx - r < 0 or cy - r < 0 or cx + r >= w or cy + r >= h:
-            return False
-        ir = max(2.0, 0.45 * r)
-        x0, x1 = max(0, int(cx - ir)), min(w, int(cx + ir) + 1)
-        y0, y1 = max(0, int(cy - ir)), min(h, int(cy + ir) + 1)
-        if x1 - x0 < 3 or y1 - y0 < 3:
-            return False
-        yy, xx = np.mgrid[y0:y1, x0:x1]
-        mask = (xx - cx) ** 2 + (yy - cy) ** 2 <= ir * ir
-        if mask.sum() < 8:
-            return False
-        return float(gray[y0:y1, x0:x1][mask].mean()) >= self.min_inner
+        h, w = gray.shape
+        radii = np.arange(4.0, r_max, 1.5)
+        ang = np.linspace(0.0, 2.0 * np.pi, 128, endpoint=False)
+        cos, sin = np.cos(ang), np.sin(ang)
+        xs = np.round(cx + radii[:, None] * cos[None, :]).astype(np.int32)
+        ys = np.round(cy + radii[:, None] * sin[None, :]).astype(np.int32)
+        ok = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+        rows_ok = ok.mean(axis=1) >= 0.6
+        if not rows_ok.any():
+            return 0, 0.0, 0.0
+        bad = np.where(~rows_ok)[0]
+        n = int(bad[0]) if len(bad) else len(radii)
+        if n < 15:
+            return 0, 0.0, 0.0
+        xi = np.clip(xs[:n], 0, w - 1)
+        yi = np.clip(ys[:n], 0, h - 1)
+        vals = np.where(ok[:n], gray[yi, xi], np.nan)
+        prof = np.nanmean(vals, axis=1)
+        rs = radii[:n]
+
+        centered = prof - prof.mean()
+        alternations = int(np.sum(np.diff(np.sign(centered)) != 0))
+        contrast = float(prof.std())
+
+        # 外径 = 环带结束的半径。环带内灰度沿半径剧烈交替（导数大），出了靶标
+        # 就是平坦的地面（导数接近 0）。所以看**平滑后的径向导数**：从外往里
+        # 找第一个"导数还够大"的位置，就是外沿。
+        # 不用"偏离均值"判据：靶标外面的地面本来就和画面均值不一样，会一路
+        # 撑到剖面尽头（实测半径被撑成 174px，真实只有 62px）。
+        if len(prof) >= 5:
+            deriv = np.abs(np.diff(prof))
+            kern = np.ones(3) / 3.0
+            deriv = np.convolve(deriv, kern, mode="same")
+            thr = 0.30 * float(deriv.max())
+            idx = np.where(deriv > thr)[0]
+            outer = float(rs[int(idx[-1]) + 1]) if len(idx) else float(rs[-1])
+        else:
+            outer = float(rs[-1])
+        return alternations, contrast, outer
 
     @staticmethod
     def find(rings: list[Ring], number: int) -> Ring | None:
@@ -221,18 +242,6 @@ class RingDetector:
             if ring.number == number:
                 return ring
         return None
-
-
-def _count_distinct(radii: list[float], tol: float = 0.2) -> int:
-    """把一堆半径按接近程度去重，返回大致有几道不同的同心圆。"""
-    distinct: list[float] = []
-    for r in sorted(radii):
-        for d in distinct:
-            if abs(r - d) <= d * tol:
-                break
-        else:
-            distinct.append(r)
-    return len(distinct)
 
 
 def draw(frame_bgr: np.ndarray, rings: list[Ring]) -> np.ndarray:
@@ -243,7 +252,9 @@ def draw(frame_bgr: np.ndarray, rings: list[Ring]) -> np.ndarray:
     for ring in rings:
         center = (int(ring.cx), int(ring.cy))
         cv2.circle(out, center, int(ring.radius), (255, 128, 0), 2)
-        cv2.circle(out, center, 3, (0, 0, 255), -1)
+        # 中心点画大一点、橙色实心：小尺寸下红点太小，根本看不出圆心在哪
+        r_dot = max(5, int(ring.radius * 0.14))
+        cv2.circle(out, center, r_dot, (0, 165, 255), -1, cv2.LINE_AA)
         cv2.putText(
             out,
             f"#{ring.number} off={ring.offset(w):+.2f} n={ring.circles}",

@@ -547,6 +547,7 @@ def arc_back(deg: float, sign: float = 1.0, v: float = -0.16, w: float = 0.9,
 def arc_back_until_line(min_deg: float = 90.0, max_deg: float = 100.0, sign: float = 1.0,
                         v: float = -0.16, w: float = 0.9,
                         timeout: float | None = None, handover: bool = True,
+                        bits: tuple[int, ...] = LINE_BITS,
                         need_all: bool = False) -> float:
     """回正圆弧 + 一看到线就收手：转够 ``min_deg`` 度后，巡线模块报「看到黑线」
     就立刻停，然后把控制权交给循迹模块。
@@ -565,8 +566,9 @@ def arc_back_until_line(min_deg: float = 90.0, max_deg: float = 100.0, sign: flo
     v, w     : 回正时的前进速度（负数=倒车）和角速度。
     timeout  : 兜底秒数，编码器没反馈时别死等。
     handover : 停手后是否直接 ``track()`` 把控制权交给循迹模块（默认是）。
-    need_all : 多个通道时的「都要压线」开关（默认只认一路，用不到）。
-
+    bits     : 认哪几路红外，默认 ``LINE_BITS``＝只有正中那一路 (2,)。想更早
+               收手可以传中间三路 ``(1, 2, 3)``。
+    need_all : True = ``bits`` 里几路**都**要压线；默认任一路压线就算。
     返回
     ----
     实际回正的角度（度，正数）。
@@ -579,12 +581,20 @@ def arc_back_until_line(min_deg: float = 90.0, max_deg: float = 100.0, sign: flo
     t0 = time.monotonic()
     limit = float(timeout if timeout is not None else 8.0)
     got = 0.0
+    tick = 0
     while True:
         alive()
+        tick += 1
         got = abs(turned_deg(enc0))
-        if got >= min_deg and on_line(need_all=need_all):
+        mask = ir()
+        # 每半秒把"转了多少度 / 红外位图"打到状态栏：卡住时能一眼分清
+        # 是「角度不涨」（编码器/遥测没回来）还是「红外一直 0」（找不到线）。
+        if tick % 25 == 0:
+            note(f"回正 {got:.0f}/{min_deg:.0f}°  红外 {mask:05b}")
+        if got >= min_deg and on_line(bits=bits, need_all=need_all):
             break
         if got >= max_deg or time.monotonic() - t0 > limit:
+            note(f"回正到 {got:.0f}°（上限 {max_deg:.0f}°）红外 {mask:05b}")
             break
         _c().go(v, -sign * w)
         time.sleep(0.02)
@@ -913,7 +923,7 @@ def _mean_skew(feats) -> tuple[float, float]:
 
 def align_three(kind: str = "material", colors=None, numbers=None,
                 near: float | None = None, near_mm: float | None = None,
-                target: float = 0.0, visible_all: bool = False,
+                target: float = 0.0, visible_all: bool = True,
                 speed: float = 0.12, center_tol: float = 0.03, timeout: float = 25.0,
                 k_mean: float = 0.5, k_skew: float = 1.0) -> AlignResult:
     """**三个特征一起对准**：B 区三个物料 ↔ 叉子三个凹槽，C 区三个环 ↔ 三个内圈。

@@ -55,6 +55,10 @@ _active = {"cid": "", "t": 0.0}
 #: 另一页要接管，必须等当前页静默这么久（秒）
 TAKEOVER_S = 0.5
 
+#: 网页画面上要不要画检测到的圆环。默认画——但只画半径最大的三个（控制器实际
+#: 用的就是那三个），其余候选不画，免得满屏重叠的蓝圈。--no-ring-overlay 可关。
+DRAW_RING_OVERLAY = True
+
 #: 二维码每隔几帧找一次。QRCodeDetector 一次二三十毫秒，每帧都找会把
 #: 视觉线程的节奏拖垮；而且只在启动区需要，拿到一次就不再找了。
 QR_EVERY = 5
@@ -169,7 +173,13 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
             if qr_reader is not None and not qr_text and frame_no % QR_EVERY == 0:
                 qr_text = qr_reader.read(frame) or ""
             # 画好再存：网页上看到的就是「检测结果」，不用再猜它认到了什么
-            annotated = draw_tags(draw_rings(draw_blocks(frame, blocks), rings), tags)
+            # 只画控制器真正会用的那三个环（半径最大的三个，和 align_three 取法一致）。
+            # 霍夫会把每个靶标的每一道印环都当成独立靶标，全画出来就是一堆重叠
+            # 的蓝圈，看不出哪个是实际用的。
+            shown_rings = ([] if not DRAW_RING_OVERLAY
+                           else sorted(rings, key=lambda r: r.radius, reverse=True)[:3])
+            annotated = draw_tags(
+                draw_rings(draw_blocks(frame, blocks), shown_rings), tags)
             annotated = _overlay(annotated, det)
             with _vision_lock:
                 _vision.update(
@@ -786,6 +796,12 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:26px;heigh
 input[type=range]::-moz-range-track{height:8px;border-radius:999px;background:#39434d}
 input[type=range]::-moz-range-thumb{width:24px;height:24px;border-radius:50%;
   background:var(--accent);border:2px solid #0b1520}
+details.card > summary{cursor:pointer;font-size:12px;font-weight:650;color:var(--muted);
+                       list-style:none;margin:0}
+details.card > summary::-webkit-details-marker{display:none}
+details.card > summary::before{content:"▸ "}
+details.card[open] > summary::before{content:"▾ "}
+details.card[open] > summary{margin-bottom:10px}
 details.mini{margin-top:10px}
 details.mini summary{cursor:pointer;font-size:12px;color:var(--muted);
   list-style:none;padding:4px 0}
@@ -801,6 +817,11 @@ input[type=number]{width:78px;background:#0f1418;color:var(--text);
 .sectitle{font-size:12px;font-weight:650;color:var(--muted);letter-spacing:.8px;
   text-transform:uppercase}
 #hint-lift{margin-top:6px}
+  #chartcard canvas { width: 100%; height: 200px; display: block; background: #0d0d0d;
+                     border: 1px solid var(--line); border-radius: 8px; }
+  #chartkeys label { display: flex; align-items: center; gap: 4px; }
+  #lfcard canvas { width: 100%; height: 150px; display: block; background: #0d0d0d;
+                   border: 1px solid var(--line); border-radius: 8px; }
 </style></head>
 <body>
 
@@ -821,6 +842,11 @@ input[type=number]{width:78px;background:#0f1418;color:var(--text);
       <div class="row" style="margin-top:10px">
         <button id="rec">● 录制</button>
         <span class="muted" id="recmsg">录到「下载」文件夹</span>
+      </div>
+      <div class="row">
+        <label class="muted" style="display:flex;align-items:center;gap:4px">
+          <input type="checkbox" id="ringov" checked> 画环（只画实际用的三个）
+        </label>
       </div>
       <div class="row">
         <span class="muted" id="imuLine">IMU —</span>
@@ -854,8 +880,8 @@ input[type=number]{width:78px;background:#0f1418;color:var(--text);
   </div>
 
   <div class="col">
-    <section class="card">
-      <h2>控制 / 升降</h2>
+    <details class="card" id="drivecard" open>
+      <summary>控制 / 升降</summary>
       <div id="drive-pad"><div id="pad"><div id="knob"></div></div></div>
       <div id="sliders">
         <div class="srow">
@@ -905,8 +931,26 @@ input[type=number]{width:78px;background:#0f1418;color:var(--text);
         <span class="muted">按住才转，松手自停</span>
       </div>
       <div class="muted" id="liftmsg" style="margin-top:6px"></div>
+    </details>
+
+    <section class="card" id="chartcard">
+      <h2>实时曲线</h2>
+      <canvas id="chart"></canvas>
+      <div class="row wrap" id="chartkeys">
+        <label class="muted"><input type="checkbox" data-series="line" checked> 视觉线</label>
+        <label class="muted"><input type="checkbox" data-series="vl" checked> 轮速 L</label>
+        <label class="muted"><input type="checkbox" data-series="vr" checked> 轮速 R</label>
+        <label class="muted"><input type="checkbox" data-series="dist"> 距离</label>
+        <label class="muted"><input type="checkbox" data-series="lift"> 升降</label>
+      </div>
+      <div class="muted" id="chartinfo">最近约 55 秒（300ms 一点，指数平滑）</div>
     </section>
 
+    <section class="card" id="lfcard">
+      <h2>循迹模块 <span class="muted" id="lfinfo">—</span></h2>
+      <canvas id="lfchart"></canvas>
+      <div class="muted" id="lfbottom">五路红外（上=1号最左，下=5号最右），曲线在上方=压到黑线</div>
+    </section>
 
   </div>
 </main>
@@ -1043,6 +1087,187 @@ $('lapply').onclick = () => {
   $('lmsg').textContent = `已应用 ${MAXV.toFixed(2)} m/s / ${MAXW.toFixed(2)} rad/s（服务端还会再限一次）`;
 };
 
+
+
+/* ---------------- 实时曲线 ---------------- */
+const CHART = {
+  N: 180,                       // 采样点数：250ms 一个 → 45 秒
+  alpha: 0.25,                  // 指数平滑系数，越小越平滑
+  series: {
+    line: { name: '视觉线', color: '#4fc3f7', get: s => s.vision && s.vision.line },
+    vl:   { name: '轮速L', color: '#8fd18f', get: s => s.v_l },
+    vr:   { name: '轮速R', color: '#e0a030', get: s => s.v_r },
+    dist: { name: '距离',  color: '#c792ea', get: s => s.vision && s.vision.dist },
+    lift: { name: '升降',  color: '#ff8a65', get: s => s.lift && s.lift.pos },
+  },
+  data: {}, enabled: {},
+};
+for (const k in CHART.series) { CHART.data[k] = []; CHART.enabled[k] = false; }
+document.querySelectorAll('[data-series]').forEach(cb => {
+  const k = cb.dataset.series;
+  CHART.enabled[k] = cb.checked;
+  cb.onchange = () => { CHART.enabled[k] = cb.checked; drawChart(); };
+});
+
+const chartCv = $('chart'), chartCtx = chartCv.getContext('2d');
+
+function pushSample(s) {
+  for (const k in CHART.series) {
+    const raw = CHART.series[k].get(s);
+    const v = (typeof raw === 'number' && isFinite(raw)) ? raw : null;
+    const arr = CHART.data[k];
+    arr.push(v);
+    if (arr.length > CHART.N) arr.shift();
+  }
+  drawChart();
+}
+
+function drawChart() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = chartCv.clientWidth || 320;
+  const h = chartCv.clientHeight || 200;
+  if (chartCv.width !== Math.round(w * dpr) || chartCv.height !== Math.round(h * dpr)) {
+    chartCv.width = Math.round(w * dpr);
+    chartCv.height = Math.round(h * dpr);
+  }
+  const g = chartCtx;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  // 网格
+  g.strokeStyle = 'rgba(255,255,255,0.07)';
+  g.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = (h - 1) * i / 4;
+    g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke();
+  }
+
+  const keys = Object.keys(CHART.series).filter(k => CHART.enabled[k]);
+  if (!keys.length) {
+    g.fillStyle = '#777'; g.font = '12px system-ui';
+    g.fillText('勾选上面的曲线', 10, 18);
+    return;
+  }
+
+  let labelY = 16;
+  for (const k of keys) {
+    const meta = CHART.series[k];
+    const arr = CHART.data[k];
+    const vals = arr.filter(v => v !== null);
+    if (vals.length < 2) continue;
+
+    let lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+    if (hi - lo < 1e-6) { hi = lo + 1; }
+    const pad = 8;
+    const X = i => (i / (CHART.N - 1)) * w;
+    const Y = v => h - pad - ((v - lo) / (hi - lo)) * (h - 2 * pad);
+
+    // 指数平滑 + 二次贝塞尔连线（折线看起来不像锯齿）
+    let ema = null, prev = null, started = false;
+    g.strokeStyle = meta.color; g.lineWidth = 1.8; g.lineJoin = 'round';
+    g.beginPath();
+    for (let i = 0; i < arr.length; i++) {
+      const raw = arr[i];
+      if (raw === null) { ema = null; started = false; prev = null; continue; }
+      ema = (ema === null) ? raw : ema + CHART.alpha * (raw - ema);
+      const x = X(i), y = Y(ema);
+      if (!started) { g.moveTo(x, y); started = true; }
+      else {
+        const mx = (prev.x + x) / 2, my = (prev.y + y) / 2;
+        g.quadraticCurveTo(prev.x, prev.y, mx, my);
+      }
+      prev = { x: x, y: y };
+    }
+    if (prev) g.lineTo(prev.x, prev.y);
+    g.stroke();
+
+    // 数值标签：当前值 + 窗口范围
+    const cur = vals[vals.length - 1];
+    g.fillStyle = meta.color; g.font = '12px system-ui';
+    g.fillText(meta.name + ' ' + cur.toFixed(1) + '  [' + lo.toFixed(0) + '~' + hi.toFixed(0) + ']', 8, labelY);
+    labelY += 15;
+  }
+}
+window.addEventListener('resize', drawChart);
+
+
+/* ---------------- 循迹模块 60Hz 曲线 ---------------- */
+const LF = {
+  N: 300,                       // 300 点 @60Hz ≈ 5 秒
+  mask: [],
+  ok: false,
+  last: { mask: 0, state: -1, err: 0, t: 0 },
+};
+const lfCv = $('lfchart'), lfCtx = lfCv.getContext('2d');
+const LF_COLORS = ['#4fc3f7', '#8fd18f', '#e0a030', '#c792ea', '#ff8a65'];
+
+async function lfTick() {
+  try {
+    const d = await (await fetch('/lf')).json();
+    LF.last = d;
+    LF.mask.push(d.mask & 0x1f);
+    if (LF.mask.length > LF.N) LF.mask.shift();
+    LF.ok = true;
+    const bits = [0, 1, 2, 3, 4].map(i => ((d.mask >> i) & 1) ? '●' : '○').join('');
+    $('lfinfo').textContent = `线 ${bits}  状态 ${d.state}  err ${d.err.toFixed(2)}`;
+  } catch (e) {
+    LF.ok = false;
+  }
+  drawLF();
+}
+setInterval(lfTick, 16);        // 1000/60 ≈ 16.7ms
+
+function drawLF() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = lfCv.clientWidth || 320;
+  const h = lfCv.clientHeight || 150;
+  if (lfCv.width !== Math.round(w * dpr) || lfCv.height !== Math.round(h * dpr)) {
+    lfCv.width = Math.round(w * dpr);
+    lfCv.height = Math.round(h * dpr);
+  }
+  const g = lfCtx;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  const rows = 5, band = h / rows;
+  g.font = '10px system-ui';
+  g.textBaseline = 'middle';
+  for (let i = 0; i < rows; i++) {
+    const y0 = band * i;
+    g.strokeStyle = 'rgba(255,255,255,0.06)';
+    g.beginPath(); g.moveTo(0, y0); g.lineTo(w, y0); g.stroke();
+    g.fillStyle = '#666';
+    g.fillText(String(i + 1), 2, y0 + band / 2);
+  }
+
+  const n = LF.mask.length;
+  if (n < 2) {
+    g.fillStyle = '#777';
+    g.fillText(LF.ok ? '等待数据…' : '无一 /lf 数据', 20, h / 2);
+    return;
+  }
+
+  const x0 = 16, span = Math.max(1, w - x0 - 2);
+  const X = i => x0 + (i / (LF.N - 1)) * span;
+  for (let ch = 0; ch < rows; ch++) {
+    const cy = band * ch + band / 2;
+    const amp = Math.min(13, band * 0.30);
+    g.strokeStyle = LF_COLORS[ch];
+    g.lineWidth = 1.6;
+    g.beginPath();
+    let prevY = null;
+    for (let i = 0; i < n; i++) {
+      const bit = (LF.mask[i] >> ch) & 1;
+      const y = bit ? cy - amp : cy + amp;
+      const x = X(i);
+      if (prevY === null) g.moveTo(x, y);
+      else { g.lineTo(x, prevY); g.lineTo(x, y); }   // 阶梯线
+      prevY = y;
+    }
+    g.stroke();
+  }
+}
+
 /* ---------------- 状态轮询 ---------------- */
 const MODE_CN = { 0: '空闲', 1: '循迹', 2: '手动', 3: '急停' };
 
@@ -1053,6 +1278,7 @@ async function pollState() {
     $('link').className = 'pill ' + (s.online ? 'ok' : 'bad');
     $('mode').textContent = '模式 ' + (MODE_CN[s.mode] || s.mode);
     $('mode').className = 'pill ' + (s.mode === 3 ? 'bad' : '');
+    pushSample(s);
     showVision(s.vision);
     showImu(s.imu);
     showMission(s.mission);
@@ -1062,7 +1288,7 @@ async function pollState() {
     $('link').className = 'pill bad';
   }
 }
-setInterval(pollState, 300);
+setInterval(pollState, 60);
 pollState();
 
 function showVision(x) {
@@ -1165,6 +1391,15 @@ bindHold($('ldn'), -1);
 
 /* ---------------- 录制（浏览器端，只有画面） ---------------- */
 const recBtn = $('rec'), recMsg = $('recmsg');
+
+// 画环开关：只影响网页叠加，不影响检测和对准（服务端一个全局量）
+const ringov = $('ringov');
+if (ringov) {
+  ringov.onchange = async () => {
+    try { await fetch('/overlay?rings=' + (ringov.checked ? 1 : 0), {method: 'POST'}); }
+    catch (e) {}
+  };
+}
 let recActive = null, recChunks = [], recStartT = 0, recTimerId = 0, recRafId = 0;
 
 function recPickType() {
@@ -1587,6 +1822,16 @@ class Handler(BaseHTTPRequestHandler):
                 .replace("__LIFTMAX__", str(self.lift_max) if self.lift_max else "")
             )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        elif self.path.split("?")[0] == "/lf":
+            # 循迹模块的轻量快照：页面按 60Hz 轮询，所以只回五个字段
+            st = self.mcu.state if self.mcu else None
+            body = {
+                "mask": int(st.line_mask) if st else 0,
+                "state": int(st.lf_state) if st else -1,
+                "err": round(float(st.lf_error), 2) if st else 0.0,
+                "t": int(st.tick_ms) if st else 0,
+            }
+            self._send(200, json.dumps(body).encode(), "application/json")
         elif self.path == "/state":
             st = self.mcu.state if self.mcu else None
             data = {
@@ -1709,6 +1954,17 @@ class Handler(BaseHTTPRequestHandler):
             if self.mcu:
                 self.mcu.estop()
             self._send(200, b'{"ok":true}')
+            return
+
+        if u.path == "/overlay":
+            # 网页上的「画环」勾选框：只影响叠加，不影响检测和对准
+            global DRAW_RING_OVERLAY
+            DRAW_RING_OVERLAY = q.get("rings", ["1"])[0] != "0"
+            self._send(
+                200,
+                json.dumps({"ok": True, "rings": DRAW_RING_OVERLAY}).encode(),
+                "application/json",
+            )
             return
 
         if u.path == "/limits":
@@ -2003,11 +2259,20 @@ def main() -> int:
         help="关闭去畸变（调试用：想看到原始画面时）",
     )
     ap.add_argument(
+        "--no-ring-overlay",
+        dest="ring_overlay",
+        action="store_false",
+        help="网页画面上不画圆环（默认只画控制器会用到的三个）",
+    )
+    ap.add_argument(
         "--cam-size",
         default="1280x720",
         help="相机分辨率 WxH，要和标定一致（默认 1280x720；设备不支持时会退回它自己的默认）",
     )
     args = ap.parse_args()
+
+    global DRAW_RING_OVERLAY
+    DRAW_RING_OVERLAY = args.ring_overlay
 
     try:
         cam_w, cam_h = (int(v) for v in args.cam_size.lower().replace("*", "x").split("x"))

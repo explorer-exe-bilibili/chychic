@@ -122,8 +122,8 @@ def start_a() -> None:
     note(f"A 区：推 yellow")
     got= push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
     note(f"A 区：回正（推了 {got:.0f}°）")
-    back = arc_back_until_line(min_deg=75.0, max_deg=max(115.0, got),
-                               sign=sign, v=-0.10, w=0.4)
+    back = arc_back_until_line(min_deg=55.0, max_deg=max(90.0, got),
+                               sign=sign, v=-0.10, w=0.4,bits=(1,2,3))
     note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
     wait(0.8)                #     # 让循迹模块把车拉回线中央
     note(f"A 区：推完黄色，寻找红色方块")
@@ -137,9 +137,11 @@ def start_a() -> None:
     note(f"A 区：推 red")
     got= push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
     note(f"A 区：回正（推了 {got:.0f}°）")
-    back = arc_back_until_line(min_deg=75.0, max_deg=max(115.0, got),
-                               sign=sign, v=-0.10, w=0.4)
+    back = arc_back_until_line(min_deg=55.0, max_deg=max(90.0, got),
+                               sign=sign, v=-0.10, w=0.4,bits=(1,2,3))
     note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
+
+    track()                      # 交给下位机循迹，先沿黑线开
     wait(0.8)                # 让循迹模块把车拉回线中央
 
     stop()
@@ -252,12 +254,13 @@ def start_c() -> None:
     note("开始C区任务")
     while len(rings()) < 2:          # 沿黑线开到看见环
         alive(); track(speed_mm_s=5); wait(0.05)
-    align_ring(number=1, near_mm=250)
+    d=rings()[1]["dist"]+250
     note("C 区：看到环，前进后左转 90°")
-    go_mm(250, v=0.05)               # 前进一点，避免对准时撞到环
-    turn_left(90)                    # 正对三个环
+    go_mm(d, v=0.05)               # 前进一点，避免对准时撞到环
+    turn_left(85)                    # 正对三个环
     go_mm(-200,v=0.05)
-    res = align_three("ring", near_mm=250)   # 三个环一起对（不是只对中间）
+    note("C 区：对准环")
+    res = align_three("ring", near_mm=100,k_skew=0.7)   # 三个环一起对（不是只对中间）
     if not res:                      # close_misaligned / lost / timeout
         note(f"C 区：没对上：{res.reason}"); return
     note("C 区：对上了，降到低位")
