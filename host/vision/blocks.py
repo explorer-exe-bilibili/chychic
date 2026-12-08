@@ -85,6 +85,21 @@ class BlockDetector:
     min_area_frac 用画面面积的比例而不是绝对像素，换分辨率不用重调。
     fill 过滤掉细长的干扰（比如黄色横幅、红色队服）：实心方块的 fill
     一般在 0.6 以上，细长条的 fill 很低。
+
+    roi_top 为什么要小（默认 0.05，别调大）
+        它把画面顶部这一段掩膜清零，用来过滤挂在高处的横幅/队服。但这台车
+        的相机装得低、俯角大：物料摆在 400mm 左右时，底边已经跑到画面第
+        168 行（1280x720 的 23%），整个物料都在画面上部。
+
+        按 250mm 处底边 299px 实测反推的几何（俯角约 27.6°）：
+
+            距离     底边行号   roi_top=0.25 切完剩的高度   结果
+            250mm    300px     120px                     认得到
+            350mm    201px      21px                     面积/长宽比都不够，丢掉
+            400mm    168px       0px                     完全看不见
+
+        也就是说 0.25 会让 B 区 400mm 的物料直接消失。0.05（裁到 36 行）
+        之后 400mm 处还剩 130px 高，正常检出。
     """
 
     def __init__(
@@ -92,7 +107,7 @@ class BlockDetector:
         min_area_frac: float = 0.0015,
         min_fill: float = 0.45,
         max_aspect: float = 3.0,
-        roi_top: float = 0.25,
+        roi_top: float = 0.05,
         open_ksize: int = 3,
         close_ksize: int = 5,
         colors: tuple[str, ...] | None = None,

@@ -33,6 +33,8 @@ CMD_LIFT_JOG = 0x19       # <int16 pwm_permille>，手动点动，300ms 不重�
 FB_STATE = 0x80
 FB_ACK = 0x81
 FB_LIFT_STATE = 0x82
+#: 桥自己产生的 IMU 遥测（手机陀螺仪/加速度计，不来自 MCU）
+FB_IMU = 0x83
 
 # --- mode ------------------------------------------------------------------
 # 语义对应 MCU 的 app_line_follow / chassis 接口：
@@ -263,6 +265,39 @@ def parse_lift_state(payload: bytes) -> LiftState | None:
     if len(payload) != _LIFT_STATE_SIZE:
         return None
     return LiftState(*struct.unpack(_LIFT_STATE_FMT, payload))
+
+#: FB_IMU 的 payload：t_ms(u32) + 陀螺 3×f32(rad/s) + 加速度 3×f32(m/s²)
+_IMU_FMT = ">Iffffff"
+_IMU_SIZE = struct.calcsize(_IMU_FMT)
+assert _IMU_SIZE == 28, _IMU_SIZE
+
+
+@dataclass(frozen=True)
+class ImuState:
+    """手机 IMU 一拍。手机坐标系，单位 rad/s 和 m/s²。"""
+
+    tick_ms: int
+    gx: float
+    gy: float
+    gz: float
+    ax: float
+    ay: float
+    az: float
+
+
+def parse_imu(payload: bytes) -> ImuState | None:
+    """解析 FB_IMU。长度不对返回 None。"""
+    if len(payload) != _IMU_SIZE:
+        return None
+    return ImuState(*struct.unpack(_IMU_FMT, payload))
+
+
+def encode_imu(tick_ms: int, gx: float, gy: float, gz: float,
+               ax: float, ay: float, az: float, seq: int = 0) -> bytes:
+    """组一帧 FB_IMU（测试/回放用；真数据由手机 App 产生）。"""
+    return encode(FB_IMU, struct.pack(_IMU_FMT, tick_ms & 0xFFFFFFFF,
+                                      gx, gy, gz, ax, ay, az), seq)
+
 
 
 @dataclass(frozen=True)

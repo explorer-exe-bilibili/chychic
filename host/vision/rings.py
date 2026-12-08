@@ -18,10 +18,19 @@
 为什么半径用画面高度比例
     摄像头一换、装高一点低一点，靶标在画面里的像素大小就变了。
     写死像素范围换个机位就废，用比例省事。
+
+干扰长什么样（2026-12 实测）
+    光靠「几道同心圆」会把**黑色线缆的弯环**和**叉子的圆角**当成靶标：
+    实测一张 C 区画面里霍夫同时报了两个假环（线缆一个、叉子一个）。所以
+    加了三道闸：整圆必须在画面内、圆心附近必须是浅色纸面（排除黑叉子和
+    深色线缆）、一帧里至少 ``min_targets`` 个候选（C 区本来就是三个一排，
+    孤零零的一个基本都是干扰）。真靶标更远、更小的时候如果被误杀，
+    把 ``min_targets`` 调回 1 或者把 ``min_inner`` 调低即可。
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import cv2
@@ -69,6 +78,8 @@ class RingDetector:
         min_dist_frac: float = 0.008,
         merge_frac: float = 0.45,
         min_circles: int = 3,
+        min_inner: float = 95.0,
+        min_targets: int = 2,
     ) -> None:
         self.min_radius_frac = min_radius_frac
         self.max_radius_frac = max_radius_frac
@@ -83,6 +94,11 @@ class RingDetector:
         self.merge_frac = merge_frac
         #: 一组里至少几道同心圆才算真靶标
         self.min_circles = min_circles
+        #: 圆心附近（0.45r）的平均灰度下限：真靶标是白纸，黑叉子/深色线缆过不了
+        self.min_inner = min_inner
+        #: 一帧里至少要有几个候选靶标才认。C 区本来就是三个一排，少于两个
+        #: 的孤立检测基本都是干扰（实测叉子的圆角、线缆的弯环都能骗过霍夫）。
+        self.min_targets = min_targets
 
     def detect(self, frame_bgr: np.ndarray) -> list[Ring]:
         """返回画面里的放置点，按从左到右排序并贴上编号。"""
@@ -148,11 +164,16 @@ class RingDetector:
             rmin, rmax = min(g["radii"]), max(g["radii"])
             if rmin > 0 and rmax / rmin > 2.5:
                 continue
+            if not self._looks_printed(gray, g):
+                continue
             g["distinct"] = distinct
             g["score"] = float(sum(1 for _ in g["radii"]))
             targets.append(g)
 
         targets.sort(key=lambda g: g["cx"])
+        # 孤立的一个「环」基本都是干扰：C 区永远是一排好几个
+        if len(targets) < self.min_targets:
+            return []
 
         scale = 1.0 / self.downscale
         rings: list[Ring] = []
@@ -169,6 +190,30 @@ class RingDetector:
                 )
             )
         return rings
+
+    def _looks_printed(self, gray, g: dict) -> bool:
+        """中心必须是浅色纸面——用来排除黑色叉子、深色线缆这类干扰。
+
+        真正的放置靶标是白纸上印的黑同心圆，圆心附近是纸（或被物料挡住，
+        那是 B 区的情况，这里只服务 C 区）；叉子的圆角、线缆的弯环虽然能被
+        霍夫凑成同心圆，但圆心落在深色物体上，平均灰度很低。
+        """
+        cx, cy, r = g["cx"], g["cy"], g["r"]
+        h, w = gray.shape[:2]
+        # 整个圆必须落在画面内：贴着画面边缘的「半圆」多半是别的东西的轮廓，
+        # 而且真要对准它也不需要它压在边上。
+        if cx - r < 0 or cy - r < 0 or cx + r >= w or cy + r >= h:
+            return False
+        ir = max(2.0, 0.45 * r)
+        x0, x1 = max(0, int(cx - ir)), min(w, int(cx + ir) + 1)
+        y0, y1 = max(0, int(cy - ir)), min(h, int(cy + ir) + 1)
+        if x1 - x0 < 3 or y1 - y0 < 3:
+            return False
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        mask = (xx - cx) ** 2 + (yy - cy) ** 2 <= ir * ir
+        if mask.sum() < 8:
+            return False
+        return float(gray[y0:y1, x0:x1][mask].mean()) >= self.min_inner
 
     @staticmethod
     def find(rings: list[Ring], number: int) -> Ring | None:

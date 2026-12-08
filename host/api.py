@@ -159,6 +159,215 @@ def follow_for(sec: float, speed_mm_s: float | None = None) -> None:
     stop()
 
 
+def follow_vision(mm: float, target_offset: float = -0.15, v: float = 0.08,
+                  k: float = 0.9, w_max: float = 0.6, conf_min: float = 0.30,
+                  handover: bool = True, timeout: float | None = None) -> float:
+    """用**相机看到的那条线**走一段距离，而不是交给下位机循迹模块。
+
+    为什么需要这个：C 区放完物料往回走时，赛道线和放置区离得太近——循迹
+    模块一接管就贴着线走，叉子会把刚放好的物料推倒。这段路先用视觉把线
+    保持在画面**偏左**的位置（``target_offset`` 为负），走 10~15cm 离开放置
+    区，再 ``track()`` 交回循迹模块就安全了。
+
+    和 ``track()`` 的区别：``track`` 是下位机五路红外，贴线走、不太管横向；
+    这里是上位机拿相机那条线的偏移做闭环，可以故意**不走在正中**。
+
+    参数
+    ----
+    mm            : 走多远（毫米）。正数前进、负数后退。
+    target_offset : 想让线停在画面横向的哪个位置：-1 最左、0 正中、+1 最右。
+                    负值 = 线偏左 = 车偏在线右侧，离左侧放置区更远。
+    v             : 速度（m/s，给正数，方向由 mm 的正负决定）
+    k, w_max      : 偏移 → 角速度的增益和限幅
+    conf_min      : 线的置信度低于这个就当没看到，保持上一拍的转向（别乱打）
+    handover      : 走完是否 ``track()`` 交回下位机循迹模块（默认是）
+
+    返回
+    ----
+    实际走的距离（毫米，带符号）。
+    """
+    if abs(mm) < 1.0:
+        return 0.0
+    sign = 1.0 if mm > 0 else -1.0
+    target = abs(float(mm))
+    speed = max(0.02, abs(float(v)))
+    limit = (timeout if timeout is not None
+             else target / 1000.0 / speed * 2.5 + 2.0)
+
+    t0 = time.monotonic()
+    enc0 = enc()
+    last_w = 0.0
+    travelled = 0.0
+    while True:
+        alive()
+        travelled = moved_mm(enc0) * sign
+        if travelled >= target:
+            break
+        if time.monotonic() - t0 > limit:
+            note(f"视觉循迹超时：{travelled:.0f}/{target:.0f}mm")
+            break
+        off, conf = line()
+        if off is not None and conf >= conf_min:
+            # 线比目标位置偏右 → 需要右转把它拉左（_steer 里已经带了负号）
+            last_w = _steer(float(off) - target_offset, k, w_max)
+        _c().go(sign * speed, last_w)
+        time.sleep(0.02)
+
+    _c().go(0.0, 0.0)
+    if handover:
+        track()
+    return moved_mm(enc0)
+
+
+# ---- 直线走距离（编码器闭环）-----------------------------------------
+
+#: 一个编码器计数对应多少毫米（左右轮平均的位移）
+def _mm_per_tick() -> float:
+    from params import TICKS_PER_METER
+
+    return 1000.0 / max(1e-6, TICKS_PER_METER)
+
+
+def moved_mm(enc0: tuple[int, int] | None = None) -> float:
+    """相对 ``enc0`` 走了多少毫米（前进为正，后退为负）。
+
+    enc0 不给自己取当前值为起点。左右轮取平均，转弯时这个值只是近似
+    （外侧轮走得多），所以转弯请用 ``turn_left`` / ``turned_deg``。
+    """
+    e = enc()
+    l0, r0 = enc0 if enc0 is not None else e
+    ticks = ((e[0] - l0) + (e[1] - r0)) / 2.0
+    return ticks * _mm_per_tick()
+
+
+def go_mm(mm: float, v: float = 0.15, w: float = 0.0,
+          tol_mm: float = 6.0, timeout: float | None = None) -> float:
+    """**按编码器走指定距离**（毫米）：``mm > 0`` 前进，``mm < 0`` 后退。
+
+    和 ``go(v)`` 的区别：``go`` 只是设一个持续的速度，走多久靠你自己
+    ``wait`` 掐时间（速度/电量/地面一变就走偏）；这个是编码器闭环，
+    到点自己停，和 ``turn_left`` 一样靠谱。
+
+    参数
+    ----
+    mm      : 距离（毫米）。正数前进、负数后退——**后退就是走负数**，
+              也可以继续用 ``go(-0.10, 0)`` 那种负速度的写法。
+    v       : 速度（m/s，给正数就行，方向由 mm 决定）
+    w       : 走的时候的角速度，一般留 0
+    tol_mm  : 到位判据（毫米），默认 6mm
+    timeout : 兜底秒数；默认按距离估一个（距离/速度 × 2 + 2s）
+
+    返回
+    ----
+    实际走的距离（毫米，带符号）。
+
+    实现上的两个细节：最后 60mm 会减速到 40%~100%，但**不会低于底盘死区**
+    （0.05 m/s），不然轮子不转、看起来像卡住；中途被叫停会抛 Stopped。
+    """
+    target = abs(float(mm))
+    if target < 1.0:
+        return 0.0
+    sign = 1.0 if mm > 0 else -1.0
+    speed = max(0.02, abs(float(v)))
+
+    if timeout is None:
+        timeout = target / 1000.0 / speed * 2.0 + 2.0
+
+    enc0 = enc()
+    t0 = time.monotonic()
+    travelled = 0.0
+    while True:
+        alive()
+        travelled = moved_mm(enc0) * sign        # 沿目标方向走了多少（正数）
+        remain = target - travelled
+        if remain <= tol_mm:
+            break
+        if time.monotonic() - t0 > timeout:
+            note(f"走距离超时：{travelled:.0f}/{target:.0f}mm")
+            break
+        # 最后一段减速，但留一档不低于死区；快到时最多给 40%
+        factor = max(0.4, min(1.0, remain / 60.0))
+        _c().go(sign * speed * factor, w)
+        time.sleep(0.02)
+
+    _c().go(0.0, 0.0)
+    return moved_mm(enc0)
+
+
+def follow_vision(mm: float | None = None, sec: float | None = None,
+                  v: float = 0.08, target: float = -0.10, k: float = 0.9,
+                  w_max: float = 0.6, conf_min: float = 0.25,
+                  lost_time: float = 0.6, timeout: float | None = None,
+                  then_track: bool = True) -> float:
+    """**用相机看到的线**短距离循迹，走完再交回循迹模块。
+
+    为什么需要这一步：B/C 区放置区那段黑线离托盘太近，下位机循迹会把车
+    压到线正中，铲子就扫到物料。用视觉循迹让车保持「线在画面偏左」的
+    偏置，安全走过 10~15cm，再交回 ``track()``。
+
+    参数
+    ----
+    mm      : 走多远（毫米，编码器闭环）；不给就看 ``sec``
+    sec     : 走多久（秒）
+    v       : 前进速度 m/s
+    target  : 让黑线落在画面的哪个横向位置（-1 最左 … 0 正中 … +1 最右）。
+              B/C 区建议 -0.1~-0.2：线偏左 = 车相对线偏右，铲子离托盘更远。
+    k       : 横向误差 → 角速度的增益
+    conf_min: 相机线置信度低于这个就当没看到
+    lost_time: 连续丢线超过这么久就停车退出
+    then_track: 走完是否直接 ``track()`` 交回循迹模块
+
+    返回
+    ----
+    实际走的距离（毫米，带符号）。丢线/超时提前退出时也返回这个值，
+    剧本里可以拿来判断有没有走够。
+
+    注意：这是**上位机闭环**，50Hz 下发，靠的是相机 + 编码器，不依赖
+    下位机循迹模块的线型；走完调用 ``track()`` 时下位机要重新抓线，
+    所以别在弯道中间切回，直线段再切。
+    """
+    if mm is None and sec is None:
+        raise ValueError("follow_vision 至少给 mm 或 sec")
+    if timeout is None:
+        span = abs(mm) / 1000.0 / max(0.02, v) if mm is not None else float(sec or 0.0)
+        timeout = span * 2.5 + 3.0
+
+    t0 = time.monotonic()
+    enc0 = enc()
+    lost_since: float | None = None
+
+    while True:
+        alive()
+        off, conf = line()
+        if off is None or conf < conf_min:
+            _c().go(0.0, 0.0)           # 丢线先停，等下一帧，别盲开
+            if lost_since is None:
+                lost_since = time.monotonic()
+            elif time.monotonic() - lost_since > lost_time:
+                note("视觉循迹：丢线太久，停车")
+                break
+        else:
+            lost_since = None
+            err = off - target
+            # 偏得多就减速，先回正；偏得少就正常速度
+            speed = v * (1.0 - 0.6 * min(1.0, abs(err) / 0.6))
+            _c().go(max(0.03, speed), max(-w_max, min(w_max, -k * err)))
+
+        if mm is not None and abs(moved_mm(enc0)) >= abs(mm):
+            break
+        if sec is not None and time.monotonic() - t0 >= sec:
+            break
+        if time.monotonic() - t0 > timeout:
+            note(f"视觉循迹超时（走了 {abs(moved_mm(enc0)):.0f}mm）")
+            break
+        time.sleep(0.02)
+
+    _c().go(0.0, 0.0)
+    if then_track:
+        track()
+    return moved_mm(enc0)
+
+
 # ---- 转向（编码器闭环）-----------------------------------------------
 
 
@@ -181,12 +390,100 @@ def turned_deg(enc0: tuple[int, int] | None = None) -> float:
     return (_deg_per_tick()) * ((e[1] - r0) - (e[0] - l0))
 
 
-def _spin(deg: float, w: float, timeout: float, sign: float) -> float:
+# ---- IMU 航向 --------------------------------------------------------
+
+
+def yaw_deg() -> float:
+    """手机陀螺积分出的航向（度，左转为正）。没 IMU 时恒为 0。"""
+    return float(_c().yaw()[0])
+
+
+def yaw_age() -> float:
+    """IMU 数据有多旧（秒）。> 0.3 就别信它了。"""
+    return float(_c().yaw()[1])
+
+
+def yaw_ready(max_age: float = 0.3) -> bool:
+    """IMU 在线且数据够新，可以拿它闭环转向。"""
+    try:
+        return bool(_c().yaw_ready(max_age))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def reset_yaw(deg: float = 0.0) -> None:
+    """把当前航向记作 ``deg``（默认清零）。"""
+    _c().yaw_reset(deg)
+
+
+def _spin_gyro(deg: float, w: float, timeout: float, sign: float) -> float:
+    """陀螺闭环转向：积分到 ``deg`` 度就停。
+
+    和编码器闭环的区别：不依赖 WHEEL_BASE、不怕地面打滑。第一次用会自动
+    判断方向——命令左转后 yaw 反而变小，就翻一次符号。
+    """
+    y0 = yaw_deg()
+    t0 = time.monotonic()
+    flipped = False
+    got = 0.0
+    while True:
+        alive()
+        got = (yaw_deg() - y0) * sign
+        if not flipped and time.monotonic() - t0 > 0.25 and got < -0.5:
+            # 方向反了（手机装反/坐标系不同）：翻符号，重新取基准
+            _c().yaw_flip()
+            y0 = yaw_deg()
+            flipped = True
+            got = 0.0
+            note("IMU 转向方向反了，已自动翻转符号")
+            continue
+        if got >= deg:
+            break
+        if time.monotonic() - t0 > timeout:
+            note(f"陀螺转向超时：{got:.1f}/{deg:.1f}°")
+            break
+        remain = math.radians(max(0.0, deg - got))
+        _c().go(0.0, sign * min(w, max(0.35, remain / 0.25)))
+        time.sleep(0.02)
+    _c().go(0.0, 0.0)
+    return got
+
+
+def turn_sensor() -> str:
+    """这一拍转向会用哪个传感器："gyro" 还是 "encoder"。
+
+    读 ``params.TURN_SENSOR``（auto/gyro/encoder），再结合 IMU 是否新鲜：
+    - auto    : 有新鲜 IMU 用陀螺，否则编码器
+    - gyro    : 想用陀螺，但 IMU 不在线时自动退回编码器并提示
+    - encoder : 强制编码器
+    """
+    try:
+        from params import TURN_SENSOR
+
+        mode = str(TURN_SENSOR).strip().lower()
+    except Exception:  # noqa: BLE001
+        mode = "auto"
+    if mode == "encoder":
+        return "encoder"
+    if yaw_ready():
+        return "gyro"
+    if mode == "gyro":
+        note("IMU 不可用（电脑直连/没转发），这次转向退回编码器")
+    return "encoder"
+
+
+def _spin(deg: float, w: float, timeout: float, sign: float,
+          gyro: bool | None = None) -> float:
     """原地转 ``deg`` 度（sign=+1 左转、-1 右转），返回实际转角。
 
-    快到位时按剩余角度减速，避免冲过头；``timeout`` 是兜底，防编码器没反馈
-    时死等。
+    有手机 IMU 且数据新鲜时走**陀螺闭环**（不怕打滑、不依赖 WHEEL_BASE），
+    否则退回编码器闭环。快到位时都按剩余角度减速。
     """
+    if gyro is None:
+        gyro = turn_sensor() == "gyro"
+    if gyro:
+        return _spin_gyro(deg, w, timeout, sign)
+
     enc0 = enc()
     t0 = time.monotonic()
     got = 0.0
@@ -341,9 +638,10 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
            timeout: float = 20.0, w_gain: float = 1.2, w_max: float = 0.8,
            search_w: float = 0.35, lost_time: float = 1.2,
            settle: int = 3, name: str = "对准",
-           backoff: bool = True, backoff_v: float = 0.08,
-           backoff_time: float = 0.9, backoff_max: int = 3,
-           rotate_time: float = 1.2) -> "AlignResult":
+           backoff: bool = True, backoff_v: float = 0.09,
+           backoff_mm: float = 170.0, backoff_max: int = 3,
+           rotate_time: float = 1.2, big_err: float = 0.20,
+           aim_first: float = 0.35) -> "AlignResult":
     """通用闭环：看着目标，把自己挪到「居中且在目标距离」。
 
     这就是扫地机器人回充那套行为，只是把「充电座」换成 tag/物料/圆环：
@@ -408,13 +706,16 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                     return AlignResult(True, "ok", err, retries, elapsed())
             elif close:
                 # 距离到了但没对正：**一步都不能往前**。
-                # 先原地转正（转完再看着办），转正不了才退后重来。
+                # 偏得少 → 原地转正（纯航向误差，转一下就回来）；
+                # 偏得多 → 转正没用（横向挪不过去），必须**退开一段**，
+                # 退的时候反打方向盘，退完再让正常接近段带方向挪过去。
                 ok = 0
-                if rotating_since is None:
+                big = abs(err) > big_err
+                if not big and rotating_since is None:
                     rotating_since = time.monotonic()
                     note(f"{name}：贴住了但偏 {err:+.2f}，原地转正")
                     _c().go(0.0, 0.0)
-                elif time.monotonic() - rotating_since < rotate_time:
+                elif not big and time.monotonic() - rotating_since < rotate_time:
                     _c().go(0.0, _steer(err, w_gain, w_max))
                 else:
                     rotating_since = None
@@ -424,24 +725,45 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                         return AlignResult(False, "close_misaligned", err,
                                            retries, elapsed())
                     retries += 1
-                    note(f"{name}：转不正，退后重对（{retries}/{backoff_max}）")
-                    # 倒车时方向盘反打，车尾摆动方向和前进时相反，能把横向偏差拉回来
-                    _c().go(-backoff_v, -_steer(err, w_gain * 0.5, 0.4))
-                    wait(backoff_time)
-                    _c().go(0.0, 0.0)
+                    note(f"{name}：贴太近没对正（off={err:+.2f}），退 {backoff_mm:.0f}mm 重来"
+                         f"（{retries}/{backoff_max}）")
+                    # **直着退**：倒车时车头的摆动方向和前进时相反，边退边打方向
+                    # 容易把偏差越修越大（实测会发散）。退开一段 regained 距离，
+                    # 让接近段（前进时转向方向是对的）重新收敛。
+                    go_mm(-abs(backoff_mm), v=abs(backoff_v),
+                          timeout=abs(backoff_mm) / 1000.0 / abs(backoff_v) * 3.0 + 2.0)
                     continue
             else:
                 ok = 0
                 rotating_since = None
-                # 偏得多就少给前进速度，先把车头摆正
-                v = speed * (1.0 - 0.75 * min(1.0, abs(err) / 0.5))
-                _c().go(v, _steer(err, w_gain, w_max))
+                if abs(err) > aim_first:
+                    # 偏这么多还往前开，叉子会擦着物料过去：先原地把目标转进
+                    # 视野中间（横移修不了，但至少不会一边前进一边蹭）
+                    _c().go(0.0, _steer(err, w_gain, w_max))
+                else:
+                    # 偏得多就少给前进速度，先把车头摆正
+                    v = speed * (1.0 - 0.75 * min(1.0, abs(err) / 0.5))
+                    _c().go(v, _steer(err, w_gain, w_max))
 
         if elapsed() > timeout:
             _c().go(0.0, 0.0)
             note(f"{name}：超时")
             return AlignResult(False, "timeout", last_err, retries, elapsed())
         time.sleep(0.02)
+
+
+def _ring_dist(t):
+    """环 dict 里的距离字段（``MissionLink.snapshot`` 算好的，没有就是 None）。"""
+    return None if t is None else t.get("dist")
+
+
+def _shifted(t, target: float):
+    """把检测结果的横向偏移改成「相对 target」。target=0 就是相对画面中线。"""
+    if t is None or not target:
+        return t
+    t = dict(t)
+    t["offset"] = float(t["offset"]) - float(target)
+    return t
 
 
 def _has_calibration() -> bool:
@@ -456,7 +778,7 @@ def _has_calibration() -> bool:
 
 def align_tag(tag_id: int | None = None, tag_mm: float = 40.0,
               dist_mm: float | None = None, size_frac: float | None = None,
-              speed: float = 0.12, center_tol: float = 0.05,
+              target: float = 0.0, speed: float = 0.12, center_tol: float = 0.05,
               timeout: float = 20.0) -> AlignResult:
     """对准到 tag 正前方（可选：停在距 tag ``dist_mm`` 的位置）。
 
@@ -479,13 +801,14 @@ def align_tag(tag_id: int | None = None, tag_mm: float = 40.0,
             return z is not None and z <= dist_mm
         return t["size"] >= float(size_frac) * _frame_w()
 
-    return _servo(lambda: find_tag(tag_id), done, speed=speed,
+    return _servo(lambda: _shifted(find_tag(tag_id), target), done, speed=speed,
                   center_tol=center_tol, timeout=timeout, name=f"对准tag{tag_id or ''}")
 
 
 def align_material(color: str | None = None, dist_mm: float | None = None,
-                   width_frac: float | None = None, speed: float = 0.12,
-                   center_tol: float = 0.05, timeout: float = 20.0) -> AlignResult:
+                   width_frac: float | None = None, target: float = 0.0,
+                   speed: float = 0.12, center_tol: float = 0.05,
+                   timeout: float = 20.0) -> AlignResult:
     """对准到某个颜色的物料正前方（B 区进叉前用）。
 
     ``dist_mm`` 需要相机标定或地面标定；**没有标定时自动退回按宽度比例**，
@@ -507,7 +830,7 @@ def align_material(color: str | None = None, dist_mm: float | None = None,
         width_frac = 0.25
 
     def get():
-        return find_block(color) if color else find_block()
+        return _shifted(find_block(color) if color else find_block(), target)
 
     def done(b):
         if dist_mm is not None:
@@ -520,6 +843,7 @@ def align_material(color: str | None = None, dist_mm: float | None = None,
 
 
 def align_ring(number: int | None = None, radius_frac: float = 0.18,
+               target: float = 0.0, near_mm: float | None = None,
                speed: float = 0.10, center_tol: float = 0.05,
                timeout: float = 20.0) -> AlignResult:
     """对准到圆环正中（C 区用，**单个环**）。
@@ -530,6 +854,9 @@ def align_ring(number: int | None = None, radius_frac: float = 0.18,
     距离了（环的实际直径规则里写了 53/75/95mm，但相机角度不固定，用比例
     比用毫米稳）。
 
+    ``near_mm``：有地面标定时直接按**真实距离**（环的近边到车）停，
+    比 ``radius_frac`` 直观；没标定会自动退回半径比例。
+
     ⚠️ C 区要三个物块同时落进三个内圈时，用 :func:`align_three`，它会把
     三个环一起看（横向偏移和航向偏差分开算），比只对中间一个稳。
     """
@@ -538,9 +865,12 @@ def align_ring(number: int | None = None, radius_frac: float = 0.18,
         cand = [r for r in snap["rings"] if number is None or r["number"] == number]
         if not cand:
             return None
-        return min(cand, key=lambda r: abs(r["offset"]))
+        r = min(cand, key=lambda r: abs(float(r["offset"]) - target))
+        return _shifted(r, target)
 
     def done(r):
+        if near_mm is not None and r.get("dist") is not None:
+            return float(r["dist"]) <= float(near_mm)
         return r["radius"] >= float(radius_frac) * _frame_h()
 
     return _servo(get, done, speed=speed, center_tol=center_tol,
@@ -576,14 +906,15 @@ def _mean_skew(feats) -> tuple[float, float]:
     if len(offs) >= 3:
         left, mid, right = offs[0], offs[len(offs) // 2], offs[-1]
         return (left + mid + right) / 3.0, mid - (left + right) / 2.0
-    if len(offs) == 2:
-        return (offs[0] + offs[1]) / 2.0, 0.0
-    return offs[0], 0.0
+    # 只见 1~2 个时**不要取平均**：一左一右两个物料平均出来是 0，看起来
+    # 「正中」其实两个都没对上。这种情况由调用方挑一个基准点，这里只报 0。
+    return 0.0, 0.0
 
 
 def align_three(kind: str = "material", colors=None, numbers=None,
-                near: float | None = None, speed: float = 0.12,
-                center_tol: float = 0.03, timeout: float = 25.0,
+                near: float | None = None, near_mm: float | None = None,
+                target: float = 0.0, visible_all: bool = False,
+                speed: float = 0.12, center_tol: float = 0.03, timeout: float = 25.0,
                 k_mean: float = 0.5, k_skew: float = 1.0) -> AlignResult:
     """**三个特征一起对准**：B 区三个物料 ↔ 叉子三个凹槽，C 区三个环 ↔ 三个内圈。
 
@@ -609,6 +940,8 @@ def align_three(kind: str = "material", colors=None, numbers=None,
     numbers : C 区要看的环号，None = 全部
     near    : 「够近」的指标：物料是**中间那个的下沿/画面高**（默认 0.62），
               圆环是**中间那个的半径/画面高**（默认 0.18）
+    near_mm : 圆环专用：有地面标定时直接按**真实距离**（毫米）停，比半径比例直
+              观。给了它就用距离，没标定自动退回 ``near``
     k_skew  : 横向偏差增益（最敏感，先调这个）
     k_mean  : 航向/整体偏移增益
 
@@ -634,17 +967,36 @@ def align_three(kind: str = "material", colors=None, numbers=None,
         feats = _three_features(snap, "material" if is_mat else "ring", colors, numbers)
         if not feats:
             return None
-        mean, skew = _mean_skew(feats)
-        mid = feats[len(feats) // 2]
+        if visible_all and len(feats) < 3:
+            # 要求三个都看见却只看到 1~2 个：说明车偏出去一截了，先当成
+            # 「很偏」处理，触发退后重对，等退到三个都进画面再继续。
+            ref = feats[len(feats) // 2]
+            return {"offset": 0.6, "size": size_of(ref), "count": len(feats),
+                    "dist": _ring_dist(ref) if not is_mat else None,
+                    "mean": 0.6, "skew": 0.0}
+        if len(feats) >= 3:
+            mean, skew = _mean_skew(feats)
+            ref = feats[len(feats) // 2]
+            err = k_skew * skew + k_mean * (mean - target)
+        else:
+            # 只看到 1~2 个：挑离参考位置最近的那个当基准，**不能平均**
+            #（两个一左一右平均后误差正好抵消，车以为自己对上了）
+            ref = min(feats, key=lambda f: abs(float(f["offset"]) - target))
+            err = float(ref["offset"]) - target
+            mean, skew = err, 0.0
         return {
-            "offset": k_skew * skew + k_mean * mean,
-            "size": size_of(mid),
+            "offset": err,
+            "size": size_of(ref),
+            "dist": _ring_dist(ref) if not is_mat else None,
             "count": len(feats),
             "mean": mean,
             "skew": skew,
         }
 
     def done(t):
+        # 有地面标定并且给了 near_mm，就按真实距离停；否则退回按大小比例
+        if near_mm is not None and t.get("dist") is not None:
+            return float(t["dist"]) <= float(near_mm)
         return t["size"] >= near
 
     return _servo(get, done, speed=speed, center_tol=center_tol,
@@ -916,6 +1268,75 @@ def line() -> tuple[float | None, float]:
     return snap["line"], snap["conf"]
 
 
+def vision_track(mm: float = 150.0, offset: float = -0.2, v: float = 0.08,
+                 k: float = 0.9, w_max: float = 0.55, min_conf: float = 0.25,
+                 lost_time: float = 0.5, timeout: float | None = None) -> float:
+    """**用摄像头看着黑线走一小段**，把线保持在 ``offset`` 这个横向位置。
+
+    为什么需要它：红外循迹是「压在线上纠偏」，车身会左右摆一下；C 区放完
+    物料往外走的那一段，黑线离放置区太近，红外一纠偏铲子就把物料带倒。
+    改用摄像头看到的那条线、把它稳定保持在画面偏左的位置走 10~15cm，
+    等离远了再 ``track()`` 交回红外模块。
+
+    参数
+    ----
+    mm        : 走多少毫米（正数前进，负数后退）
+    offset    : 线应该出现在画面的横向位置，-1 最左、+1 最右。
+                你的场地要「中间偏左」就给负数（默认 -0.2）
+    v         : 速度 m/s
+    k         : 转向增益（线偏 0.1 时给多少角速度，默认 0.9）
+    w_max     : 角速度上限 rad/s（这一段要稳，别给太大）
+    min_conf  : 低于这个置信度就当没看到线
+    lost_time : 丢线多久后放弃（秒）
+
+    返回
+    ----
+    实际走的距离（毫米，带符号）。丢线/超时提前结束时返回值小说明没走完。
+    """
+    target = abs(float(mm))
+    if target < 1.0:
+        return 0.0
+    sign = 1.0 if mm > 0 else -1.0
+    speed = abs(float(v))
+    if timeout is None:
+        timeout = target / 1000.0 / max(0.02, speed) * 2.0 + 2.0
+
+    enc0 = enc()
+    t0 = time.monotonic()
+    lost_at: float | None = None
+    while True:
+        alive()
+        travelled = moved_mm(enc0) * sign
+        if travelled >= target:
+            break
+        if time.monotonic() - t0 > timeout:
+            note(f"视觉循迹超时：{travelled:.0f}/{target:.0f}mm")
+            break
+
+        off, conf = line()
+        if off is None or conf < min_conf:
+            # 丢线：先停，等一小会儿；真丢了就退出去交给人/红外
+            if lost_at is None:
+                lost_at = time.monotonic()
+            if time.monotonic() - lost_at > lost_time:
+                note("视觉循迹：丢线")
+                break
+            _c().go(0.0, 0.0)
+            time.sleep(0.02)
+            continue
+        lost_at = None
+        # 线在 offset 右边（off > offset）→ 要往右靠 → 右转 w<0
+        err = off - float(offset)
+        w = max(-w_max, min(w_max, -k * err))
+        # 姿态差得多就慢一点，先摆正
+        vv = speed * (1.0 - 0.6 * min(1.0, abs(err) / 0.4))
+        _c().go(sign * vv, w)
+        time.sleep(0.02)
+
+    _c().go(0.0, 0.0)
+    return moved_mm(enc0)
+
+
 def ir() -> int:
     """下位机五路红外的位图：bit0 最左，1 = 那一路压到黑线。"""
     return _c().line_mask()
@@ -975,6 +1396,21 @@ def dist_of(block: dict) -> float | None:
         return None
 
 
+def dist_of_ring(ring: dict | None = None) -> float | None:
+    """圆环到车的距离（毫米，**环的近边**）。不传就从快照里挑画面中间那个。
+
+    用的是地面标定（和物料底边同一张映射表）；没标定就返回 None。
+    想按「已知印刷直径」测，用 ``vision.distance.ring_size_distance_mm``。
+    """
+    snap = snapshot()
+    if ring is None:
+        cand = snap.get("rings") or []
+        if not cand:
+            return None
+        ring = min(cand, key=lambda r: abs(r["offset"]))
+    return ring.get("dist")
+
+
 def offset_of(block: dict) -> float:
     """物料相对画面中线的横向偏移，-1 最左、+1 最右。"""
     return float(block["offset"])
@@ -1006,12 +1442,13 @@ def sleep_check(sec: float, step: float = 0.02) -> None:
 
 __all__ = [
     "Stopped", "Aborted", "alive", "note", "log",
-    "go", "stop", "track", "wait", "follow_for",
-    "enc", "turned_deg", "turn_left", "turn_right", "turn_to", "push_arc",
+    "go", "stop", "track", "wait", "follow_for", "follow_vision",
+    "enc", "moved_mm", "go_mm", "follow_vision", "turned_deg",
+    "yaw_deg", "yaw_age", "yaw_ready", "reset_yaw", "turn_sensor", "turn_left", "turn_right", "turn_to", "push_arc",
     "arc_back", "arc_back_until_line", "approach_until", "lift_to", "lift_wait",
-    "snapshot", "blocks", "find_block", "wait_block", "rings", "line",
+    "snapshot", "blocks", "find_block", "wait_block", "rings", "line", "vision_track",
     "ir", "ir_bits", "on_line", "LINE_BITS", "vision_age",
     "tags", "find_tag", "wait_tag", "tag_distance_mm", "qr", "wait_qr",
     "wait_material", "align_tag", "align_material", "align_ring", "align_three", "AlignResult",
-    "dist_of", "offset_of", "width_frac_of", "sleep_check",
+    "dist_of", "dist_of_ring", "offset_of", "width_frac_of", "sleep_check",
 ]

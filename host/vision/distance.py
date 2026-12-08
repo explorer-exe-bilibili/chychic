@@ -538,3 +538,66 @@ def visible_floor_mm(calib: Calib | None, height_mm: float, pitch_deg: float,
     top = pitch_deg - half
     far = None if top <= 0.5 else height_mm / math.tan(math.radians(top))
     return near, far
+
+
+# ==========================================================================
+#  圆环（C 区放置点）测距
+# ==========================================================================
+
+
+def ring_distance_mm(ring, frame_h: int, mapper: "FloorMapper | None" = None) -> float | None:
+    """圆环离车多远（毫米）：用**地面标定**把环的「最下沿」换成距离。
+
+    圆环是平铺在地上的印刷圈，所以它最靠车的那一点（画面里 ``cy + radius``）
+    同样是地面上的点——和物料底边用的是同一张映射表，不用另做标定。
+
+    注意返回的是**环的近边**到车的距离，比环心近一个环半径（实测几厘米）。
+    对「什么时候该停」够用；要环心的距离就加上环的实际半径。
+
+    参数
+    ----
+    ring    : ``vision.rings.Ring`` 或者 dict（有 cx/cy/radius 就行）
+    frame_h : 当前画面高度
+    mapper  : 已经加载好的 FloorMapper（批量算时传进来，省得每次都 stat 文件）
+
+    没有地面标定时返回 None。
+    """
+    if ring is None or frame_h <= 0:
+        return None
+    m = mapper if mapper is not None else floor_load()
+    if m is None:
+        return None
+    cy, r = _attr(ring, "cy"), _attr(ring, "radius")
+    if cy is None or r is None:
+        return None
+    return m.depth_mm(float(cy) + float(r), frame_h)
+
+
+def ring_distances_mm(rings, frame_h: int) -> list[float | None]:
+    """一次算一帧里所有圆环的距离（映射表只读一次）。"""
+    if not rings:
+        return []
+    mapper = floor_load()
+    return [ring_distance_mm(r, frame_h, mapper) for r in rings]
+
+
+def ring_size_distance_mm(radius_px: float, diameter_mm: float,
+                          frame_w: int | None = None) -> float | None:
+    """按**已知印刷直径**测环的距离：``Z = fx × 直径 / (2·半径像素)``。
+
+    和 tag 测距一个思路。规则里三个计分环的直径是 53/75/95mm，但那是
+    「计分用的彩色圈」，靶标本身的外圈直径要你们实测后传进来。
+
+    没有相机内参时返回 None。
+    """
+    calib = load()
+    if calib is None or not radius_px or radius_px <= 0 or diameter_mm <= 0:
+        return None
+    return calib.depth_mm(2.0 * float(radius_px), float(diameter_mm), frame_w)
+
+
+def _attr(obj, name):
+    """Ring 是 dataclass、快照里是 dict，两种都取一下。"""
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)

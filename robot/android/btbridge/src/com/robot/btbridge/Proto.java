@@ -11,6 +11,8 @@ public class Proto {
 
     public static final int FB_STATE = 0x80;
     public static final int FB_LIFT_STATE = 0x82;
+    /** 桥自己产生的 IMU 遥测（手机陀螺仪 + 加速度计），不是 MCU 发的 */
+    public static final int FB_IMU = 0x83;
 
     public static final int MODE_IDLE = 0;
     public static final int MODE_LINE_FOLLOW = 1;
@@ -107,6 +109,45 @@ public class Proto {
             System.arraycopy(buf, n, buf, 0, len - n);
             len -= n;
         }
+    }
+
+    /**
+     * 组一帧 FB_IMU（桥自己产生）。
+     * payload = t_ms u32 + 陀螺 3×f32(rad/s) + 加速度 3×f32(m/s²)，共 28 字节。
+     */
+    public static byte[] buildImu(int seq, int tMs, float gx, float gy, float gz,
+                                  float ax, float ay, float az) {
+        int plen = 28;
+        byte[] b = new byte[7 + plen];
+        b[0] = (byte) 0xAA;
+        b[1] = (byte) 0x55;
+        b[2] = (byte) (seq & 0xFF);
+        b[3] = (byte) FB_IMU;
+        b[4] = (byte) plen;
+        int o = 5;
+        o = putU32(b, o, tMs);
+        o = putF32(b, o, gx);
+        o = putF32(b, o, gy);
+        o = putF32(b, o, gz);
+        o = putF32(b, o, ax);
+        o = putF32(b, o, ay);
+        o = putF32(b, o, az);
+        int crc = crc16(b, 2, 3 + plen);
+        b[5 + plen] = (byte) ((crc >> 8) & 0xFF);
+        b[6 + plen] = (byte) (crc & 0xFF);
+        return b;
+    }
+
+    private static int putU32(byte[] b, int o, int v) {
+        b[o] = (byte) ((v >> 24) & 0xFF);
+        b[o + 1] = (byte) ((v >> 16) & 0xFF);
+        b[o + 2] = (byte) ((v >> 8) & 0xFF);
+        b[o + 3] = (byte) (v & 0xFF);
+        return o + 4;
+    }
+
+    private static int putF32(byte[] b, int o, float v) {
+        return putU32(b, o, Float.floatToIntBits(v));
     }
 
     public static int crc16(byte[] d, int off, int n) {

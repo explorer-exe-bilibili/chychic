@@ -46,9 +46,17 @@ CAM_PITCH_DEG = 35.0
 #:
 #:     Z = fx × W_真实 / w_像素
 #:
-#: 文件不存在时测距会退化成 zones.ZoneParams.b_ref_mm 那套单点标定
+#: 文件不存在时测距退化成 zones.py 时代的单点参数（b_ref_mm/b_ref_px）
 #: （只有「量一次、一个物料、一个分辨率」能用），所以还是花 5 分钟标一下。
 CALIB_FILE = Path(__file__).with_name("calibration_result.npz")
+
+#: 转向用哪个传感器闭环：
+#:   "auto"    有新鲜手机 IMU 就用陀螺仪，否则用编码器（默认）
+#:   "gyro"    尽量用陀螺仪；拿不到 IMU 时自动退回编码器并在状态栏提示
+#:   "encoder" 只用编码器
+#: 用电脑直连蓝牙（--port ble）时没有手机 IMU，auto 会自然退回编码器；
+#: 跑在手机 chroot 里（socket://127.0.0.1:9000）时才会用到陀螺仪。
+TURN_SENSOR = "auto"
 
 #: 被测物料的真实宽度（毫米，量最宽处）。B/C 区哑铃物料实测约 39mm。
 #: 换物料只改这个，fx 不用重新标。

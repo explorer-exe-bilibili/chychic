@@ -113,7 +113,7 @@ int main(void)
   }
   app_line_follow_init();
   /* 上电启动独立循迹；低速起步并等待稳定线型。 */
-app_line_follow_start();
+// app_line_follow_start();
   /* 通信初始化：启动 USART1 循环 DMA 接收，上电默认 IDLE，等上位机下模式。 */
   app_comm_init(&huart1);
   /* last_control_tick_ms / last_sample_tick_ms：上次控制与 1ms 过采样时刻，毫秒。 */

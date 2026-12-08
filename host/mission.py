@@ -25,6 +25,12 @@ from api import *  # noqa: F401,F403  原语都在 api.py 里
 # ==========================================================================
 #
 #  运动     go(v, w) / stop() / track(速度mm/s) / wait(s) / follow_for(s)
+#           go_mm(mm, v=0.15, w=0)  ← 走指定距离（编码器闭环，负数=后退）
+#           follow_vision(mm, target=-0.1) ← 相机看线走一小段（线保持偏左），
+#                                        走完自动 track() 交回循迹模块
+#           moved_mm()              ← 从某个编码器起点至今走了多少毫米
+#           vision_track(mm, offset=-0.2) ← 用摄像头看着线走一小段（线保持在偏左）
+#           follow_vision(mm, target_offset=-0.15)  ← 用相机看线走一段（线偏左）
 #           turn_left(deg) / turn_right(deg) / turn_to(deg)
 #           push_arc(deg, v, w, sign) / arc_back(deg, sign)
 #           arc_back_until_line(min_deg, max_deg, sign)   ← 回正，中间红外压线就交给循迹
@@ -42,7 +48,8 @@ from api import *  # noqa: F401,F403  原语都在 api.py 里
 #  物料     wait_material(颜色, within_mm=..., min_width=..., seen=..., timeout=...)
 #           align_material(颜色, dist_mm=... 或 width_frac=...)
 #
-#  圆环     align_ring(number=None, radius_frac=0.18)   ← 单个环
+#  圆环     align_ring(number=None, radius_frac=0.18, near_mm=250)  ← 单个环
+#           dist_of_ring()          ← 环到车的距离（地面标定，环的近边）
 #  三点对准 align_three("material"|"ring", colors=/numbers=, near=...)
 #           ← B 区三个物料对三个凹槽、C 区三个环对三个内圈，必须用这个
 #
@@ -52,6 +59,10 @@ from api import *  # noqa: F401,F403  原语都在 api.py 里
 #             **绝对不能再往前**（会把物料撞倒），要么放弃要么重新找。
 #
 #  升降     lift_to(mm) / lift_wait(timeout)
+#
+#  IMU      yaw_deg() 当前航向 / reset_yaw(deg) 记录基准 / yaw_ready()
+#           turn_left/right 有 IMU 时自动走陀螺闭环（不怕打滑、不依赖 WHEEL_BASE），
+#           没有就退回编码器，剧本不用改
 #
 #  杂项     note(文字) 打到网页状态栏 / alive() 手动检查是否该退出 / log(...)
 #
@@ -102,39 +113,36 @@ def start_a() -> None:
     stop()
     track()                      # 交给下位机循迹，先沿黑线开
 
-    pushed = 0
-    while pushed < 2:
-        alive()
-        block = wait_block("red", "yellow", min_width=0.10, seen=3, timeout=25)
-        if block is None:
-            note("A 区：没等到方块（赛道走完了？）")
-            break
+    alive()
+    block = wait_block("yellow", min_width=0.10, seen=3, timeout=25)
+    color=block["color"] if block else "none"
+    note(f"A 区：看到 yellow ，接近")
+    sign = -1.0
+    approach_until(color, width_frac=0.3, v=0.18)
+    note(f"A 区：推 yellow")
+    got= push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
+    note(f"A 区：回正（推了 {got:.0f}°）")
+    back = arc_back_until_line(min_deg=75.0, max_deg=max(115.0, got),
+                               sign=sign, v=-0.10, w=0.4)
+    note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
+    wait(0.8)                #     # 让循迹模块把车拉回线中央
+    note(f"A 区：推完黄色，寻找红色方块")
 
-        color = block["color"]
-        sign = +1.0 if color == "red" else -1.0   # 红推右=左转，黄推左=右转
-        note(f"A 区：看到{color}，接近")
-
-        # 1) 边走边瞄，宽度到 40% 认为贴上（宽度比下沿靠谱：相机俯视时
-        #    下沿在很远处就已经偏下了）
-        approach_until(color, width_frac=0.4, v=0.18)
-
-        # 2) 圆弧推走：边前进边转，转到 140° 停
-        note(f"A 区：推{color}")
-        got = push_arc(deg=140.0, v=0.10, w=0.45, sign=sign)
-
-        # 3) 反向圆弧回正：转够 90° 之后，**最中间那一路**红外压到黑线就
-        #    停手，剩下的回线交给循迹模块（这个函数里会自己 track()）
-        note(f"A 区：回正（推了 {got:.0f}°）")
-        back = arc_back_until_line(min_deg=90.0, max_deg=max(90.0, got),
-                                   sign=sign, v=-0.10, w=0.4)
-        note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
-        wait(0.8)                # 让循迹模块把车拉回线中央
-
-        pushed += 1
-        note(f"A 区：推完 {pushed} 个")
+    alive()
+    block = wait_block("red", min_width=0.10, seen=3, timeout=25)
+    color=block["color"] if block else "none"
+    note(f"A 区：看到 red ，接近")
+    sign = +1.0
+    approach_until(color, width_frac=0.3, v=0.18)
+    note(f"A 区：推 red")
+    got= push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
+    note(f"A 区：回正（推了 {got:.0f}°）")
+    back = arc_back_until_line(min_deg=75.0, max_deg=max(115.0, got),
+                               sign=sign, v=-0.10, w=0.4)
+    note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
+    wait(0.8)                # 让循迹模块把车拉回线中央
 
     stop()
-    note(f"A 区结束（推了 {pushed} 个）")
 
 
 # ==========================================================================
@@ -177,9 +185,24 @@ def start_a() -> None:
 
 
 def start_b() -> None:
-    note("B 区：剧本还没写")
+    targets=["green", "darkblue", "lightblue"]
+    target=targets[0]
+    track()
+    b=wait_material(target, within_mm=340, min_width=0.02, seen=5, timeout=30)
+    if b is None:
+        raise Aborted("没看到物料")
+    turn_left(90)
+    go_mm(-300, v=0.15)  # 先退点距离再对准
+    turn_right(90)
+    go_mm(500, v=0.15)
+    turn_left(90)
+    go(0.1,0.0)
+    wait_material(target, within_mm=400, min_width=0.02, seen=5, timeout=30)
+    res=align_three("material", colors=targets, near=0.48, target=0, speed=0.05,timeout=100)
+    go_mm(10,0.03,0.0)
     stop()
-
+    lift_to(50)
+    lift_wait(4.0)
 
 # ==========================================================================
 #  直角转弯（B 区 → C 区之间）
@@ -226,9 +249,24 @@ def start_b() -> None:
 
 
 def start_c() -> None:
-    note("C 区：剧本还没写")
-    stop()
+    note("开始C区任务")
+    while len(rings()) < 2:          # 沿黑线开到看见环
+        alive(); track(speed_mm_s=5); wait(0.05)
+    align_ring(number=1, near_mm=250)
+    note("C 区：看到环，前进后左转 90°")
+    go_mm(250, v=0.05)               # 前进一点，避免对准时撞到环
+    turn_left(90)                    # 正对三个环
+    go_mm(-200,v=0.05)
+    res = align_three("ring", near_mm=250)   # 三个环一起对（不是只对中间）
+    if not res:                      # close_misaligned / lost / timeout
+        note(f"C 区：没对上：{res.reason}"); return
+    note("C 区：对上了，降到低位")
+    # lift_to(0); wait(0.3)            # 降到低位
+    # note("C 区：倒车把物料留在环里")
+    # go(-0.10, 0.0); wait(1.0);
+    wait(100)
 
+    stop()
 
 # ==========================================================================
 #  D 区：两段平行陡弯
@@ -244,4 +282,7 @@ def start_c() -> None:
 
 def start_d() -> None:
     note("D 区：剧本还没写")
+    targets=["green", "darkblue", "lightblue"]
+    res=align_three("material", colors=targets, near=0.48, target=0, speed=0.05,timeout=100)
+    go_mm(200, v=0.03)
     stop()

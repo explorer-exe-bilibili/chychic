@@ -18,8 +18,13 @@ import android.bluetooth.le.ScanResult;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.InputStream;
@@ -64,6 +69,15 @@ public class BridgeService extends Service {
     private volatile boolean running;
     private volatile boolean scanning;
 
+    // ---- 手机 IMU（陀螺仪 + 加速度计）转发 ----
+    private SensorManager sensorMgr;
+    private SensorEventListener imuListener;
+    private final float[] imuGyro = new float[3];
+    private final float[] imuAcc = new float[3];
+    private volatile long imuLastMs = 0;
+    private Thread imuThread;
+    private int imuSeq = 0;
+
     private static void L(String s) { Log.e(TAG, s); }
 
     @Override public void onCreate() {
@@ -73,6 +87,7 @@ public class BridgeService extends Service {
         running = true;
         startTcpServer();
         startSupervisor();
+        startImu();
     }
 
     /**
@@ -110,6 +125,9 @@ public class BridgeService extends Service {
 
     @Override public void onDestroy() {
         running = false;
+        if (sensorMgr != null && imuListener != null) {
+            try { sensorMgr.unregisterListener(imuListener); } catch (Exception ignored) { }
+        }
         stopScan();
         if (gatt != null) { gatt.disconnect(); gatt.close(); }
         closeQuietly();
@@ -136,6 +154,72 @@ public class BridgeService extends Service {
         L(s);
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.notify(1, buildNotification(s));
+    }
+
+    // ---------------------------------------------------------------- IMU
+    /**
+     * 手机 IMU 转发：陀螺仪/加速度计各 50Hz 采样，用 FB_IMU 帧塞进同一条
+     * TCP 流（和 BLE 数据混在一起，上位机按帧头/命令字区分）。
+     *
+     * 为什么放在 App 里：chroot 里的 Python 访问不到 Android 传感器 HAL，
+     * 只有 Java 层能拿到厂商标定过的数据。
+     */
+    private void startImu() {
+        try {
+            sensorMgr = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+            Sensor g = sensorMgr.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+            Sensor a = sensorMgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+            if (g == null || a == null) {
+                L("没有陀螺仪或加速度计，IMU 转发不开启");
+                return;
+            }
+            imuListener = new SensorEventListener() {
+                @Override public void onSensorChanged(SensorEvent e) {
+                    if (e.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+                        imuGyro[0] = e.values[0];
+                        imuGyro[1] = e.values[1];
+                        imuGyro[2] = e.values[2];
+                        imuLastMs = SystemClock.elapsedRealtime();
+                    } else if (e.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
+                        imuAcc[0] = e.values[0];
+                        imuAcc[1] = e.values[1];
+                        imuAcc[2] = e.values[2];
+                    }
+                }
+                @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
+            };
+            sensorMgr.registerListener(imuListener, g, SensorManager.SENSOR_DELAY_GAME);
+            sensorMgr.registerListener(imuListener, a, SensorManager.SENSOR_DELAY_GAME);
+
+            imuThread = new Thread(() -> {
+                while (running) {
+                    try { Thread.sleep(20); } catch (InterruptedException e) { break; }
+                    if (!running) break;
+                    if (tcpOut == null || imuLastMs == 0) continue;
+                    byte[] f = Proto.buildImu(imuSeq++ & 0xFF, (int) (imuLastMs & 0xFFFFFFFFL),
+                            imuGyro[0], imuGyro[1], imuGyro[2],
+                            imuAcc[0], imuAcc[1], imuAcc[2]);
+                    sendTcp(f);
+                }
+            }, "imu");
+            imuThread.setDaemon(true);
+            imuThread.start();
+            L("IMU 转发已开启（50Hz）");
+        } catch (Exception e) {
+            L("IMU 启动失败 " + e);
+        }
+    }
+
+    /** 所有 TCP 写出都走这里：BLE 帧和 IMU 帧不能交错写。 */
+    private synchronized void sendTcp(byte[] data) {
+        OutputStream o = tcpOut;
+        if (o == null) return;
+        try {
+            o.write(data);
+            o.flush();
+        } catch (Exception e) {
+            tcpOut = null;   // 对端断了，等下一个客户端
+        }
     }
 
     // ---------------------------------------------------------------- 扫描
@@ -410,14 +494,6 @@ public class BridgeService extends Service {
         } catch (Exception ignored) {
         }
 
-        OutputStream o = tcpOut;
-        if (o == null) return;
-        try {
-            o.write(value);
-            o.flush();
-        } catch (Exception e) {
-            // 对端已经断了，清掉引用，等下一个客户端接入，别在这里刷日志
-            tcpOut = null;
-        }
+        sendTcp(value);
     }
 }

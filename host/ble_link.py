@@ -79,6 +79,7 @@ class BleLink:
         self._dropped = 0
         self._connects = 0
         self.lift = None
+        self.imu = None
 
         self._inbox = bytearray()
         self._inbox_lock = threading.Lock()
@@ -244,6 +245,11 @@ class BleLink:
                 lift = p.parse_lift_state(payload)
                 if lift is not None:
                     self.lift = lift
+            elif cmd == p.FB_IMU:
+                # 手机 App 插在同一条 TCP 流里的 IMU 遥测，不是 MCU 发的
+                imu = p.parse_imu(payload)
+                if imu is not None:
+                    self.imu = imu
         return states
 
     # -- 状态 -----------------------------------------------------------

@@ -32,8 +32,6 @@ from urllib.parse import parse_qs, urlparse
 import link as link_mod
 import params
 import protocol as p
-import zones
-from line_follow import LineConfig, LineFollower
 from mcu import MCU
 
 #: 多久没收到浏览器指令就自动停车（秒）。
@@ -82,20 +80,6 @@ _vision_lock = threading.Lock()
 _video_clients = 0
 _video_lock = threading.Lock()
 _placeholder_cache: bytes | None = None
-
-#: 区域任务的运行状态。zone_obj 是 zones.Zone 实例。
-_run = {
-    "zone": "",
-    "active": False,
-    "note": "",
-    "t0": 0.0,
-    "task": None,
-    "obj": None,
-    "done": False,
-    "queue": [],
-}
-_run_lock = threading.Lock()
-
 
 #: 标定用的定时运动。非空时主循环优先执行它，忽略摇杆。
 _calib = {"v": 0.0, "w": 0.0, "until": 0.0}
@@ -303,6 +287,19 @@ def _calib_overview() -> dict:
     }
 
 
+def _imu_payload() -> dict | None:
+    """手机 IMU 的航向摘要（给网页显示）。没 IMU 就是 None。"""
+    if _yaw is None:
+        return None
+    return {
+        "yaw": round(_yaw.yaw_deg(), 1),
+        "age": round(_yaw.age(), 2),
+        "ready": _yaw.ready(),
+        "bias_dps": round(__import__("math").degrees(_yaw.bias), 2),
+        "sign": 1 if _yaw.sign > 0 else -1,
+    }
+
+
 def _vision_payload() -> dict:
     """视觉线程的摘要，网页上显示一行就够。"""
     snap = _vision_snapshot()
@@ -331,54 +328,10 @@ def _vision_payload() -> dict:
     }
 
 
-def _run_payload() -> dict:
-    with _run_lock:
-        return {
-            "zone": _run["zone"],
-            "active": _run["active"],
-            "note": _run["note"],
-            "done": _run["done"],
-            "t": round(time.monotonic() - _run["t0"], 1) if _run["active"] else 0.0,
-            "task": _task_text(_run["task"]),
-        }
-
-
-def _task_text(task) -> str:
-    if task is None:
-        return ""
-    colors = "/".join(getattr(task, "colors", []) or [])
-    rings = "".join(str(r) for r in (getattr(task, "rings", []) or []))
-    return f"{colors} → {rings}"
-
-
-def _start_zone(name: str) -> bool:
-    """起一个区。放在模块级是为了「整个任务」也能复用。"""
-    if Handler.follower is None or name not in zones.ZONES:
-        return False
-    zone = zones.make_zone(name, Handler.follower, Handler.zone_params)
-    with _run_lock:
-        _run.update(
-            zone=name,
-            active=True,
-            note=f"{zones.ZONE_TITLES[name]} 启动",
-            t0=time.monotonic(),
-            obj=zone,
-            done=False,
-        )
-    with _lock:
-        _state.update(v=0.0, w=0.0, estop=False, t=0.0)
-    return True
-
-
-def _stop_zone(reason: str = "") -> None:
-    with _run_lock:
-        _run["active"] = False
-        _run["obj"] = None
-        if reason:
-            _run["note"] = reason
-
-
 # ---------------------------------------------------------------- 剧本（mission.py）
+
+#: 手机 IMU 的航向积分器。主循环每拍喂一次；没有 IMU 时 ready() 恒为 False。
+_yaw = None
 
 #: 剧本运行状态。剧本跑在**独立线程**里，只改「期望命令」；真正 50Hz 下发
 #: 在下面的 MissionLink.pump() 里。这样剧本里 wait(3) 睡三秒，主循环照常
@@ -535,6 +488,24 @@ class MissionLink:
         st = self.mcu.state
         return (st.enc_l, st.enc_r) if st else (0, 0)
 
+    def yaw(self) -> tuple[float, float]:
+        """(手机陀螺积分出的航向 °，数据年龄 s)。没 IMU 就是 (0, 很大)。"""
+        if _yaw is None:
+            return (0.0, 1e9)
+        return (_yaw.yaw_deg(), _yaw.age())
+
+    def yaw_ready(self, max_age: float = 0.3) -> bool:
+        return _yaw is not None and _yaw.ready(max_age)
+
+    def yaw_reset(self, deg: float = 0.0) -> None:
+        if _yaw is not None:
+            _yaw.reset(deg)
+
+    def yaw_flip(self) -> None:
+        """左转方向的符号反了：翻转积分符号（第一次转向时自动调用）。"""
+        if _yaw is not None:
+            _yaw.sign = -_yaw.sign
+
     def line_mask(self) -> int:
         """五路红外位图（bit0 最左，1 = 压到黑线）。没遥测就是 0。"""
         st = self.mcu.state
@@ -568,6 +539,14 @@ class MissionLink:
             }
             for b in snap["blocks"]
         ]
+        # 圆环顺带算个距离（用地面标定，环的近边；没有标定就是 None）。
+        # 一帧只读一次映射表，别每个环都去 stat 文件。
+        try:
+            from vision.distance import ring_distances_mm
+
+            ring_dists = ring_distances_mm(snap["rings"], snap["h"])
+        except Exception:  # noqa: BLE001
+            ring_dists = [None] * len(snap["rings"])
         rings = [
             {
                 "number": int(r.number),
@@ -577,8 +556,9 @@ class MissionLink:
                 "circles": int(r.circles),
                 "score": float(r.score),
                 "offset": r.offset(w),
+                "dist": None if d is None else round(float(d)),
             }
-            for r in snap["rings"]
+            for r, d in zip(snap["rings"], ring_dists)
         ]
         return {
             "blocks": blocks,
@@ -698,7 +678,6 @@ def _mission_payload() -> dict:
 def _mission_start(name: str) -> tuple[bool, str]:
     if _mission_link is None:
         return False, "车还没连上"
-    _stop_zone("剧本接管")  # 剧本一跑，老的区域相位机就让位
     return _mission_link.start(name)
 
 
@@ -729,488 +708,536 @@ def _lift_payload(mcu: "MCU | None") -> dict | None:
 
 
 PAGE = r"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
+<html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>遥控</title>
+<title>机甲遥控</title>
 <style>
-  body{margin:0;background:#111;color:#ddd;font-family:system-ui,sans-serif;
-       display:flex;flex-direction:column;align-items:center;min-height:100vh;padding-bottom:2vh}
-  #pad{position:relative;width:min(70vw,52vh);aspect-ratio:1;margin-top:2vh;
-       border-radius:50%;background:#1b1b1b;border:2px solid #333;touch-action:none}
-  #knob{position:absolute;width:22%;aspect-ratio:1;border-radius:50%;
-        background:#3a7bd5;left:39%;top:39%;transition:background .15s}
-  #readout{margin-top:2vh;font-size:15px;color:#888;font-variant-numeric:tabular-nums}
-  #modebar{display:flex;gap:10px;margin-top:1.2vh}
-  .mbtn{padding:7px 16px;font-size:14px}
-  .mbtn.on{background:#1f5f2a;border-color:#3a8f4a;color:#dff}
-  #dpad{display:none;grid-template-columns:repeat(3,72px);grid-template-rows:repeat(3,72px);
-        gap:8px;margin-top:2vh;touch-action:none}
-  #dpad button{width:72px;height:72px;border-radius:12px;font-size:26px;padding:0;
-               background:#1b1b1b;border:1px solid #444;color:#ccc;touch-action:none}
-  #dpad button:active{background:#2a4a6a;border-color:#4a8fd0}
-  #sliders{display:none;flex-direction:column;gap:10px;margin-top:2vh;width:min(86vw,420px)}
-  .srow{display:flex;align-items:center;gap:10px}
-  .slab{width:38px;font-size:14px;color:#999}
-  .sval{width:40px;text-align:right;font-size:14px;color:#4fc3f7;font-variant-numeric:tabular-nums}
-  .hslider{flex:1;height:36px}
-  .vslider{flex:1;height:36px}
-  #limitbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:1.5vh;
-            font-size:13px;color:#999}
-  #limitbar input{width:64px;background:#111;color:#ddd;border:1px solid #444;
-                  border-radius:5px;padding:5px;font-size:13px}
-  #limitbar button{padding:5px 10px;font-size:13px}
-  #footbar{margin:2vh 0 3vh}
-  .linkbtn{display:inline-block;text-decoration:none;color:#ddd;background:#222;
-           border:1px solid #444;border-radius:8px;padding:10px 18px;font-size:15px}
-  #hz{font-size:13px;color:#666;margin-top:6px;font-variant-numeric:tabular-nums}
-  #row{display:flex;gap:12px;margin-top:2vh;align-items:center}
-  button{background:#222;color:#ddd;border:1px solid #444;border-radius:8px;
-         padding:10px 18px;font-size:16px}
-  button:active{background:#333}
-  #stop{background:#7a2020;border-color:#a33}
-  .ok{color:#4caf50}.bad{color:#e05a5a}
-  #cambox{margin-top:1vh;width:min(94vw,520px);border:1px solid #333;border-radius:10px;
-          padding:6px 10px;background:#121212}
-  #cambox summary{cursor:pointer;color:#bbb;font-size:15px;outline:none}
-  #cambox summary::-webkit-details-marker{display:none}
-  #cam{display:block;width:100%;height:auto;max-height:34vh;object-fit:contain;
-       background:#000;border-radius:6px;margin-top:6px}
-  #camstate{color:#888;font-size:13px;margin-left:8px}
-  #liftbox{margin-top:1.5vh;width:min(92vw,520px);border:1px solid #333;
-           border-radius:10px;padding:8px 12px;background:#181818}
-  #liftbox summary{cursor:pointer;color:#bbb;font-size:15px;outline:none}
-  #liftbox summary::-webkit-details-marker{display:none}
-  #runbox{margin-top:1vh;width:min(92vw,520px);border:1px solid #2d4a2d;
-          border-radius:10px;padding:8px 12px;background:#141a14}
-  #runbox summary{cursor:pointer;color:#bbb;font-size:15px;outline:none}
-  #runbox summary::-webkit-details-marker{display:none}
-  .zbtn{padding:8px 14px;font-size:15px}
-  .zbtn.on{background:#1f5f2a;border-color:#3a8f4a;color:#dff}
-  #rstate,#mstate{color:#888;font-size:14px;margin-left:8px}
-  #rmsg,#mmsg{font-size:13px;color:#8fd18f;margin-top:6px;min-height:16px}
-  #mnote{font-size:13px;color:#7f9f8f;margin-top:4px;font-variant-numeric:tabular-nums}
-  #rvis{font-size:12px;color:#7f9f8f;margin-top:4px;font-variant-numeric:tabular-nums}
-  .lrow{display:flex;gap:8px;margin-top:8px;align-items:center}
-  .lrow input{flex:1;min-width:0;background:#111;color:#ddd;border:1px solid #444;
-              border-radius:6px;padding:8px;font-size:15px}
-  .lrow button{padding:8px 12px;font-size:15px}
-  #lstate{color:#888;font-size:14px;margin-left:8px;font-variant-numeric:tabular-nums}
-  #lmsg{font-size:13px;color:#e0a030;margin-top:6px;min-height:16px}
-</style>
-</head>
+:root{
+  --bg:#0e1114; --panel:#161b20; --panel2:#1b2128; --line:#2a323a;
+  --text:#dfe6ee; --muted:#8a97a3; --accent:#3f9bfa;
+  --ok:#3ddc84; --warn:#f0b429; --bad:#ff5c52; --radius:14px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:var(--bg);color:var(--text);
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  padding:10px;max-width:1280px;margin:0 auto;
+  display:flex;flex-direction:column;gap:10px;padding-bottom:24px}
+header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  padding:8px 12px;position:sticky;top:0;z-index:20}
+header .t{font-weight:650;letter-spacing:.4px;margin-right:4px}
+.pill{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--panel2);
+  color:var(--muted);border:1px solid var(--line);font-variant-numeric:tabular-nums;white-space:nowrap}
+.pill.ok{color:#b9f5cf;border-color:#2c5b3c;background:#15261c}
+.pill.warn{color:#ffe1a3;border-color:#5b4a20;background:#2a2213}
+.pill.bad{color:#ffc9c4;border-color:#5e2a26;background:#2a1716}
+header .sp{flex:1}
+button{font:inherit;color:var(--text);background:#212a32;border:1px solid var(--line);
+  border-radius:10px;padding:9px 14px;cursor:pointer;transition:background .15s,transform .05s}
+button:hover{background:#28323c}
+button:active{transform:scale(.98)}
+button.primary{background:var(--accent);border-color:transparent;color:#04121f;font-weight:650}
+button.danger{background:#3a1d1b;border-color:#6b2f2a;color:#ffbdb7}
+button.on{background:#1c3323;border-color:#2f6b41;color:#c9f7d8}
+button:disabled{opacity:.45;cursor:not-allowed}
+.stopal{padding:10px 20px;font-size:16px;font-weight:700;flex:0 0 auto}
+
+main{display:grid;gap:10px;grid-template-columns:1fr;align-items:start}
+@media(min-width:880px){main{grid-template-columns:minmax(0,2fr) minmax(0,3fr)}}
+.col{display:flex;flex-direction:column;gap:10px;min-width:0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  padding:12px;min-width:0}
+.card h2{margin:0 0 10px;font-size:12px;font-weight:650;color:var(--muted);
+  letter-spacing:.8px;text-transform:uppercase}
+#cam{width:100%;aspect-ratio:16/9;object-fit:contain;background:#05070a;
+  border-radius:10px;display:block}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.row.wrap{flex-wrap:wrap}
+.row+.row{margin-top:8px}
+.muted{font-size:12px;color:var(--muted);line-height:1.6}
+.ok{color:var(--ok)} .warn{color:var(--warn)} .bad{color:var(--bad)}
+.msg{font-size:13px;color:#9fd7ff;margin-top:8px;min-height:18px}
+.note{font-size:12px;color:var(--muted);margin-top:2px;min-height:16px;
+  font-variant-numeric:tabular-nums}
+
+/* 摇杆 */
+#drive-pad{display:flex;justify-content:center}
+#pad{position:relative;width:min(72vw,340px);max-width:100%;aspect-ratio:1;
+  border-radius:50%;background:radial-gradient(circle at 50% 42%,#232d36,#141a20 72%);
+  border:2px solid var(--line);touch-action:none;user-select:none}
+#pad::after{content:"";position:absolute;inset:24%;border:1px dashed #39434d;
+  border-radius:50%;pointer-events:none}
+#knob{position:absolute;width:24%;aspect-ratio:1;border-radius:50%;left:38%;top:38%;
+  background:radial-gradient(circle at 35% 30%,#7bb8ff,#2f6fb8);
+  box-shadow:0 0 18px rgba(63,155,250,.45);pointer-events:none;transition:background .15s}
+#knob.drag{background:radial-gradient(circle at 35% 30%,#a7d2ff,#3f9bfa)}
+#sliders{display:none;flex-direction:column;gap:12px}
+.srow{display:flex;align-items:center;gap:10px}
+.slab{width:34px;font-size:13px;color:var(--muted)}
+.sval{width:52px;text-align:right;font-size:13px;color:var(--accent);
+  font-variant-numeric:tabular-nums}
+input[type=range]{-webkit-appearance:none;appearance:none;height:34px;flex:1;background:transparent}
+input[type=range]::-webkit-slider-runnable-track{height:8px;border-radius:999px;
+  background:linear-gradient(90deg,#28323c,#39434d)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:26px;height:26px;
+  margin-top:-9px;border-radius:50%;background:var(--accent);border:2px solid #0b1520}
+input[type=range]::-moz-range-track{height:8px;border-radius:999px;background:#39434d}
+input[type=range]::-moz-range-thumb{width:24px;height:24px;border-radius:50%;
+  background:var(--accent);border:2px solid #0b1520}
+details.mini{margin-top:10px}
+details.mini summary{cursor:pointer;font-size:12px;color:var(--muted);
+  list-style:none;padding:4px 0}
+details.mini summary::-webkit-details-marker{display:none}
+details.mini summary::before{content:"▸ "}
+details.mini[open] summary::before{content:"▾ "}
+input[type=number]{width:78px;background:#0f1418;color:var(--text);
+  border:1px solid var(--line);border-radius:8px;padding:7px;font-size:13px}
+
+/* 升降 */
+#liftstate{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.sep{border:0;border-top:1px solid var(--line);margin:14px 0 10px}
+.sectitle{font-size:12px;font-weight:650;color:var(--muted);letter-spacing:.8px;
+  text-transform:uppercase}
+#hint-lift{margin-top:6px}
+</style></head>
 <body>
-  <details id="cambox" open>
-    <summary>摄像头 <span id="camstate">连接中…</span></summary>
-    <img id="cam" src="/video" alt="camera">
-  </details>
-  <div id="pad"><div id="knob"></div></div>
-  <div id="sliders">
-    <div class="srow">
-      <span class="slab">前进</span>
-      <input id="sv" type="range" min="-100" max="100" step="5" value="0" class="vslider">
-      <span class="sval" id="svv">0</span>
-    </div>
-    <div class="srow">
-      <span class="slab">转向</span>
-      <input id="sw" type="range" min="-100" max="100" step="5" value="0" class="hslider">
-      <span class="sval" id="swv">0</span>
-    </div>
+
+<header>
+  <span class="t">机甲遥控</span>
+  <span id="link" class="pill bad">未连接</span>
+  <span id="mode" class="pill">模式 —</span>
+  <span id="hz" class="pill">上报 0.0 Hz</span>
+  <span class="sp"></span>
+  <button id="stop" class="danger stopal">急停</button>
+</header>
+
+<main>
+  <div class="col">
+    <section class="card">
+      <h2>摄像头</h2>
+      <img id="cam" src="/video" alt="camera">
+      <div class="row" style="margin-top:10px">
+        <button id="rec">● 录制</button>
+        <span class="muted" id="recmsg">录到「下载」文件夹</span>
+      </div>
+      <div class="row">
+        <span class="muted" id="imuLine">IMU —</span>
+      </div>
+      <div class="row">
+        <span class="muted" id="rvis">视觉 —</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>剧本 mission.py</h2>
+      <div class="row wrap">
+        <button data-mission="a">A 区</button>
+        <button data-mission="b">B 区</button>
+        <button data-mission="c">C 区</button>
+        <button data-mission="d">D 区</button>
+        <button data-mission="all" class="primary">整个任务</button>
+      </div>
+      <div class="row">
+        <button id="mstop" class="danger">停止</button>
+        <button id="mreload">重新加载</button>
+      </div>
+      <div class="row">
+        <button id="lfon">基础循迹</button>
+        <button id="lfoff">循迹停</button>
+      </div>
+      <div class="msg" id="mmsg">改完 mission.py 保存，点「重新加载」即可，不用重启</div>
+      <div class="note" id="mnote"></div>
+      <div class="note" id="mstate"></div>
+    </section>
   </div>
-  <div id="modebar">
-    <button id="m-knob" class="mbtn on">圆盘</button>
-    <button id="m-dpad" class="mbtn">双滑块</button>
+
+  <div class="col">
+    <section class="card">
+      <h2>控制 / 升降</h2>
+      <div id="drive-pad"><div id="pad"><div id="knob"></div></div></div>
+      <div id="sliders">
+        <div class="srow">
+          <span class="slab">前进</span>
+          <input id="sv" type="range" min="-100" max="100" step="5" value="0">
+          <span class="sval" id="svv">0</span>
+        </div>
+        <div class="srow">
+          <span class="slab">转向</span>
+          <input id="sw" type="range" min="-100" max="100" step="5" value="0">
+          <span class="sval" id="swv">0</span>
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="m-knob" class="on">圆盘</button>
+        <button id="m-dpad">双滑块</button>
+        <span style="flex:1"></span>
+        <span class="muted" id="readout">拖动摇杆，或 W A S D</span>
+      </div>
+      <details class="mini"><summary>限幅</summary>
+        <div class="row">
+          <label class="muted">v-max <input id="lv" type="number" step="0.05" min="0.05" max="2" value="__MAXV__"></label>
+          <label class="muted">w-max <input id="lw" type="number" step="0.1" min="0.1" max="4" value="__MAXW__"></label>
+          <button id="lapply">应用</button>
+          <span class="muted" id="lmsg"></span>
+        </div>
+      </details>
+
+      <hr class="sep">
+      <div class="row">
+        <span class="sectitle">升降台</span>
+        <span id="liftstate">—</span>
+      </div>
+      <div class="row">
+        <input id="lmm" type="number" min="0" step="1" value="70" inputmode="numeric">
+        <button data-lift="move">移到</button>
+        <button data-lift="zero">设零</button>
+        <button data-lift="stop">停</button>
+      </div>
+      <div class="row">
+        <input id="ljog" type="range" min="100" max="1000" step="50" value="600">
+        <span class="sval" id="ljogv">600‰</span>
+      </div>
+      <div class="row">
+        <button id="lup">↑ 点动上升</button>
+        <button id="ldn">↓ 点动下降</button>
+        <span class="muted">按住才转，松手自停</span>
+      </div>
+      <div class="muted" id="liftmsg" style="margin-top:6px"></div>
+    </section>
+
+
   </div>
-  <div id="limitbar">
-    <label>v-max <input id="lv" type="number" step="0.05" min="0.05" max="2" value="__MAXV__"></label>
-    <label>w-max <input id="lw" type="number" step="0.1" min="0.1" max="4" value="__MAXW__"></label>
-    <label>升降上限 <input id="ll" type="number" step="50" min="100" max="1000" value="1000"></label>
-    <button id="lapply">应用</button>
-    <span id="lmsg"></span>
-  </div>
-  <div id="readout">拖动摇杆，或用 W A S D / 方向键</div>
-  <div id="hz">上报 0.0 Hz</div>
-  <div id="row">
-    <button id="stop">急停</button>
-    <span id="link" class="bad">未连接</span>
-  </div>
-  <details id="liftbox">
-    <summary>升降台 <span id="lstate">无数据</span></summary>
-    <div class="lrow">
-      <input id="lmm" type="number" min="0" step="1" value="70" inputmode="numeric" aria-label="目标高度">
-      <button data-lift="move">移到</button>
-      <button data-lift="zero">设零</button>
-      <button data-lift="stop">停</button>
-    </div>
-    <div class="lrow">
-      <input id="ljog" type="range" min="100" max="1000" step="50" value="600" style="flex:3">
-      <span id="ljogv" style="min-width:52px;text-align:right;color:#bbb;font-size:14px">600‰</span>
-    </div>
-    <div class="lrow">
-      <button id="lup">↑ 点动上升</button>
-      <button id="ldn">↓ 点动下降</button>
-      <span style="font-size:12px;color:#777">按住才转，松手自停</span>
-    </div>
-    <div id="lmsg"></div>
-  </details>
-  <details id="runbox" open>
-    <summary>区域任务 <span id="rstate">未运行</span></summary>
-    <div class="lrow" id="zrow">
-      <button class="zbtn" data-zone="line">基础</button>
-      <button class="zbtn" data-zone="a">A</button>
-      <button class="zbtn" data-zone="b">B</button>
-      <button class="zbtn" data-zone="c">C</button>
-      <button class="zbtn" data-zone="d">D</button>
-    </div>
-    <div class="lrow">
-      <input id="rcode" placeholder="任务码，例如 123+123" value="__TASK__">
-      <button id="rparse">解析</button>
-    </div>
-    <div class="lrow">
-      <button id="rstart">启动</button>
-      <button id="rstop">停止</button>
-      <button id="rall">整个任务</button>
-    </div>
-    <div id="rmsg"></div>
-    <div id="rvis">视觉 未启动</div>
-  </details>
-  <details id="missionbox">
-    <summary>剧本 <span id="mstate">未运行</span></summary>
-    <div class="lrow" id="mrow">
-      <button class="zbtn" data-mission="a">A 区</button>
-      <button class="zbtn" data-mission="b">B 区</button>
-      <button class="zbtn" data-mission="c">C 区</button>
-      <button class="zbtn" data-mission="d">D 区</button>
-      <button class="zbtn" data-mission="all">整个任务</button>
-    </div>
-    <div class="lrow">
-      <button id="mstop">停止剧本</button>
-      <button id="mreload">重新加载</button>
-    </div>
-    <div id="mmsg">跑 mission.py 里的 start_a / start_b / …，函数体自己写；改完保存点「重新加载」即可，不用重启服务</div>
-    <div id="mnote"></div>
-  </details>
-  <div id="footbar">
-    <a href="/calib" class="mbtn linkbtn">标定页 →</a>
-  </div>
+</main>
+
+<footer class="row" style="margin-top:4px">
+  <a href="/calib" style="text-decoration:none;color:var(--text);background:#212a32;
+     border:1px solid var(--line);border-radius:10px;padding:9px 14px">标定页 →</a>
+  <span class="muted">页面在后台会自动停车</span>
+</footer>
+
 <script>
-const pad=document.getElementById('pad'),knob=document.getElementById('knob'),
-      out=document.getElementById('readout'),linkEl=document.getElementById('link');
-let v=0,w=0,active=false,dead=false;
-const MAXV0=__MAXV__,MAXW0=__MAXW__;
-let MAXV=MAXV0, MAXW=MAXW0;
+const $ = id => document.getElementById(id);
+const MAXV0 = __MAXV__, MAXW0 = __MAXW__;
+let MAXV = MAXV0, MAXW = MAXW0;
 
-function setKnob(x,y){ // x,y in [-1,1]
-  knob.style.left=(39+x*39)+'%'; knob.style.top=(39-y*39)+'%';
-}
-function apply(x,y){
-  v=y*MAXV; w=-x*MAXW;
-  setKnob(x,y);
-  out.textContent=`前进 ${v.toFixed(2)} m/s   转向 ${w.toFixed(2)} rad/s`;
-}
-function center(){v=0;w=0;setKnob(0,0);out.textContent='已回中';}
+/* ---------------- 指令上报：20Hz ---------------- */
+const CID = Math.random().toString(36).slice(2, 10);
+let v = 0, w = 0, dead = false, lastSendOk = 0, sentCount = 0, hz = 0;
 
-function pos(e){
-  const r=pad.getBoundingClientRect();
-  const t=e.touches?e.touches[0]:e;
-  let x=(t.clientX-r.left)/r.width*2-1;
-  let y=-((t.clientY-r.top)/r.height*2-1);
-  const m=Math.hypot(x,y); if(m>1){x/=m;y/=m;}
-  return [x,y];
+async function sendCmd() {
+  const q = `v=${v.toFixed(3)}&w=${w.toFixed(3)}&dead=${dead ? 1 : 0}&cid=${CID}`;
+  try {
+    await fetch('/cmd?' + q, { method: 'POST' });
+    lastSendOk = performance.now(); sentCount++;
+  } catch (e) { /* 断连时不刷屏 */ }
 }
-pad.addEventListener('pointerdown',e=>{active=true;dead=false;apply(...pos(e));pad.setPointerCapture(e.pointerId)});
-pad.addEventListener('pointermove',e=>{if(active&&!dead)apply(...pos(e))});
-pad.addEventListener('pointerup',()=>{active=false;center()});
-pad.addEventListener('pointercancel',()=>{active=false;center()});
+setInterval(sendCmd, 50);
+setInterval(() => {
+  const now = performance.now();
+  hz = sentCount; sentCount = 0;
+  const ok = now - lastSendOk < 1200;
+  $('hz').textContent = '上报 ' + hz.toFixed(1) + ' Hz';
+  $('hz').className = 'pill ' + (ok ? 'ok' : 'bad');
+}, 1000);
 
-document.addEventListener('keydown',e=>{
-  const k=e.key.toLowerCase();
-  if(k==='w'||k==='arrowup'){v=MAXV;}
-  else if(k==='s'||k==='arrowdown'){v=-MAXV;}
-  else if(k==='a'||k==='arrowleft'){w=MAXW;}
-  else if(k==='d'||k==='arrowright'){w=-MAXW;}
-  else if(k===' '){dead=true;v=0;w=0;}
+/* ---------------- 摇杆 / 滑块 ---------------- */
+const pad = $('pad'), knob = $('knob');
+let dragging = false;
+
+function setKnob(x, y) {          // x,y ∈ [-1,1]
+  knob.style.left = (38 + x * 38) + '%';
+  knob.style.top = (38 - y * 38) + '%';
+  knob.classList.toggle('drag', dragging);
+}
+function applyPad(x, y) {         // 圆盘：x 右为正、y 上为正
+  v = y * MAXV; w = -x * MAXW;
+  setKnob(x, y);
+  $('readout').textContent = `前进 ${v.toFixed(2)} m/s   转向 ${w.toFixed(2)} rad/s`;
+}
+function center() { v = 0; w = 0; setKnob(0, 0); $('readout').textContent = '已回中'; }
+
+function padPos(e) {
+  const r = pad.getBoundingClientRect();
+  let x = (e.clientX - r.left) / r.width * 2 - 1;
+  let y = -(e.clientY - r.top) / r.height * 2 + 1;
+  const m = Math.hypot(x, y);
+  if (m > 1) { x /= m; y /= m; }
+  return [x, y];
+}
+pad.addEventListener('pointerdown', e => {
+  dragging = true; dead = false; pad.setPointerCapture(e.pointerId);
+  applyPad(...padPos(e));
 });
-document.addEventListener('keyup',e=>{
-  const k=e.key.toLowerCase();
-  if(['w','s','a','d','arrowup','arrowdown','arrowleft','arrowright'].includes(k)){v=0;w=0;}
-});
+pad.addEventListener('pointermove', e => { if (dragging && !dead) applyPad(...padPos(e)); });
+pad.addEventListener('pointerup', () => { dragging = false; center(); });
+pad.addEventListener('pointercancel', () => { dragging = false; center(); });
 
-document.getElementById('stop').onclick=()=>{
-  dead=true;v=0;w=0;center();
-  fetch('/estop',{method:'POST'});
+/* 双滑块模式 */
+const sv = $('sv'), sw = $('sw');
+function sliderApply() {
+  const a = sv.value / 100, b = sw.value / 100;
+  v = a * MAXV; w = -b * MAXW;
+  $('svv').textContent = sv.value;
+  $('swv').textContent = sw.value;
+  $('readout').textContent = `前进 ${v.toFixed(2)} m/s   转向 ${w.toFixed(2)} rad/s`;
+}
+sv.addEventListener('input', () => { sw.value = 0; sliderApply(); });
+sw.addEventListener('input', () => { sv.value = 0; sliderApply(); });
+function modeKnob() {
+  $('sliders').style.display = 'none';
+  $('drive-pad').style.display = 'flex';
+  $('m-knob').classList.add('on'); $('m-dpad').classList.remove('on');
+  center();
+}
+function modeDpad() {
+  $('drive-pad').style.display = 'none';
+  $('sliders').style.display = 'flex';
+  $('m-dpad').classList.add('on'); $('m-knob').classList.remove('on');
+  sv.value = 0; sw.value = 0; sliderApply();
+}
+$('m-knob').onclick = modeKnob;
+$('m-dpad').onclick = modeDpad;
+
+/* 键盘 */
+const KEYMAP = {
+  w: [1, 0], s: [-1, 0], a: [0, 1], d: [0, -1],
+  arrowup: [1, 0], arrowdown: [-1, 0], arrowleft: [0, 1], arrowright: [0, -1]
 };
-
-// ---- 圆盘 / 十字 切换 --------------------------------------------------
-// 十字模式下 v 和 w 互斥：要么只直行（w=0），要么只原地转（v=0）。
-// 模拟摇杆很难把 w 精确压到 0，走不直；十字直接给满幅单轴，正好是
-// 「只走直线」「只转弯」这两个最常用的动作。
-const padEl=document.getElementById('pad'), dpadEl=document.getElementById('sliders');
-const btnKnob=document.getElementById('m-knob'), btnDpad=document.getElementById('m-dpad');
-const sv=document.getElementById('sv'), sw=document.getElementById('sw');
-const svv=document.getElementById('svv'), swv=document.getElementById('swv');
-let ctrlMode='knob', liftMaxDuty=1000;
-
-function setCtrlMode(m){
-  ctrlMode=m;
-  v=0; w=0; dead=false;
-  padEl.style.display = (m==='knob') ? 'block' : 'none';
-  dpadEl.style.display = (m==='dpad') ? 'flex' : 'none';
-  btnKnob.classList.toggle('on', m==='knob');
-  btnDpad.classList.toggle('on', m==='dpad');
-  if(m==='knob'){ setKnob(0,0); out.textContent='拖动摇杆，或用 W A S D'; }
-  else { sv.value=0; sw.value=0; svv.textContent='0'; swv.textContent='0';
-         out.textContent='上下=直行，左右=转向，松开回中'; }
-}
-btnKnob.onclick=()=>setCtrlMode('knob');
-btnDpad.onclick=()=>setCtrlMode('dpad');
-
-// 两个一维滑块：竖直管 v，水平管 w。松开自动回中，所以「只直行」就是
-// 转向滑块停在 0 —— 这是模拟摇杆做不到的。
-function applySliders(){
-  const pv=parseInt(sv.value,10)/100, pw=parseInt(sw.value,10)/100;
-  v=pv*MAXV; w=-pw*MAXW;      // 滑块向右 = 右转 = w 为负
-  svv.textContent=sv.value; swv.textContent=sw.value;
-  out.textContent=`前进 ${v.toFixed(2)} m/s   转向 ${(-w).toFixed(2)} rad/s`;
-}
-function recenter(){ sv.value=0; sw.value=0; applySliders(); }
-sv.addEventListener('input',applySliders);
-sw.addEventListener('input',applySliders);
-['pointerup','pointercancel','pointerleave'].forEach(k=>{
-  sv.addEventListener(k,recenter); sw.addEventListener(k,recenter);
+document.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === ' ') { dead = true; v = 0; w = 0; center(); fetch('/estop', { method: 'POST' }); sendCmd(); return; }
+  const m = KEYMAP[k];
+  if (!m) return;
+  e.preventDefault();
+  dead = false;
+  if (m[0] !== 0) { sv.value = m[0] * 100; sw.value = 0; }
+  if (m[1] !== 0) { sw.value = m[1] * 100; sv.value = 0; }
+  if ($('sliders').style.display !== 'flex') modeDpad();
+  sliderApply();
 });
-
-// ---- 限幅配置 ----------------------------------------------------------
-// 服务端也会再夹一次，前端改了超不过去；这里同步是为了滑块量程跟着变。
-document.getElementById('lapply').onclick=async()=>{
-  const lv=document.getElementById('lv'), lw=document.getElementById('lw');
-  const ll=document.getElementById('ll'), msg=document.getElementById('lmsg');
-  const q=new URLSearchParams({vmax:lv.value, wmax:lw.value, liftmax:ll.value});
-  try{
-    const r=await (await fetch('/limits?'+q,{method:'POST'})).json();
-    if(r.ok){
-      MAXV=r.v_max; MAXW=r.w_max; liftMaxDuty=r.lift_max;
-      msg.textContent='已应用'; msg.className='ok';
-    }else{ msg.textContent=r.msg||'失败'; msg.className='bad'; }
-  }catch(e){ msg.textContent='断连'; msg.className='bad'; }
-};
-
-// ---- 升降台 --------------------------------------------------------------
-const lstate=document.getElementById('lstate'), lmsg=document.getElementById('lmsg'),
-      lmm=document.getElementById('lmm');
-
-function showLift(l){
-  if(!l){lstate.textContent='无数据';lstate.className='';return;}
-  let t='升降 '+l.state_cn+'  '+l.pos.toFixed(1)+'mm';
-  if(l.state===2) t+=' → '+l.target+'mm';
-  if(!l.referenced) t+='  (未设零)';
-  lstate.textContent=t;
-  lstate.className=l.fault?'bad':(l.referenced?'ok':'');
-  if(l.fault) lmsg.textContent='故障：'+l.fault_cn;
-  else if(l.result) lmsg.textContent='指令被拒：'+l.result_cn;
-  else lmsg.textContent='';
-}
-
-document.querySelectorAll('[data-lift]').forEach(b=>{
-  b.onclick=async()=>{
-    const a=b.dataset.lift, q=new URLSearchParams({action:a});
-    if(a==='move') q.set('mm', lmm.value);
-    try{
-      const r=await fetch('/lift?'+q,{method:'POST'});
-      const j=await r.json();
-      if(!j.ok) lmsg.textContent=j.msg||'下发失败';
-      else if(j.lift) showLift(j.lift);
-    }catch(e){lmsg.textContent='断连';}
-  };
+document.addEventListener('keyup', e => {
+  const k = e.key.toLowerCase();
+  if (!KEYMAP[k]) return;
+  sv.value = 0; sw.value = 0; sliderApply();
 });
 
-// ---- 升降点动：直接给占空比，不需要标定 ----
-const ljog=document.getElementById('ljog'), ljogv=document.getElementById('ljogv');
-let jogTimer=null;
-
-function jogLabel(){ ljogv.textContent=ljog.value+'‰'; }
-ljog.oninput=jogLabel;
-jogLabel();
-
-async function jogOnce(pwm){
-  try{ await fetch('/lift?action=jog&pwm='+pwm,{method:'POST'}); }catch(e){}
-}
-function startJog(sign){
-  if(jogTimer) return;
-  const pwm=sign*parseInt(ljog.value,10);
-  jogOnce(pwm);
-  // 固件 300ms 收不到新指令就自停，所以 10Hz 重发
-  jogTimer=setInterval(()=>jogOnce(pwm),100);
-}
-function stopJog(){
-  if(jogTimer){ clearInterval(jogTimer); jogTimer=null; }
-  jogOnce(0);
-}
-function bindHold(el,sign){
-  el.addEventListener('pointerdown',e=>{e.preventDefault();startJog(sign);});
-  el.addEventListener('pointerup',stopJog);
-  el.addEventListener('pointercancel',stopJog);
-  el.addEventListener('pointerleave',stopJog);
-}
-bindHold(document.getElementById('lup'),+1);
-bindHold(document.getElementById('ldn'),-1);
-
-// ---- 区域任务 ------------------------------------------------------------
-const rstate=document.getElementById('rstate'), rmsg=document.getElementById('rmsg'),
-      rcode=document.getElementById('rcode');
-let curZone='line';
-
-function markZone(name){
-  curZone=name;
-  document.querySelectorAll('[data-zone]').forEach(x=>x.classList.toggle('on', x.dataset.zone===name));
-}
-markZone('line');
-
-document.querySelectorAll('[data-zone]').forEach(b=>{ b.onclick=()=>markZone(b.dataset.zone); });
-
-document.getElementById('rparse').onclick=async()=>{
-  try{
-    const r=await fetch('/task?code='+encodeURIComponent(rcode.value),{method:'POST'});
-    const j=await r.json();
-    rmsg.textContent=j.ok?('任务：'+j.task):('解析失败：'+(j.msg||''));
-  }catch(e){rmsg.textContent='断连';}
+/* 急停 */
+$('stop').onclick = () => {
+  dead = true; v = 0; w = 0; center();
+  fetch('/estop', { method: 'POST' });
+  sendCmd();
 };
 
-document.getElementById('rstart').onclick=async()=>{
-  try{
-    const r=await fetch('/run?zone='+curZone,{method:'POST'});
-    const j=await r.json();
-    rmsg.textContent=j.ok?'已启动':'启动失败：'+(j.msg||'');
-  }catch(e){rmsg.textContent='断连';}
-};
-
-document.getElementById('rstop').onclick=async()=>{
-  try{ await fetch('/stoprun',{method:'POST'}); rmsg.textContent='已停止'; }catch(e){}
-};
-
-document.getElementById('rall').onclick=async()=>{
-  try{
-    const r=await fetch('/runall?zones=line,a,b,c,d',{method:'POST'});
-    const j=await r.json();
-    rmsg.textContent=j.ok?('整个任务已启动：'+j.queue.join(' → ')):('启动失败：'+(j.msg||''));
-  }catch(e){ rmsg.textContent='断连'; }
-};
-
-function showRun(r){
-  if(!r) return;
-  if(r.active){
-    markZone(r.zone);   // 刷新页面或从别处启动时，高亮也要跟得上
-    rstate.textContent='运行中 '+r.zone+' '+r.t.toFixed(1)+'s';
-    rstate.className='ok';
-    rmsg.textContent=r.note||'';
-  }else{
-    rstate.textContent=r.done?'已结束':'未运行';
-    rstate.className=r.done?'ok':'';
-    if(r.note) rmsg.textContent=r.note;
-  }
-}
-
-// ---- 剧本（mission.py）--------------------------------------------------
-const mstate=document.getElementById('mstate'), mmsg=document.getElementById('mmsg'),
-      mnote=document.getElementById('mnote');
-document.querySelectorAll('[data-mission]').forEach(b=>{
-  b.onclick=async()=>{
-    mmsg.textContent='启动中…';
-    try{
-      const r=await (await fetch('/mission?name='+b.dataset.mission,{method:'POST'})).json();
-      mmsg.textContent=r.ok?r.msg:('失败：'+(r.msg||''));
-    }catch(e){ mmsg.textContent='断连'; }
-  };
-});
-document.getElementById('mstop').onclick=async()=>{
-  try{ await fetch('/mission/stop',{method:'POST'}); mmsg.textContent='已停止'; }
-  catch(e){ mmsg.textContent='断连'; }
-};
-document.getElementById('mreload').onclick=async()=>{
-  try{
-    const r=await (await fetch('/mission/reload',{method:'POST'})).json();
-    mmsg.textContent = r.ok
-      ? ('已重新加载：'+(r.api||'mission.py 编译通过'))
-      : ('加载失败：'+(r.error||r.api||''));
-  }catch(e){ mmsg.textContent='断连'; }
-};
-function showMission(m){
-  if(!m) return;
-  if(m.active){
-    mstate.textContent='运行中 '+m.name+' '+m.t.toFixed(1)+'s';
-    mstate.className='ok';
-  }else{
-    mstate.textContent=m.name?('已停止 '+m.name):'未运行';
-    mstate.className='';
-  }
-  if(m.note) mnote.textContent=m.note;
-}
-
-const rvis=document.getElementById('rvis');
-const camstate=document.getElementById('camstate');
-function showVision(v){
-  if(!v){rvis.textContent='视觉 未启动';return;}
-  if(v.age>3){
-    rvis.textContent='视觉 无画面'+(v.err?(' · '+v.err):'');
-    rvis.className='bad';
-    camstate.textContent='无画面';
-    camstate.className='bad';
-    return;
-  }
-  rvis.className='';
-  camstate.className='';
-  camstate.textContent=(v.age*1000|0)+'ms';
-  const line=(v.line===null||v.line===undefined)?'—':(v.line>=0?'+':'')+v.line.toFixed(2);
-  rvis.textContent='视觉 线 '+line+' (置信 '+v.conf.toFixed(2)+')  块 '+v.blocks+'  环 '+v.rings
-                   +(v.tags&&v.tags.length?('  tag'+v.tags.join(',')):'')
-                   +(v.qr?('  码 '+v.qr):'')
-                   +(v.dist?'  距 '+v.dist+'mm':'')
-                   +'  '+(v.age*1000|0)+'ms';
-}
-
-const hzEl=document.getElementById('hz');
-// 每个页面一个随机 id：服务端据此仲裁，避免两个页面同时上报互相覆盖
-const CID=Math.random().toString(36).slice(2,10);
-let lastT=0, hz=0;
-
-// 页面切到后台时浏览器会把定时器限到 1Hz。与其让车"动一下停一下"，
-// 不如干净地停住；回到前台后需要重新推摇杆才继续。
-document.addEventListener('visibilitychange',()=>{
-  if(document.hidden){
-    dead=true; v=0; w=0; setKnob(0,0);
-    hzEl.textContent='页面在后台，已主动停车';
-    send();
-  }else{
-    dead=false;
-    hzEl.textContent='已回前台，推动摇杆继续';
-  }
+/* 页面在后台 → 主动停车 */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { dead = true; v = 0; w = 0; center(); sendCmd(); }
 });
 
-async function send(){
-  const now=performance.now();
-  if(lastT && !document.hidden){
-    hz = hz ? hz*0.8 + (1000/(now-lastT))*0.2 : 1000/(now-lastT);
-    hzEl.textContent='上报 '+hz.toFixed(1)+' Hz'+(hz<10?'  ⚠ 被限频':'');
-  }
-  lastT=now;
-  try{
-    const r=await fetch('/cmd?v='+v+'&w='+w+'&dead='+(dead?1:0)+'&cid='+CID,{method:'POST'});
-    const s=await r.json();
-    if(s.ignored){linkEl.textContent='已被另一页接管';linkEl.className='bad';return;}
-    if(s.error){linkEl.textContent='链路异常';linkEl.className='bad';}
-    else{linkEl.textContent=s.online?'在线':'离线';linkEl.className=s.online?'ok':'bad';}
-    if(!s.ok){linkEl.textContent='下位机无响应';linkEl.className='bad';}
-    showLift(s.lift);
-    showRun(s.run);
-  showMission(s.mission);
+/* ---------------- 限幅 ---------------- */
+$('lapply').onclick = () => {
+  const a = parseFloat($('lv').value), b = parseFloat($('lw').value);
+  if (a > 0) MAXV = a;
+  if (b > 0) MAXW = b;
+  $('lmsg').textContent = `已应用 ${MAXV.toFixed(2)} m/s / ${MAXW.toFixed(2)} rad/s（服务端还会再限一次）`;
+};
+
+/* ---------------- 状态轮询 ---------------- */
+const MODE_CN = { 0: '空闲', 1: '循迹', 2: '手动', 3: '急停' };
+
+async function pollState() {
+  try {
+    const s = await (await fetch('/state')).json();
+    $('link').textContent = s.online ? '在线' : '离线';
+    $('link').className = 'pill ' + (s.online ? 'ok' : 'bad');
+    $('mode').textContent = '模式 ' + (MODE_CN[s.mode] || s.mode);
+    $('mode').className = 'pill ' + (s.mode === 3 ? 'bad' : '');
     showVision(s.vision);
-  }catch(e){linkEl.textContent='断连';linkEl.className='bad';}
+    showImu(s.imu);
+    showMission(s.mission);
+    showLift(s.lift);
+  } catch (e) {
+    $('link').textContent = '断连';
+    $('link').className = 'pill bad';
+  }
 }
-setInterval(send,50);
+setInterval(pollState, 300);
+pollState();
+
+function showVision(x) {
+  const el = $('rvis');
+  if (!x) { el.textContent = '视觉 —'; return; }
+  if (x.age > 3) { el.textContent = '视觉 无画面' + (x.err ? (' · ' + x.err) : ''); el.className = 'muted bad'; return; }
+  const line = (x.line === null || x.line === undefined) ? '—' : (x.line >= 0 ? '+' : '') + x.line.toFixed(2);
+  el.textContent = `视觉 线 ${line}  块 ${x.blocks}  环 ${x.rings}`
+    + (x.tags && x.tags.length ? `  tag ${x.tags.join(',')}` : '')
+    + (x.qr ? `  码 ${x.qr}` : '')
+    + (x.dist ? `  距 ${x.dist}mm` : '')
+    + `  ${(x.age * 1000) | 0}ms`;
+  el.className = 'muted';
+}
+
+function showImu(im) {
+  const el = $('imuLine');
+  if (!im) { el.textContent = 'IMU —（电脑直连时用编码器转向）'; el.className = 'muted'; return; }
+  el.textContent = `IMU 航向 ${im.yaw.toFixed(1)}°  年龄 ${im.age.toFixed(2)}s  零偏 ${im.bias_dps.toFixed(2)}°/s`
+    + (im.ready ? '' : '（不可用）');
+  el.className = 'muted ' + (im.ready ? 'ok' : 'warn');
+}
+
+function showMission(m) {
+  if (!m) return;
+  $('mstate').textContent = m.active
+    ? `运行中 ${m.t.toFixed(1)}s` : (m.name ? '已停止' : '未运行');
+  if (m.note) $('mnote').textContent = m.note;
+}
+
+const LIFT_STATE_CN = { 0: '未设零', 1: '空闲', 2: '运行中', 3: '到位', 4: '故障' };
+function showLift(l) {
+  const el = $('liftstate');
+  if (!l) { el.textContent = '—（等遥测）'; return; }
+  el.textContent = `${LIFT_STATE_CN[l.state] || l.state}  位置 ${l.pos.toFixed(1)}mm  编码器 ${l.enc}`
+    + (l.referenced ? '  已设零' : '  未设零')
+    + (l.fault ? `  ⚠ ${l.fault_cn}` : '');
+}
+
+/* ---------------- 剧本 ---------------- */
+const mmsg = $('mmsg');
+document.querySelectorAll('[data-mission]').forEach(b => {
+  b.onclick = async () => {
+    mmsg.textContent = '启动中…';
+    try {
+      const r = await (await fetch('/mission?name=' + b.dataset.mission, { method: 'POST' })).json();
+      mmsg.textContent = r.ok ? r.msg : ('启动失败：' + (r.msg || ''));
+    } catch (e) { mmsg.textContent = '断连'; }
+  };
+});
+$('mstop').onclick = async () => {
+  try { await fetch('/mission/stop', { method: 'POST' }); mmsg.textContent = '已停止'; }
+  catch (e) { mmsg.textContent = '断连'; }
+};
+$('mreload').onclick = async () => {
+  try {
+    const r = await (await fetch('/mission/reload', { method: 'POST' })).json();
+    mmsg.textContent = r.ok ? ('已重新加载：' + (r.api || 'mission.py 编译通过'))
+                            : ('加载失败：' + (r.error || r.api || ''));
+  } catch (e) { mmsg.textContent = '断连'; }
+};
+$('lfon').onclick = async () => {
+  try { await fetch('/lf/start', { method: 'POST' }); mmsg.textContent = '基础循迹已开启（下位机）'; }
+  catch (e) { mmsg.textContent = '断连'; }
+};
+$('lfoff').onclick = async () => {
+  try { await fetch('/lf/stop', { method: 'POST' }); mmsg.textContent = '循迹已停'; }
+  catch (e) { mmsg.textContent = '断连'; }
+};
+
+/* ---------------- 升降 ---------------- */
+document.querySelectorAll('[data-lift]').forEach(b => {
+  b.onclick = async () => {
+    const act = b.dataset.lift;
+    let url = '/lift?action=' + act;
+    if (act === 'move') url += '&mm=' + (parseInt($('lmm').value, 10) || 0);
+    try { await fetch(url, { method: 'POST' }); } catch (e) { }
+  };
+});
+async function liftJog(pwm) {
+  try { await fetch('/lift?action=jog&pwm=' + pwm, { method: 'POST' }); } catch (e) { }
+}
+$('ljog').oninput = () => { $('ljogv').textContent = $('ljog').value + '‰'; };
+function bindHold(el, dir) {
+  let t = 0;
+  const start = e => {
+    e.preventDefault();
+    const pwm = dir * (parseInt($('ljog').value, 10) || 600);
+    liftJog(pwm);
+    t = setInterval(() => liftJog(pwm), 100);
+  };
+  const stop = () => { clearInterval(t); t = 0; liftJog(0); };
+  el.addEventListener('pointerdown', start);
+  el.addEventListener('pointerup', stop);
+  el.addEventListener('pointerleave', stop);
+  el.addEventListener('pointercancel', stop);
+}
+bindHold($('lup'), +1);
+bindHold($('ldn'), -1);
+
+/* ---------------- 录制（浏览器端，只有画面） ---------------- */
+const recBtn = $('rec'), recMsg = $('recmsg');
+let recActive = null, recChunks = [], recStartT = 0, recTimerId = 0, recRafId = 0;
+
+function recPickType() {
+  const cands = ['video/mp4;codecs=avc1.42E01E', 'video/mp4',
+                 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  for (const t of cands) { if (window.MediaRecorder && MediaRecorder.isTypeSupported(t)) return t; }
+  return '';
+}
+function recStamp() {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+function recTick() {
+  if (!recActive) return;
+  recMsg.textContent = `录制中 ${((Date.now() - recStartT) / 1000).toFixed(1)}s（纯画面）`;
+  recTimerId = setTimeout(recTick, 500);
+}
+function recStop() {
+  if (!recActive) return;
+  const r = recActive; recActive = null;
+  clearTimeout(recTimerId);
+  cancelAnimationFrame(recRafId); recRafId = 0;
+  recBtn.textContent = '● 录制'; recBtn.classList.remove('on');
+  recMsg.textContent = '保存中…';
+  try { r.stop(); } catch (e) { recMsg.textContent = '停止失败：' + e; }
+}
+recBtn.onclick = () => {
+  if (recActive) { recStop(); return; }
+  if (!window.MediaRecorder) { recMsg.textContent = '这个浏览器不支持录制'; return; }
+  const img = $('cam');
+  const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
+  if (!W || !H) { recMsg.textContent = '还没有画面'; return; }
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  const draw = () => { try { ctx.drawImage(img, 0, 0, W, H); } catch (e) { } recRafId = requestAnimationFrame(draw); };
+  draw();
+  const type = recPickType();
+  let rec;
+  try {
+    rec = new MediaRecorder(canvas.captureStream(25),
+      { mimeType: type || undefined, videoBitsPerSecond: 4000000 });
+  } catch (e) {
+    cancelAnimationFrame(recRafId); recRafId = 0;
+    recMsg.textContent = '录制启动失败：' + e; return;
+  }
+  const mime = rec.mimeType || type || 'video/webm';
+  recChunks = [];
+  rec.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
+  rec.onstop = () => {
+    const blob = new Blob(recChunks, { type: mime });
+    recChunks = [];
+    const ext = mime.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
+    const name = 'robot_' + recStamp() + '.' + ext;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    recMsg.textContent = `已保存到下载：${name}（${(blob.size / 1048576).toFixed(1)} MB）`;
+    recMsg.className = 'muted ok';
+  };
+  rec.start(1000);
+  recActive = rec; recStartT = Date.now();
+  recBtn.textContent = '■ 停止录制'; recBtn.classList.add('on');
+  recMsg.className = 'muted warn';
+  recTick();
+};
+
+/* 初始模式 */
+modeKnob();
 </script>
-</body>
-</html>
+</body></html>
 """
 
 
@@ -1432,14 +1459,17 @@ $('r1').onclick=()=>{
   r1={...cur};
   if(!r0){ $('wbHint').textContent='先记起点'; return; }
   const dr=r1.er-r0.er, dl=r1.el-r0.el;
-  const diff=Math.abs(dr-dl)/2;
   const tpm=window._tpm||TPM0;
-  const arc=diff/tpm;
   const deg=parseFloat($('deg').value)||360;
-  // 轮子走 arc 米、车头转 deg 度 ⇒ WB = arc / (deg 换算成弧度)
-  const wb=arc/(deg*Math.PI/180);
+  const rad=deg*Math.PI/180;
+  // 原地转 θ：左右轮反向各走 (WB/2)·θ 米，编码器差 |dr-dl| = WB·θ·TPM
+  //   ⇒ WB = |dr-dl| / (TPM · θ)
+  // 旧公式先把差除以 2 再除 θ，算出来正好是 WB/2，表现就是 turn_left /
+  // push_arc 填 180° 只转 90°（角度全变成实际值的 2 倍）。
+  const wb=Math.abs(dr-dl)/(tpm*rad);
   $('wbOut').textContent='WHEEL_BASE = '+wb.toFixed(4)+' m';
-  $('wbHint').textContent='差速 '+Math.abs(dr-dl).toFixed(0)+'，每轮弧长 '+arc.toFixed(3)+'m，实转 '+deg+'°';
+  $('wbHint').textContent='差速 '+Math.abs(dr-dl).toFixed(0)+' 计数，每轮走 '
+    +(Math.abs(dr-dl)/2/tpm).toFixed(3)+'m，实转 '+deg+'° ⇒ WB='+wb.toFixed(3)+'m';
   window._wb=wb;
 };
 
@@ -1459,7 +1489,8 @@ let l0enc=null, ljTimer=null;
 function liftText(l){
   if(!l){ return '升降 —'; }
   return '升降 '+l.state_cn+'  位置 '+l.pos.toFixed(1)+'mm  编码器 '+l.enc
-       + (l.referenced?'  已设零':'  未设零');
+       + (l.referenced?'  已设零':'  未设零')
+       + (l.fault ? ('  ⚠ '+l.fault_cn) : '');
 }
 async function liftTick(){
   try{
@@ -1496,13 +1527,25 @@ $('lapply').onclick=async()=>{
   const cpm=window._cpm;
   const mx=parseFloat($('lmaxmm').value)||70;
   if(!cpm){ $('lapplyMsg').textContent='先量出 counts_per_mm'; return; }
-  await fetch('/lift?action=config&cpm='+cpm.toFixed(2)+'&max='+mx,{method:'POST'});
+  const post = async url => await (await fetch(url,{method:'POST'})).json();
+  // 固件要求先 config 再 zero；失败时把原因和固件状态都写出来，别只显示"未标定"
+  const r1 = await post('/lift?action=config&cpm='+cpm.toFixed(2)+'&max='+mx);
+  if(!r1.ok){
+    $('lapplyMsg').textContent='下发标定失败：'+(r1.msg||'');
+    $('lapplyMsg').className='warn';
+    return;
+  }
   await new Promise(r=>setTimeout(r,400));
-  await fetch('/lift?action=zero',{method:'POST'});
-  // 顺手写进 params.json，下次启动自动下发，不用每次上电重标
-  await fetch('/calib/save?cpm='+cpm.toFixed(2)+'&liftmax='+mx,{method:'POST'});
-  $('lapplyMsg').textContent='已下发并存盘：'+cpm.toFixed(2)+' counts/mm，行程 '+mx+'mm';
-  $('lapplyMsg').className='ok';
+  const r2 = await post('/lift?action=zero');
+  await post('/calib/save?cpm='+cpm.toFixed(2)+'&liftmax='+mx);
+  const L = (r2 && r2.lift) || (r1 && r1.lift) || {};
+  $('lapplyMsg').textContent = (r2.ok ? '已下发并存盘：' : '标零失败：')
+    + cpm.toFixed(2) + ' counts/mm，行程 ' + mx + 'mm'
+    + '；固件：' + (L.state_cn || '?')
+    + '，参数' + (L.configured ? '已配置' : '未配置')
+    + '，零点' + (L.referenced ? '已标' : '未标')
+    + (L.result_cn && L.result_cn !== '接受' ? '，上一条指令被拒：' + L.result_cn : '');
+  $('lapplyMsg').className = r2.ok ? 'ok' : 'warn';
 };
 </script></body></html>
 """
@@ -1522,9 +1565,6 @@ class Handler(BaseHTTPRequestHandler):
     lift_max = 0
     lf_speed = 200.0
     lift_duty_max = 1000
-    task_text = ""
-    follower: LineFollower | None = None
-    zone_params: zones.ZoneParams | None = None
     mcu: MCU | None = None
 
     def log_message(self, *args) -> None:  # 静音，别刷屏
@@ -1545,7 +1585,6 @@ class Handler(BaseHTTPRequestHandler):
                 .replace("__MAXW__", str(self.max_w))
                 .replace("__LIFTCPM__", f"{self.lift_cpm:g}" if self.lift_cpm else "")
                 .replace("__LIFTMAX__", str(self.lift_max) if self.lift_max else "")
-                .replace("__TASK__", self.task_text)
             )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/state":
@@ -1558,7 +1597,6 @@ class Handler(BaseHTTPRequestHandler):
                 "v_r": st.v_r if st else 0,
                 "error": _state.get("error", ""),
                 "lift": _lift_payload(self.mcu),
-                "run": _run_payload(),
                 "mission": _mission_payload(),
                 "vision": _vision_payload(),
             }
@@ -1797,88 +1835,19 @@ class Handler(BaseHTTPRequestHandler):
                 "application/json",
             )
             return
-
-        if u.path == "/run":
-            name = q.get("zone", [""])[0]
-            if name not in zones.ZONES:
-                self._send(
-                    400, json.dumps({"ok": False, "msg": f"没有这个区：{name}"}).encode(), "application/json"
-                )
+        if u.path == "/lf/start":
+            # 基础循迹：把控制权交给下位机循迹模块（原来的「基础」区）
+            if not self.mcu:
+                self._send(200, json.dumps({"ok": False, "msg": "没有链路"}).encode(), "application/json")
                 return
-            if self.follower is None:
-                self._send(
-                    200, json.dumps({"ok": False, "msg": "循迹控制器没初始化"}).encode(), "application/json"
-                )
-                return
-            zone = zones.make_zone(name, self.follower, self.zone_params)
-            with _run_lock:
-                _run.update(
-                    zone=name,
-                    active=True,
-                    note=f"{zones.ZONE_TITLES[name]} 启动",
-                    t0=time.monotonic(),
-                    obj=zone,
-                    done=False,
-                )
-            # 启动区域任务时顺手解除急停锁存，并让手动摇杆的旧指令失效
-            with _lock:
-                _state.update(v=0.0, w=0.0, estop=False, t=0.0)
-            self._send(
-                200, json.dumps({"ok": True, "run": _run_payload()}).encode(), "application/json"
-            )
-            return
-
-        if u.path == "/runall":
-            # 整个任务：按顺序跑完基础→A→B→C→D，一个区结束自动接下一个
-            order = q.get("zones", ["line,a,b,c,d"])[0]
-            names = [n.strip() for n in order.split(",") if n.strip() in zones.ZONES]
-            if not names:
-                self._send(400, json.dumps({"ok": False, "msg": "没有有效的区"}).encode(), "application/json")
-                return
-            with _run_lock:
-                _run["queue"] = names[1:]
-            if not _start_zone(names[0]):
-                self._send(200, json.dumps({"ok": False, "msg": "起不来"}).encode(), "application/json")
-                return
-            self._send(
-                200, json.dumps({"ok": True, "queue": names, "run": _run_payload()}).encode(), "application/json"
-            )
-            return
-
-        if u.path == "/stoprun":
-            _stop_zone("手动停止")
-            _mission_stop("网页停止")
+            self.mcu.start_line_follow()
             self._send(200, json.dumps({"ok": True}).encode(), "application/json")
             return
 
-        if u.path == "/task":
-            code = q.get("code", [""])[0].strip()
-            task = None
-            if code:
-                try:
-                    from vision.qr import parse_task
-
-                    task = parse_task(code)
-                except Exception as exc:  # noqa: BLE001
-                    self._send(
-                        200,
-                        json.dumps({"ok": False, "msg": f"{type(exc).__name__}: {exc}"}).encode(),
-                        "application/json",
-                    )
-                    return
-            if task is None:
-                self._send(
-                    200,
-                    json.dumps({"ok": False, "msg": "任务码格式不对，应该是 123+123 这种"}).encode(),
-                    "application/json",
-                )
-                return
-            with _run_lock:
-                _run["task"] = task
-            Handler.task_text = code
-            self._send(
-                200, json.dumps({"ok": True, "task": _task_text(task)}).encode(), "application/json"
-            )
+        if u.path == "/lf/stop":
+            if self.mcu:
+                self.mcu.stop()
+            self._send(200, json.dumps({"ok": True}).encode(), "application/json")
             return
 
         if u.path == "/lift":
@@ -1892,6 +1861,15 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "move":
                     self.mcu.lift_move(int(round(float(q.get("mm", ["0"])[0]))))
                 elif action == "zero":
+                    # 固件要求先下发标定才允许标零，否则回「未标定」。
+                    # 页面上直接点「标零」时这里兜底补一条 config，别让人白点。
+                    lift = self.mcu.lift
+                    if lift is None or not getattr(lift, "configured", False):
+                        if params.LIFT_COUNTS_PER_MM > 0 and params.LIFT_MAX_MM > 0:
+                            self.mcu.lift_config(
+                                params.LIFT_COUNTS_PER_MM, params.LIFT_MAX_MM
+                            )
+                            time.sleep(0.25)  # 给固件一拍时间把 config 落下去
                     self.mcu.lift_set_zero()
                 elif action == "stop":
                     self.mcu.lift_stop()
@@ -1965,8 +1943,6 @@ class Handler(BaseHTTPRequestHandler):
             # 注意这里必须真的**动了杆**（v/w 非零）才抢，否则网页 20Hz 的
             # 空闲上报（v=w=0）会每秒几十次把刚启动的剧本打掉。
             if v or w:
-                if _run["active"]:
-                    _stop_zone("摇杆接管，区域任务已停止")
                 _mission_stop("摇杆接管，剧本已停止")
 
             with _lock:
@@ -1987,8 +1963,7 @@ class Handler(BaseHTTPRequestHandler):
                         "online": online,
                         "error": _state.get("error", ""),
                         "lift": _lift_payload(self.mcu),
-                        "run": _run_payload(),
-                        "mission": _mission_payload(),
+                                        "mission": _mission_payload(),
                         "vision": _vision_payload(),
                     }
                 ).encode(),
@@ -2040,19 +2015,26 @@ def main() -> int:
         raise SystemExit(f"--cam-size 格式不对：{args.cam_size}（应该像 1280x720）")
 
     params.load_override()
+    # 轮距只影响上位机换算转角；差一倍的话 turn_left(90) 会转成 45/180
+    if not (0.17 <= params.WHEEL_BASE <= 0.35):
+        print(f"  [warn] WHEEL_BASE={params.WHEEL_BASE:.4f} m 看起来不对"
+              "（模型值 0.252）：转角会差一倍，先量两轮接地点中心距", flush=True)
 
     link = link_mod.open_link(args.port, args.baud)
     mcu = MCU(link, params.WHEEL_BASE)
-    follower = LineFollower(LineConfig(v_cruise=params.V_CRUISE))
 
     Handler.max_v = args.v_max
     Handler.max_w = args.w_max
     Handler.lift_cpm = args.lift_cpm
     Handler.lift_max = args.lift_max
     Handler.lf_speed = args.lf_speed
-    Handler.follower = follower
-    Handler.zone_params = zones.ZoneParams()
     Handler.mcu = mcu
+
+    # ---- 手机 IMU：btbridge 在 9000 端口顺带转发 FB_IMU ----
+    global _yaw
+    from imu import YawTracker
+
+    _yaw = YawTracker()
 
     # ---- 剧本：mission.py 里的 start_xxx() 由 api.py 的原语拼出来 ----
     global _mission_link, _api_mtime
@@ -2121,15 +2103,24 @@ def main() -> int:
                 v = _state["v"] if fresh else 0.0
                 w = _state["w"] if fresh else 0.0
 
-            with _run_lock:
-                zone_active = _run["active"]
-                zone = _run["obj"]
-                run_t0 = _run["t0"]
-                task = _run["task"]
-
             with _calib_lock:
                 calib_active = now < _calib["until"]
                 calib_v, calib_w = _calib["v"], _calib["w"]
+
+            # 手机 IMU：投影到重力方向积分成航向（装歪了也能用）
+            if _yaw is not None:
+                imu_sample = getattr(link, "imu", None)
+                if imu_sample is not None:
+                    try:
+                        _yaw.update(imu_sample)
+                    except Exception:  # noqa: BLE001 - IMU 坏了不能拖垮控制回路
+                        pass
+
+            # 升降标定：链路上线就下发一次，别等到进区/进剧本才发。
+            # 固件要求先 config 才允许 set_zero / move，否则回「未标定」。
+            if not lift_cfg_sent and params.LIFT_COUNTS_PER_MM > 0 and mcu.is_online():
+                mcu.lift_config(params.LIFT_COUNTS_PER_MM, params.LIFT_MAX_MM)
+                lift_cfg_sent = True
 
             if latched:
                 # 急停锁定中：只发零速，不碰模式，MCU 停在 ESTOP。
@@ -2144,61 +2135,6 @@ def main() -> int:
                 # 剧本模式：剧本只改期望值，真正下发在这里（50Hz 不中断，
                 # 剧本 wait 多久都不会让下位机看门狗刹车）
                 _mission_link.pump(mcu)
-            elif zone_active and zone is not None:
-                if not lift_cfg_sent and params.LIFT_COUNTS_PER_MM > 0 and mcu.is_online():
-                    mcu.lift_config(params.LIFT_COUNTS_PER_MM, params.LIFT_MAX_MM)
-                    lift_cfg_sent = True
-                snap = _vision_snapshot()
-                st = mcu.state
-                ctx = zones.Ctx(
-                    dt=dt,
-                    t=now - run_t0,
-                    ir=st.line_mask if st else 0,
-                    line=snap["line"],
-                    conf=snap["conf"],
-                    blocks=snap["blocks"],
-                    rings=snap["rings"],
-                    lift=mcu.lift,
-                    task=task,
-                    frame_w=snap["w"],
-                    frame_h=snap["h"],
-                    enc_l=st.enc_l if st else 0,
-                    enc_r=st.enc_r if st else 0,
-                )
-                cmd = zone.step(ctx)
-                # 升降动作由 Zone 提出请求、这里真正下发，Zone 本身不碰串口
-                lift_mm = getattr(zone, "lift_request", lambda: None)()
-                if lift_mm is not None:
-                    mcu.lift_move(int(lift_mm))
-                lower_mm = getattr(zone, "lower_request", lambda: None)()
-                if lower_mm is not None:
-                    mcu.lift_move(int(lower_mm))
-                # 跟踪段交给下位机的循迹模块，只有动作段才由上位机接管
-                if cmd.mode == "track":
-                    want = zone.track_speed if zone.track_speed is not None else Handler.lf_speed
-                    if want and want != last_lf_speed:
-                        mcu.set_lf_speed(float(want))
-                        last_lf_speed = want
-                    mcu.start_line_follow()
-                elif cmd.mode == "stop":
-                    mcu.stop()
-                else:
-                    mcu.manual(cmd.v, cmd.w)
-                with _run_lock:
-                    _run["note"] = cmd.note
-                if cmd.done:
-                    with _run_lock:
-                        queue = list(_run.get("queue") or [])
-                    if queue:
-                        # 「整个任务」模式：跑完一个区自动接下一个
-                        nxt = queue.pop(0)
-                        with _run_lock:
-                            _run["queue"] = queue
-                        _start_zone(nxt)
-                    else:
-                        _stop_zone(cmd.note)
-                        with _run_lock:
-                            _run["done"] = True
             else:
                 # MANUAL 模式按设计就是 50Hz 持续下发，不做去重——
                 # 去重会导致"从急停恢复后模式切不回来"

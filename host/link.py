@@ -43,6 +43,8 @@ class SerialLink:
         self._seq = 0
         self._sent = 0
         self.lift: p.LiftState | None = None
+        #: 桥转发过来的手机 IMU（FB_IMU），没有就是 None
+        self.imu: p.ImuState | None = None
         # 主循环按 50Hz 发速度帧，遥控页的升降按钮从 HTTP 线程发帧。
         # 不互斥的话两条帧会在串口上交错，下位机 CRC 全废、还会把车带停。
         self._wlock = threading.Lock()
@@ -95,6 +97,11 @@ class SerialLink:
                 lift = p.parse_lift_state(payload)
                 if lift is not None:
                     self.lift = lift
+            elif cmd == p.FB_IMU:
+                # 手机 App 插在同一条 TCP 流里的 IMU 遥测，不是 MCU 发的
+                imu = p.parse_imu(payload)
+                if imu is not None:
+                    self.imu = imu
         return states
 
     def close(self) -> None:

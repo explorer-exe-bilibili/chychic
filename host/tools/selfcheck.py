@@ -39,7 +39,7 @@ def main() -> int:
 
     # ---- 纯逻辑模块：缺一个就跑不起来 ----
     print("\n[模块]")
-    protocol = zones = docking = None
+    protocol = docking = None
     try:
         import protocol  # noqa: F401
 
@@ -48,20 +48,13 @@ def main() -> int:
         fail("protocol", repr(exc))
 
     try:
-        import zones  # noqa: F401
-
-        ok("zones")
-    except Exception as exc:  # noqa: BLE001
-        fail("zones", repr(exc))
-
-    try:
         import docking  # noqa: F401
 
         ok("docking")
     except Exception as exc:  # noqa: BLE001
         fail("docking", repr(exc))
 
-    for name in ("link", "mcu", "line_follow", "params", "fsm", "pid", "odometry", "logger"):
+    for name in ("link", "mcu", "line_follow", "params", "fsm", "pid", "odometry", "logger", "imu"):
         try:
             __import__(name)
             ok(name)
