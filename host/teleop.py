@@ -132,7 +132,8 @@ def _build_undistorter(frame, force: bool | None = None):
 
 
 def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
-                   undistort, stop_evt: threading.Event) -> None:
+                   undistort, stop_evt: threading.Event,
+                   save_frames: str = "", save_every: int = 10) -> None:
     """相机 -> 线/物块/圆环/tag/二维码，结果写进 _vision。
 
     单开一个线程是因为一次检测要十几毫秒，放在 50Hz 的控制回路里
@@ -145,12 +146,22 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
     from vision.blocks import draw as draw_blocks
     from vision.rings import draw as draw_rings
     from vision.tags import draw as draw_tags
+    import cv2
 
     last_seq = -1
     qr_text = ""
     frame_no = 0
     undist = None
     und_tried = False
+    save_dir = None
+    if save_frames:
+        try:
+            save_dir = Path(save_frames)
+            save_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:  # noqa: BLE001
+            print(f"  [warn] 原始帧保存目录不可用：{exc}", flush=True)
+            save_dir = None
+    save_every = max(1, int(save_every))
     while not stop_evt.is_set():
         try:
             frame, seq = cam.read()
@@ -166,6 +177,10 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
             # 先拉直再检测：圆环才像圆、tag 角点才不弯、横向偏移才和角度成正比
             if undist is not None:
                 frame = undist(frame)
+            if save_dir is not None and (frame_no - 1) % save_every == 0:
+                ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                if ok:
+                    buf.tofile(str(save_dir / f"frame_{frame_no:06d}.jpg"))
             det = line_det.detect(frame)
             blocks = block_det.detect(frame)
             rings = ring_det.detect(frame)
@@ -2240,6 +2255,8 @@ def main() -> int:
     ap.add_argument("--lift-cpm", type=float, default=0.0, help="升降标定值 counts/mm，0 表示还没标")
     ap.add_argument("--lift-max", type=int, default=0, help="升降软件行程上限 mm，0 表示还没标")
     ap.add_argument("--lf-speed", type=float, default=120.0, help="循迹模块前进速度 mm/s，默认与固件一致")
+    ap.add_argument("--save-frames", default="", help="每隔 --save-every 帧把去畸变后的原始画面存到该目录，用于离线调参")
+    ap.add_argument("--save-every", type=int, default=10, help="--save-frames 的抽帧间隔（帧），默认 10")
     ap.add_argument(
         "--camera",
         default="",
@@ -2335,7 +2352,8 @@ def main() -> int:
             threading.Thread(
                 target=_vision_worker,
                 args=(cam, LineDetector(), BlockDetector(), RingDetector(),
-                      TagDetector(), QRReader(), args.undistort, vision_stop),
+                      TagDetector(), QRReader(), args.undistort, vision_stop,
+                      args.save_frames, args.save_every),
                 name="vision",
                 daemon=True,
             ).start()
