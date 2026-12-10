@@ -732,46 +732,38 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                 # 偏得多 → 转正没用（横向挪不过去），必须**退开一段**，
                 # 退的时候反打方向盘，退完再让正常接近段带方向挪过去。
                 ok = 0
-                # 原地转只能修航向，修不了横向位移；横向偏大时直接退开重来。
-                lateral = abs(float(target.get("skew", 0.0)))
-                big = abs(err) > big_err or lateral > max(center_tol * 1.5, 0.04)
-                if not big and rotating_since is None:
-                    rotating_since = time.monotonic()
-                    note(f"{name}：贴住了但偏 {err:+.2f}，原地转正")
+                # 贴脸距离不要原地转：实测转 1.2s 会把剩下的靶标转出视野，
+                # 反而丢目标。先退开，退的这段时间视野会变宽，再修正/接近。
+                rotating_since = None
+                if not backoff or retries >= backoff_max:
                     _c().go(0.0, 0.0)
-                elif not big and time.monotonic() - rotating_since < rotate_time:
-                    _c().go(0.0, _steer(err, w_gain, w_max))
-                else:
-                    rotating_since = None
-                    if not backoff or retries >= backoff_max:
-                        _c().go(0.0, 0.0)
-                        note(f"{name}：太近了还没对准（off={err:+.2f}），停")
-                        return AlignResult(False, "close_misaligned", err,
-                                           retries, elapsed())
-                    retries += 1
-                    note(f"{name}：贴太近没对正（off={err:+.2f}），退 {backoff_mm:.0f}mm 重来"
-                         f"（{retries}/{backoff_max}）")
-                    # 横向偏差时：先原地反打一个可见的小角度，再**直着**倒车。
-                    # 直退时车尾会沿着反打后的航向横向移动；原地转本身不改横向，
-                    # 但它是直退前必须的“掉头”一步，幅度约 0.4s * 0.3 ≈ 7°。
-                    basis = float(target.get("skew", 0.0))
-                    if abs(basis) < 1e-6 and int(target.get("count", 3)) < 3:
-                        # 只看到 1~2 个时 skew 恒为 0，用可见目标的真实 offset 当反打方向。
-                        basis = err
-                    lateral_backoff = abs(basis) > max(center_tol * 1.5, 0.04)
-                    if lateral_backoff:
-                        # 角度随横向误差放大：0.08 约 0.9s*0.4≈20°，170mm 直退
-                        # 能横移约 58mm；退完再反打回原航向，形成三点掉头。
-                        turn_w = 0.40 if basis > 0 else -0.40
-                        turn_time = min(1.20, max(0.70, 0.50 + 5.0 * abs(basis)))
-                        note(f"{name}：横向偏 {basis:+.2f}，先反打 {turn_time:.2f}s 再倒车")
-                        turn_in_place(turn_w, turn_time)
-                    go_mm(-abs(backoff_mm), v=abs(backoff_v), w=0.0,
-                          timeout=abs(backoff_mm) / 1000.0 / abs(backoff_v) * 3.0 + 2.0)
-                    if lateral_backoff:
-                        note(f"{name}：退完转回航向再接近")
-                        turn_in_place(-turn_w, turn_time)
-                    continue
+                    note(f"{name}：太近了还没对准（off={err:+.2f}），停")
+                    return AlignResult(False, "close_misaligned", err,
+                                       retries, elapsed())
+                retries += 1
+                note(f"{name}：贴太近没对正（off={err:+.2f}），退 {backoff_mm:.0f}mm 重来"
+                     f"（{retries}/{backoff_max}）")
+                # 横向偏差时：先原地反打一个可见的小角度，再**直着**倒车。
+                # 直退时车尾会沿着反打后的航向横向移动；原地转本身不改横向，
+                # 但它是直退前必须的“掉头”一步，幅度约 0.5~1.2s * 0.4 ≈ 16~27°。
+                basis = float(target.get("skew", 0.0))
+                if abs(basis) < 1e-6 and int(target.get("count", 3)) < 3:
+                    # 只看到 1~2 个时 skew 恒为 0，用可见目标的真实 offset 当反打方向。
+                    basis = err
+                lateral_backoff = abs(basis) > max(center_tol * 1.5, 0.04)
+                if lateral_backoff:
+                    # 角度随横向误差放大：0.08 约 0.9s*0.4≈20°，170mm 直退
+                    # 能横移约 58mm；退完再反打回原航向，形成三点掉头。
+                    turn_w = 0.40 if basis > 0 else -0.40
+                    turn_time = min(1.20, max(0.70, 0.50 + 5.0 * abs(basis)))
+                    note(f"{name}：横向偏 {basis:+.2f}，先反打 {turn_time:.2f}s 再倒车")
+                    turn_in_place(turn_w, turn_time)
+                go_mm(-abs(backoff_mm), v=abs(backoff_v), w=0.0,
+                      timeout=abs(backoff_mm) / 1000.0 / abs(backoff_v) * 3.0 + 2.0)
+                if lateral_backoff:
+                    note(f"{name}：退完转回航向再接近")
+                    turn_in_place(-turn_w, turn_time)
+                continue
             else:
                 ok = 0
                 rotating_since = None
