@@ -21,7 +21,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -53,6 +55,145 @@ COLOR_CN = {
 A_COLORS = ("red", "yellow")
 #: B/C 区会出现的三种颜色。
 BC_COLORS = ("green", "darkblue", "lightblue")
+
+#: 标定页现采 HSV 范围写在这个文件里（与 teleop.py 同目录，即 host/color_calib.json）。
+#: 格式：{"green": [[h_lo, s_lo, v_lo], [h_hi, s_hi, v_hi]], ...}
+COLOR_CALIB_FILE = Path(__file__).resolve().parents[1] / "color_calib.json"
+
+#: 模块导入时先把出厂默认值备份一份，标定页「恢复默认」用它还原。
+#: 嵌套都是 tuple，浅拷贝足够，之后改 COLOR_RANGES 不会动到这里。
+DEFAULT_COLOR_RANGES: dict[str, tuple] = {
+    name: tuple(ranges) for name, ranges in COLOR_RANGES.items()
+}
+
+
+def _coerce_triplet(value, h_high: int = 179, sv_high: int = 255) -> tuple:
+    """把 [h, s, v] 这样的三元素序列转成合法 tuple。
+
+    参数：
+        value：待转换的序列，长度必须为 3。
+        h_high：H 分量的上限，默认 179（OpenCV 的 H 是 0~179）。
+        sv_high：S、V 分量的上限，默认 255。
+    返回：
+        (int, int, int)，H 夹在 0~h_high，S/V 夹在 0~sv_high。
+    异常：
+        ValueError / TypeError：长度不对或不是数字时抛出，由调用方兜住。
+    """
+    seq = list(value)
+    if len(seq) != 3:
+        raise ValueError("HSV 范围要三个数")
+    out = []
+    for index, item in enumerate(seq):
+        high = h_high if index == 0 else sv_high
+        number = int(round(float(item)))
+        out.append(max(0, min(high, number)))
+    return tuple(out)
+
+
+def load_color_ranges(path: str | Path | None = None) -> int:
+    """启动时读 color_calib.json，把现采范围覆盖进 COLOR_RANGES。
+
+    文件不存在、JSON 坏了、某个颜色格式不对，都只是跳过，绝不让 teleop
+    起不来；格式对的颜色才会覆盖默认值。
+
+    参数：
+        path：标定文件路径；None 用模块级的 COLOR_CALIB_FILE。
+    返回：
+        成功覆盖的颜色个数（int）；文件不存在/读不了返回 0。
+    """
+    target = Path(path) if path is not None else COLOR_CALIB_FILE
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - 没有文件/坏文件都按默认值跑
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+
+    loaded = 0
+    for name, entry in raw.items():
+        if name not in COLOR_RANGES:
+            continue  # 多出来的键（手写的备注之类）直接忽略
+        try:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                continue
+            lower = _coerce_triplet(entry[0])
+            upper = _coerce_triplet(entry[1])
+            if lower[0] > upper[0] or lower[1] > upper[1] or lower[2] > upper[2]:
+                continue
+        except (TypeError, ValueError):
+            continue
+        COLOR_RANGES[name] = ((lower, upper),)
+        loaded += 1
+    return loaded
+
+
+def save_color_range(name: str, lower, upper,
+                     path: str | Path | None = None) -> tuple[bool, str]:
+    """保存一种颜色的 HSV 范围，并立即更新内存里的 COLOR_RANGES。
+
+    写文件失败不会抛异常（标定页只需显示一句提示），但内存里的范围仍会
+    尽量更新，这样即使磁盘只读，当前这一箱也能先跑起来。
+
+    参数：
+        name：颜色名，必须在 COLOR_RANGES 里（green/darkblue/lightblue 等）。
+        lower：HSV 下限，长度 3 的序列。
+        upper：HSV 上限，长度 3 的序列。
+        path：标定文件路径；None 用模块级的 COLOR_CALIB_FILE。
+    返回：
+        (是否成功写盘, 提示文字)；失败时提示文字非空。
+    """
+    if name not in COLOR_RANGES:
+        return False, f"没有这个颜色：{name}"
+    try:
+        lo = _coerce_triplet(lower)
+        hi = _coerce_triplet(upper)
+    except (TypeError, ValueError) as exc:
+        return False, f"HSV 范围格式不对：{exc}"
+    if lo[0] > hi[0] or lo[1] > hi[1] or lo[2] > hi[2]:
+        return False, "下限比上限还大，检查输入"
+
+    COLOR_RANGES[name] = ((lo, hi),)
+
+    target = Path(path) if path is not None else COLOR_CALIB_FILE
+    try:
+        data: dict = {}
+        try:
+            old_data = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(old_data, dict):
+                data = old_data
+        except Exception:  # noqa: BLE001 - 旧文件坏了就重写一份
+            data = {}
+        data[name] = [list(lo), list(hi)]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                          encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001 - 磁盘问题不能拖垮检测
+        return False, f"内存已更新，但写 {target.name} 失败：{exc}"
+    return True, ""
+
+
+def reset_color_ranges(path: str | Path | None = None) -> tuple[bool, str]:
+    """恢复出厂默认 HSV 范围，并删掉 color_calib.json（下次启动也是默认值）。
+
+    参数：
+        path：标定文件路径；None 用模块级的 COLOR_CALIB_FILE。
+    返回：
+        (是否成功, 提示文字)；删文件失败不算致命，会在提示里写出来。
+    """
+    COLOR_RANGES.clear()
+    COLOR_RANGES.update(DEFAULT_COLOR_RANGES)
+
+    target = Path(path) if path is not None else COLOR_CALIB_FILE
+    try:
+        if target.exists():
+            target.unlink()
+    except Exception as exc:  # noqa: BLE001
+        return False, f"已恢复默认，但删 {target.name} 失败：{exc}"
+    return True, ""
+
+
+#: 模块导入时就应用 color_calib.json（存在且格式对才覆盖）。
+load_color_ranges()
 
 
 @dataclass(frozen=True)

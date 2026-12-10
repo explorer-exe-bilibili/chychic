@@ -59,6 +59,11 @@ TAKEOVER_S = 0.5
 #: 用的就是那三个），其余候选不画，免得满屏重叠的蓝圈。--no-ring-overlay 可关。
 DRAW_RING_OVERLAY = True
 
+#: /demo 的「严格检测」开关，默认开（考核现场只信证据够硬的检测结果）。
+#: 只影响网页显示、视频标注和 /demo/data，**不影响 _vision['rings']/['lanes']**，
+#: 剧本和 AlignThree 仍拿原始检测结果。GET /demo/strict?on=0|1 可切换。
+_strict_display = True
+
 #: 二维码每隔几帧找一次。QRCodeDetector 一次二三十毫秒，每帧都找会把
 #: 视觉线程的节奏拖垮；而且只在启动区需要，拿到一次就不再找了。
 QR_EVERY = 5
@@ -71,10 +76,14 @@ _vision = {
     "rows": 0,
     "blocks": [],
     "rings": [],
+    #: 严格模式过滤后的圆环/双边线，只给网页显示和视频标注用；
+    #: 上面两组原始值留给 MissionLink.snapshot()，剧本不受严格开关影响。
+    "rings_display": [],
     "tags": [],
     #: 双边车道线（vision.line.DualLane）。接口没落地/没检测到都是 None，
     #: 考核页靠 lanes_ready 区分「未就绪」和「未检测」。
     "lanes": None,
+    "lanes_display": None,
     "qr": "",
     "seq": 0,
     "w": 640,
@@ -82,6 +91,9 @@ _vision = {
     "t": 0.0,
     "err": "",
     "frame": None,
+    #: 去畸变后缩放过的干净画面（BGR，短边约 360），标定页现采 HSV 用。
+    #: 没有相机时保持 None。
+    "raw_small": None,
 }
 _vision_lock = threading.Lock()
 
@@ -179,6 +191,245 @@ def _dual_draw(frame, lane):
         return frame
 
 
+# ---------------------------------------------------------------- 严格显示过滤
+def _obj_get(obj, name: str, default=None):
+    """从 dataclass / 普通对象 / dict 里取一个字段，取不到返回 default。
+
+    参数：
+        obj：vision 的 Ring / DualLane，或它们的 dict 版本。
+        name：字段名。
+        default：字段缺失或值为 None 时返回什么。
+    返回：
+        字段值；两种载体都没有该字段时返回 default。
+    """
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        got = obj.get(name, default)
+    else:
+        got = getattr(obj, name, default)
+    return default if got is None else got
+
+
+def _strict_rings(rings) -> list:
+    """严格模式的圆环过滤：只放行「3 个环、编号 1/2/3、证据够硬」的结果。
+
+    规则（必须同时满足，否则返回空列表）：
+        - 正好 3 个环；
+        - 编号集合正好是 {1, 2, 3}；
+        - 每个环 score >= 0.55；
+        - 每个环 circles >= 3（真环径向一般能看到 4~8 道）。
+
+    白布/铲子这类画面偶尔会蹦出 1~2 个 number=0（页面上显示 #?）的假环，
+    它们在严格模式下会被整组丢掉；宽松模式原样返回 0~3 个（含 #?）。
+
+    参数：
+        rings：Ring 列表，或字段同名的 dict 列表。
+    返回：
+        list：严格合格时返回原列表（同一批对象），否则返回 []。
+    """
+    items = list(rings or [])
+    if len(items) != 3:
+        return []
+
+    numbers = []
+    for ring in items:
+        # Ring 用 number；有的轻量 dict 版本可能写成 count，两种都兼容
+        raw_number = _obj_get(ring, "number")
+        if raw_number is None:
+            raw_number = _obj_get(ring, "count", 0)
+        try:
+            numbers.append(int(raw_number))
+        except (TypeError, ValueError):
+            return []
+    if sorted(numbers) != [1, 2, 3]:
+        return []
+
+    for ring in items:
+        try:
+            score = float(_obj_get(ring, "score", 0.0))
+            circles = int(_obj_get(ring, "circles", 0))
+        except (TypeError, ValueError):
+            return []
+        if score < 0.55 or circles < 3:
+            return []
+    return items
+
+
+def _strict_lanes(lane):
+    """严格模式的双边线过滤：证据不足的一律当「未检测」。
+
+    规则（必须同时满足，否则返回 None）：
+        - left、right 都非 None；
+        - confidence >= 0.55；
+        - rows >= 30；
+        - width 在 0.15~0.70（画面归一化宽度；白布上误报的 0.75 会被拒）；
+        - left_pts / right_pts 各至少 20 个点；
+        - left、right 参考行的 x 都在 [-0.98, 0.98]。
+
+    参数：
+        lane：DualLane，或字段同名的 dict；None 直接返回 None。
+    返回：
+        合格时返回原对象，否则返回 None。
+    """
+    if lane is None:
+        return None
+
+    left = _obj_get(lane, "left")
+    right = _obj_get(lane, "right")
+    if left is None or right is None:
+        return None
+    try:
+        left = float(left)
+        right = float(right)
+        confidence = float(_obj_get(lane, "confidence", 0.0))
+        width = float(_obj_get(lane, "width", -1.0))
+        rows = _obj_get(lane, "rows", 0)
+        rows = len(rows) if isinstance(rows, (list, tuple)) else int(rows)
+    except (TypeError, ValueError):
+        return None
+
+    if confidence < 0.55 or rows < 30:
+        return None
+    if not (0.15 <= width <= 0.70):
+        return None
+    if not (-0.98 <= left <= 0.98) or not (-0.98 <= right <= 0.98):
+        return None
+
+    try:
+        left_pts = list(_obj_get(lane, "left_pts", ()) or ())
+        right_pts = list(_obj_get(lane, "right_pts", ()) or ())
+    except TypeError:
+        return None
+    if len(left_pts) < 20 or len(right_pts) < 20:
+        return None
+    return lane
+
+
+# ---------------------------------------------------------------- 物料颜色标定
+#: 标定页中央方框对应的 ROI：(x0, x1, y0, y1)，都是画面宽/高的比例。
+#: 页面上的虚线框正好是 left/top 30%、宽/高 40%，两边必须保持一致。
+COLOR_ROI = (0.30, 0.70, 0.30, 0.70)
+
+
+def _small_frame(frame, short_side: int = 360):
+    """把去畸变后的画面缩到短边约 short_side，给标定页现采颜色用。
+
+    只缩不放：相机本来就只有 320x240 时原样返回，避免放大插值污染 HSV。
+
+    参数：
+        frame：BGR 画面（numpy.ndarray），允许为 None。
+        short_side：目标短边像素，默认 360。
+    返回：
+        缩放后的 BGR 画面；frame 为空或缩放失败返回 None。
+    """
+    if frame is None:
+        return None
+    try:
+        import cv2
+
+        height, width = frame.shape[:2]
+        if height <= 0 or width <= 0:
+            return None
+        current = min(height, width)
+        if current <= short_side:
+            return frame
+        scale = short_side / float(current)
+        size = (max(1, int(round(width * scale))),
+                max(1, int(round(height * scale))))
+        return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+    except Exception:  # noqa: BLE001 - 标定缓存失败不影响检测
+        return None
+
+
+def _color_range_from_roi(frame_bgr, roi: tuple = COLOR_ROI) -> dict:
+    """从画面中心 ROI 统计 HSV 范围，供标定页现采绿/深蓝/浅蓝物料。
+
+    ROI 按画面比例给，默认和页面预览上的中央虚线框完全一致。只统计
+    S>=70 且 V>=40 的像素（滤掉白布/地面的低饱和背景），再取 H/S/V 的
+    p2/p98 作为物料主体范围：
+        H：p2-6 ~ p98+6，夹在 0~179；
+        S：lower=max(30, p2-30) ~ 255；
+        V：lower=max(20, p2-30) ~ 255。
+
+    参数：
+        frame_bgr：BGR 画面（也接受灰度/BGRA，会先转成 BGR）。
+        roi：ROI 比例 (x0, x1, y0, y1)，默认 COLOR_ROI。
+    返回：
+        dict：
+            ok      : 是否采到足够像素；
+            msg     : 失败原因（ok=True 时为空串）；
+            lower   : [h, s, v] 下限；
+            upper   : [h, s, v] 上限；
+            median  : 框内颜色像素的 [h, s, v] 中位数；
+            pixels  : 参与统计的像素数。
+        失败时只保证 ok/msg/pixels 存在，调用方别假设 lower 一定有。
+    """
+    if frame_bgr is None:
+        return {"ok": False, "msg": "没有相机画面，先接上相机再标定", "pixels": 0}
+    try:
+        import cv2
+        import numpy as np
+
+        image = np.asarray(frame_bgr)
+        if image.ndim == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        elif image.ndim == 3 and image.shape[2] == 4:
+            image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+        elif image.ndim != 3 or image.shape[2] != 3:
+            return {"ok": False, "msg": "画面格式不认识（要 BGR 三通道）", "pixels": 0}
+        if image.size == 0:
+            return {"ok": False, "msg": "画面是空的", "pixels": 0}
+
+        height, width = image.shape[:2]
+        try:
+            x0, x1, y0, y1 = (float(v) for v in roi)
+        except (TypeError, ValueError):
+            return {"ok": False, "msg": "ROI 格式不对", "pixels": 0}
+        x0 = min(max(x0, 0.0), 1.0)
+        x1 = min(max(x1, 0.0), 1.0)
+        y0 = min(max(y0, 0.0), 1.0)
+        y1 = min(max(y1, 0.0), 1.0)
+        xa, xb = int(round(width * x0)), int(round(width * x1))
+        ya, yb = int(round(height * y0)), int(round(height * y1))
+        xa, xb = max(0, min(xa, width - 1)), max(0, min(xb, width))
+        ya, yb = max(0, min(ya, height - 1)), max(0, min(yb, height))
+        if xb - xa < 2 or yb - ya < 2:
+            return {"ok": False, "msg": "中央框太小，检查画面分辨率", "pixels": 0}
+
+        crop = image[ya:yb, xa:xb]
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        # 低饱和（白布/地面）和过暗（黑铲子）的像素不参与统计
+        mask = (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 40)
+        pixels = int(np.count_nonzero(mask))
+        if pixels < 200:
+            return {"ok": False,
+                    "msg": "框内颜色像素太少，把物料放近/放中间",
+                    "pixels": pixels}
+
+        hue = hsv[:, :, 0][mask].astype(np.float64)
+        sat = hsv[:, :, 1][mask].astype(np.float64)
+        val = hsv[:, :, 2][mask].astype(np.float64)
+        h2, h98 = np.percentile(hue, [2, 98])
+        s2 = float(np.percentile(sat, 2))
+        v2 = float(np.percentile(val, 2))
+
+        lower = [int(max(0, min(179, round(h2 - 6)))),
+                 int(max(30, min(255, round(s2 - 30)))),
+                 int(max(20, min(255, round(v2 - 30))))]
+        upper = [int(max(0, min(179, round(h98 + 6)))), 255, 255]
+        if lower[0] > upper[0]:  # 色相跨 0 时 p2/p98 的冗余可能反过来
+            lower[0], upper[0] = upper[0], lower[0]
+        median = [int(round(float(np.median(hue)))),
+                  int(round(float(np.median(sat)))),
+                  int(round(float(np.median(val))))]
+        return {"ok": True, "msg": "", "lower": lower, "upper": upper,
+                "median": median, "pixels": pixels}
+    except Exception as exc:  # noqa: BLE001 - 标定接口不能把服务弄挂
+        return {"ok": False, "msg": f"统计算不出来：{type(exc).__name__}: {exc}",
+                "pixels": 0}
+
+
 def _build_undistorter(frame, force: bool | None = None):
     """按**第一帧的实际分辨率**建去畸变器，失败就降级成原始画面。
 
@@ -258,6 +509,9 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
             # 先拉直再检测：圆环才像圆、tag 角点才不弯、横向偏移才和角度成正比
             if undist is not None:
                 frame = undist(frame)
+            # 标定页现采颜色用：每帧留一份去畸变后的干净小图（短边约 360）。
+            # 缩放只要不到 1ms，和检测流水线并行不了但也不值得省。
+            raw_small = _small_frame(frame)
             if save_dir is not None and (frame_no - 1) % save_every == 0:
                 ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
                 if ok:
@@ -265,18 +519,25 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
             det = line_det.detect(frame)
             # 双边线：接口可能还没落地，_dual_detect 里延迟 import + 吞异常，
             # 拿不到就是 None，页面显示「双边线未就绪」，不影响其它检测。
-            lanes = _dual_detect(frame)
+            lanes_all = _dual_detect(frame)
             blocks = block_det.detect(frame)
-            rings = ring_det.detect(frame)
+            rings_all = ring_det.detect(frame)
             tags = tag_det.detect(frame) if tag_det is not None else []
             if qr_reader is not None and not qr_text and frame_no % QR_EVERY == 0:
                 qr_text = qr_reader.read(frame) or ""
+            # 严格过滤只做给「显示」：_vision['rings']/['lanes'] 保持原始结果，
+            # MissionLink.snapshot() 和剧本拿到的永远是未过滤的数据。
+            rings_display = (_strict_rings(rings_all) if _strict_display
+                             else rings_all)
+            lanes_display = (_strict_lanes(lanes_all) if _strict_display
+                             else lanes_all)
             # 画好再存：网页上看到的就是「检测结果」，不用再猜它认到了什么
             # 只画控制器真正会用的那三个环（半径最大的三个，和 align_three 取法一致）。
             # 霍夫会把每个靶标的每一道印环都当成独立靶标，全画出来就是一堆重叠
-            # 的蓝圈，看不出哪个是实际用的。
+            # 的蓝圈，看不出哪个是实际用的。严格模式下白布上的 #? 假环不画。
             shown_rings = ([] if not DRAW_RING_OVERLAY
-                           else sorted(rings, key=lambda r: r.radius, reverse=True)[:3])
+                           else sorted(rings_display, key=lambda r: r.radius,
+                                       reverse=True)[:3])
             annotated = draw_tags(
                 draw_rings(draw_blocks(frame, blocks), shown_rings), tags)
             # 共享视频只画物料/圆环/tag。视觉循迹线（_overlay 的绿色竖线 +
@@ -290,9 +551,11 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                     conf=det.confidence if det else 0.0,
                     curve=det.curve if det else 0.0,
                     rows=int(det.rows) if det else 0,
-                    lanes=lanes,
+                    lanes=lanes_all,
+                    lanes_display=lanes_display,
                     blocks=blocks,
-                    rings=rings,
+                    rings=rings_all,
+                    rings_display=rings_display,
                     tags=tags,
                     qr=qr_text,
                     seq=seq,
@@ -301,6 +564,7 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                     t=time.monotonic(),
                     err="",
                     frame=annotated,
+                    raw_small=raw_small,
                 )
         except Exception as exc:  # noqa: BLE001
             with _vision_lock:
@@ -420,7 +684,8 @@ def _vision_payload() -> dict:
         "line": None if snap["line"] is None else round(snap["line"], 3),
         "conf": round(snap["conf"], 2),
         "blocks": len(snap["blocks"]),
-        "rings": len(snap["rings"]),
+        # 主页面 /state 的圆环计数也按显示规则来（严格模式不把假环算进去）
+        "rings": len(snap.get("rings_display") or []),
         "tags": [t.tag_id for t in snap.get("tags") or []],
         "qr": snap.get("qr", ""),
         "dist": None if dist is None else int(round(dist)),
@@ -878,6 +1143,8 @@ def _demo_empty(error: str = "") -> dict:
         "mode": -1,
         "lf_state": -1,
         "estop": bool(_state.get("estop")),
+        # 严格开关即使后端异常也要让页面读得到，切换逻辑才不会卡住
+        "strict": bool(_strict_display),
         "error": error,
         "vision": {
             "line": None, "conf": 0.0, "curve": 0.0, "rows": 0, "age": 1e9,
@@ -935,8 +1202,9 @@ def _demo_payload(mcu: "MCU | None") -> dict:
         except (AttributeError, TypeError, ValueError):
             continue  # 坏掉的一个物料不该让整页空白
 
-    # -- C 区圆环：距离用地面标定，一帧只读一次映射表 --
-    all_rings = snap.get("rings") or []
+    # -- C 区圆环：距离用地面标定，一帧只读一次映射表。
+    # 考核页显示严格过滤后的 rings_display；剧本仍用 _vision['rings']。
+    all_rings = snap.get("rings_display") or []
     try:
         from vision.distance import ring_distances_mm
 
@@ -973,9 +1241,11 @@ def _demo_payload(mcu: "MCU | None") -> dict:
         except Exception:  # noqa: BLE001
             qr_task = None
 
-    # -- 双边线：这里也是延迟 import；接口没就绪就给 None + lanes_ready=False --
+    # -- 双边线：这里也是延迟 import；接口没就绪就给 None + lanes_ready=False。
+    # 严格模式下用 lanes_display（证据不足的误报已被 _strict_lanes 过滤成 None）。
     detect_lanes, _draw_lanes = _lane_fns()
-    lanes = _lane_dict(snap.get("lanes")) if detect_lanes is not None else None
+    lanes = (_lane_dict(snap.get("lanes_display")) if detect_lanes is not None
+             else None)
 
     # -- 串口链路统计（有的链路没有 stats，或属性会抛异常） --
     stats: dict = {}
@@ -1013,6 +1283,7 @@ def _demo_payload(mcu: "MCU | None") -> dict:
         "mode": serial["mode"],
         "lf_state": serial["lf_state"],
         "estop": bool(_state.get("estop")),
+        "strict": bool(_strict_display),
         "error": str(_state.get("error") or ""),
         "vision": {
             "line": None if snap.get("line") is None else round(float(snap["line"]), 3),
@@ -1826,6 +2097,30 @@ CALIB_PAGE = r"""<!DOCTYPE html>
 <div class="hint" style="margin-top:-6px">"未标"不代表不能用，只代表用的是 <code>params.py</code> 里的默认值——
 默认值是按模型/上一次实测推算的，换了轮子或改了相机支架就会偏。</div>
 
+<h2>🎨 物料颜色标定（B 区，现采 HSV）</h2>
+<div class="box">
+  <div class="hint">把<b>绿 / 深蓝 / 浅蓝</b>物料放进画面中央虚线方框，点对应按钮。
+  只统计框内 S≥70、V≥40 的像素，取 H/S/V 的 p2/p98 后自动留余量，
+  写进 <code>host/color_calib.json</code>，<b>B 区卡片下一帧生效</b>（不用重启）。</div>
+  <div style="position:relative;width:100%;max-width:420px;margin:10px auto 0">
+    <img id="calCam" src="/video" alt="camera"
+         style="width:100%;height:auto;display:block;border-radius:6px;background:#05070a">
+    <!-- 中央框和 /calib/color 的 ROI 完全一致：left/top 30%，宽/高 40% -->
+    <div style="position:absolute;left:30%;top:30%;width:40%;height:40%;
+                border:2px dashed rgba(255,255,255,.8);border-radius:4px;
+                background:rgba(79,195,247,.10);pointer-events:none"></div>
+  </div>
+  <div class="hint" id="calCamHint">相机画面加载中…（看不到画面时检查启动参数 --camera）</div>
+  <div class="row">
+    <button id="cal-g">绿色</button>
+    <button id="cal-db">深蓝</button>
+    <button id="cal-lb">浅蓝</button>
+    <button id="cal-reset">恢复默认</button>
+  </div>
+  <div class="hint" id="colorOut" style="color:#4fc3f7;font-size:14px;margin-top:8px">—</div>
+  <div class="hint" id="colorMsg"></div>
+</div>
+
 <h2>⓪ 相机标定（测距用，有 fx 就不用管下面这步）</h2>
 <div class="box">
   <div class="hint">棋盘格标定给出像素焦距 <b>fx</b>，测距就是
@@ -1973,6 +2268,19 @@ setInterval(tick,100); tick();
 async function camStatus(){
   try{
     const r=await (await fetch('/calib/status')).json();
+    // 颜色标定卡片：有相机就提示把物料放框里，没有就提示怎么开
+    const hasCam = r.camera !== false;
+    const calCam = $('calCam'), calHint = $('calCamHint');
+    // 画面始终显示：没相机时 /video 给的是 "no camera" 占位图，
+    // 下面再用文字说明怎么开相机；不把 <img> 藏掉，免得相机刚启动
+    // 还没出第一帧时页面看起来像坏了。
+    if(calCam) calCam.style.display = 'block';
+    if(calHint){
+      calHint.textContent = hasCam
+        ? '把物料放进中央虚线框再点颜色按钮（框和采样 ROI 一致）'
+        : '没有相机画面：启动时加 --camera 0 / uvc，或检查摄像头连接';
+      calHint.className = hasCam ? 'hint' : 'hint warn';
+    }
     if(r.ok){
       $('camOut').textContent='fx '+r.fx.toFixed(0)+'　'+r.width+'x'+r.height;
       let hint='重投影误差 '+(r.mean_error===null?'?':r.mean_error.toFixed(2))+' px　'
@@ -2105,6 +2413,56 @@ $('lapply').onclick=async()=>{
     + (L.result_cn && L.result_cn !== '接受' ? '，上一条指令被拒：' + L.result_cn : '');
   $('lapplyMsg').className = r2.ok ? 'ok' : 'warn';
 };
+
+// ---- 物料颜色标定（写 color_calib.json，B 区下一帧生效） -----------------
+const COLOR_CN = {green:'绿色', darkblue:'深蓝', lightblue:'浅蓝'};
+
+async function calColor(name){
+  const out=$('colorOut'), msg=$('colorMsg');
+  out.textContent='采集中…'; msg.textContent=''; msg.className='hint';
+  try{
+    const r=await (await fetch('/calib/color?name='+encodeURIComponent(name))).json();
+    if(!r.ok){
+      out.textContent='—';
+      msg.textContent=r.msg||'采样失败';
+      msg.className='hint warn';
+      return;
+    }
+    const lo=r.lower||[], hi=r.upper||[], med=r.median||[];
+    out.textContent=(COLOR_CN[name]||name)+'  H '+lo[0]+'~'+hi[0]
+      +'　S '+lo[1]+'~'+hi[1]+'　V '+lo[2]+'~'+hi[2];
+    msg.textContent='已保存，B 区卡片下一帧生效（中位 H/S/V = '+med.join('/')
+      +'，像素 '+r.pixels+'）';
+    msg.className='hint ok';
+  }catch(e){
+    out.textContent='—';
+    msg.textContent='请求失败：'+e;
+    msg.className='hint warn';
+  }
+}
+$('cal-g').onclick=()=>calColor('green');
+$('cal-db').onclick=()=>calColor('darkblue');
+$('cal-lb').onclick=()=>calColor('lightblue');
+
+$('cal-reset').onclick=async()=>{
+  const out=$('colorOut'), msg=$('colorMsg');
+  try{
+    const r=await (await fetch('/calib/color/reset')).json();
+    out.textContent='—';
+    msg.textContent=r.ok?'已恢复默认 HSV 范围（已删 color_calib.json）':('恢复失败：'+(r.msg||''));
+    msg.className='hint '+(r.ok?'ok':'warn');
+  }catch(e){
+    msg.textContent='请求失败：'+e;
+    msg.className='hint warn';
+  }
+};
+
+const calCam=$('calCam');
+if(calCam) calCam.addEventListener('error',()=>{
+  const h=$('calCamHint');
+  if(h){ h.textContent='相机画面断了（检查 --camera / 摄像头连接）'; h.className='hint warn'; }
+  window.setTimeout(()=>{ calCam.src='/video?r='+Date.now(); },2000);
+});
 </script></body></html>
 """
 
@@ -2136,6 +2494,14 @@ header .sp{flex:1}
   font-variant-numeric:tabular-nums}
 a.pill{text-decoration:none;cursor:pointer;font-size:13px;padding:5px 12px}
 a.pill:hover{color:var(--text);border-color:#3b4753}
+/* 严格检测开关：放在头部，评委一眼能看到现在用的是哪套规则 */
+.switch{display:inline-flex;align-items:center;gap:7px;font-size:13px;
+  color:var(--muted);background:var(--panel2);border:1px solid var(--line);
+  border-radius:999px;padding:4px 11px;cursor:pointer;user-select:none;
+  white-space:nowrap}
+.switch input{width:15px;height:15px;margin:0;accent-color:var(--accent);
+  cursor:pointer}
+.switch.on{color:var(--text);border-color:#3b5a7a;background:#152433}
 .pill.ok{color:#b9f5cf;border-color:#2c5b3c;background:#15261c}
 .pill.bad{color:#ffc9c4;border-color:#5e2a26;background:#2a1716}
 main{display:grid;gap:10px;grid-template-columns:1fr;align-items:start}
@@ -2214,6 +2580,10 @@ td.miss{color:#6b7783}
   <span class="t">算法组中期考核 · 实时检测</span>
   <span id="clock" class="pill">—</span>
   <span class="sp"></span>
+  <label class="switch on" id="strict-wrap"
+         title="严格检测：只显示能凑齐 1/2/3、证据够硬的圆环，以及宽度/置信度合格的双边线；切换不影响剧本">
+    <input type="checkbox" id="strict" checked>严格检测
+  </label>
   <span id="net" class="pill bad">离线</span>
   <a class="pill" href="/">← 返回遥控</a>
 </header>
@@ -2395,6 +2765,18 @@ var lastTs = performance.now();
 var lastLanes = null;
 var lastLaneReady = true;
 
+// 严格检测开关：默认开，初始化/轮询时以 /demo/data 的 strict 字段为准。
+// 只影响本页显示和视频标注，后端的剧本数据不受影响。
+var strictMode = true;
+var strictEl = null;
+var strictWrap = null;
+
+function setStrict(on) {
+  strictMode = !!on;
+  if (strictEl) strictEl.checked = strictMode;
+  if (strictWrap) strictWrap.classList.toggle("on", strictMode);
+}
+
 // ---- 视频上的车道线画布 ----
 // 共享视频上不画直线（主页面 / 也用这一路流），车道线在这里用检测内点描出来：
 // 后端给的是「原始画面像素坐标」，按 video 的 naturalWidth/Height 和
@@ -2570,24 +2952,34 @@ function render(d, ok, now) {
   var hasR = lRight !== null && lRight !== undefined;
   var dual = !!(lanes && hasL && hasR);
   var single = !!(lanes && !dual && (hasL || hasR));
+  // 严格模式未通过过滤时整张卡片按「没有车道线」处理：数值清空、画布也不描，
+  // 避免上一帧/异常字段残留成「单边」误导评委。
+  var laneShown = (strictMode && !dual) ? null : lanes;
   T.lane.sec = dual ? T.lane.sec + dt : 0;
   var laneSec = T.lane.sec;
-  setText("lane-left", (lanes && hasL) ? fixed(lLeft, 3) : "—");
-  setText("lane-right", (lanes && hasR) ? fixed(lRight, 3) : "—");
-  setText("lane-center", lanes ? fixed(lanes.center, 3) : "—");
-  setText("lane-width", lanes ? fixed(lanes.width, 3) : "—");
-  setText("lane-conf", lanes ? fixed(lanes.confidence, 2) : "—");
-  setText("lane-rows", (lanes && lanes.rows !== null && lanes.rows !== undefined)
-    ? String(lanes.rows) : "—");
+  setText("lane-left", (laneShown && hasL) ? fixed(lLeft, 3) : "—");
+  setText("lane-right", (laneShown && hasR) ? fixed(lRight, 3) : "—");
+  setText("lane-center", laneShown ? fixed(laneShown.center, 3) : "—");
+  setText("lane-width", laneShown ? fixed(laneShown.width, 3) : "—");
+  setText("lane-conf", laneShown ? fixed(laneShown.confidence, 2) : "—");
+  setText("lane-rows", (laneShown && laneShown.rows !== null
+      && laneShown.rows !== undefined) ? String(laneShown.rows) : "—");
   setText("lane-timer", Math.min(laneSec, HOLD_NEED).toFixed(1) + " / 1.0 s");
   setBar("lane-bar", laneSec / HOLD_NEED, laneSec >= HOLD_NEED);
   if (!laneReady) setBadge("lane-badge", "双边线未就绪", "idle");
+  else if (strictMode) {
+    // 严格模式：后端只放行证据够硬的双边线，没放行就是「未检测」，
+    // 不再显示容易让人误判的「单边」。宽松模式保留旧的三态显示。
+    setBadge("lane-badge", dual
+      ? (laneSec >= HOLD_NEED ? "✓ 双边" : "双边")
+      : "未检测", dual ? "ok" : "bad");
+  }
   else if (dual) setBadge("lane-badge", laneSec >= HOLD_NEED ? "✓ 双边" : "双边", "ok");
   else if (single) setBadge("lane-badge", "单边", "warn");
   else setBadge("lane-badge", "未检测", "bad");
-  lastLanes = lanes;
+  lastLanes = laneShown;
   lastLaneReady = laneReady;
-  drawLanes(lanes, laneReady);
+  drawLanes(laneShown, laneReady);
 
   // ---- ③ B 区三色物料 ----
   var blocks = Array.isArray(v.blocks) ? v.blocks : [];
@@ -2643,7 +3035,10 @@ function render(d, ok, now) {
     if (found[n]) nSeen += 1; else haveAll = false;
     rows.push(ringRow(n, found[n]));
   });
-  extras.slice(0, 3).forEach(function (r) { rows.push(ringRow(0, r)); });
+  // 严格模式只显示 1/2/3 三行，不出现 #?；宽松模式保留旧的可选行。
+  if (!strictMode) {
+    extras.slice(0, 3).forEach(function (r) { rows.push(ringRow(0, r)); });
+  }
   var tbody = $("ring-rows");
   if (tbody) tbody.innerHTML = rows.join("");
   T.rings.sec = haveAll ? T.rings.sec + dt : 0;
@@ -2692,7 +3087,7 @@ function render(d, ok, now) {
   setBar("ser-bar", T.serial.sec / HOLD_NEED, commOk);
 }
 
-async function poll() {
+async function pollOnce() {
   var data = null;
   var good = false;
   try {
@@ -2704,13 +3099,37 @@ async function poll() {
     good = false;
     data = null;
   }
+  // 服务端的 strict 是权威值：页面刷新、别人切换过都能对齐过来
+  if (good && data && typeof data.strict === "boolean") {
+    setStrict(data.strict);
+  }
   try {
     render(data, good, performance.now());
   } catch (e) {
     // 渲染异常绝不能停掉轮询：页面保持最后一帧，不白屏
     if (window.console && console.error) console.error(e);
   }
+}
+
+async function poll() {
+  await pollOnce();
   window.setTimeout(poll, POLL_MS);
+}
+
+// 勾选/取消「严格检测」：先改后端，再立刻拉一次数据，不用等下一轮 200ms
+async function onStrictChange() {
+  var on = !!(strictEl && strictEl.checked);
+  setStrict(on);
+  try {
+    await fetch("/demo/strict?on=" + (on ? "1" : "0"), {cache: "no-store"});
+  } catch (e) {
+    if (window.console && console.error) console.error(e);
+  }
+  try {
+    await pollOnce();
+  } catch (e) {
+    if (window.console && console.error) console.error(e);
+  }
 }
 
 var camEl = $("cam");
@@ -2723,6 +3142,11 @@ if (camEl) {
   camEl.addEventListener("load", function () { drawLanes(lastLanes, lastLaneReady); });
 }
 window.addEventListener("resize", function () { drawLanes(lastLanes, lastLaneReady); });
+
+strictEl = $("strict");
+strictWrap = $("strict-wrap");
+if (strictEl) strictEl.addEventListener("change", onStrictChange);
+setStrict(true);
 
 render(null, true, performance.now());
 poll();
@@ -2779,6 +3203,19 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(_demo_empty(f"{type(exc).__name__}: {exc}"),
                                   ensure_ascii=False)
             self._send(200, body.encode("utf-8"), "application/json; charset=utf-8")
+        elif self.path.split("?")[0] == "/demo/strict":
+            # 考核页「严格检测」开关。GET 而不用 POST：手机上直接改 URL 也能切。
+            # on 缺省/不认识时只回当前状态，不改任何东西。
+            global _strict_display
+            q = parse_qs(urlparse(self.path).query)
+            raw = (q.get("on") or [""])[0].strip().lower()
+            if raw in ("1", "true", "on", "yes"):
+                _strict_display = True
+            elif raw in ("0", "false", "off", "no"):
+                _strict_display = False
+            self._send(200,
+                       json.dumps({"strict": bool(_strict_display)}).encode(),
+                       "application/json; charset=utf-8")
         elif self.path.split("?")[0] == "/lf":
             # 循迹模块的轻量快照：页面按 60Hz 轮询，所以只回五个字段
             st = self.mcu.state if self.mcu else None
@@ -2817,7 +3254,59 @@ class Handler(BaseHTTPRequestHandler):
                 body["floor"] = _distance.floor_status()
             except Exception as exc:  # noqa: BLE001
                 body = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            # 标定页用它给「物料颜色标定」卡片显示提示文案；
+            # 判断标准是视觉线程有没有在产出 raw_small（没接相机就是 False）。
+            body["camera"] = _vision_snapshot().get("raw_small") is not None
             self._send(200, json.dumps(body, ensure_ascii=False).encode(), "application/json")
+        elif self.path.split("?")[0] == "/calib/color":
+            # 现采物料 HSV：取视觉线程缓存的去畸变小图，只统计中央 ROI，
+            # 写 host/color_calib.json 并立即更新 vision.blocks.COLOR_RANGES。
+            # 没有相机/像素太少都回 200 + {ok:false,msg}，绝不 500。
+            q = parse_qs(urlparse(self.path).query)
+            name = (q.get("name") or [""])[0].strip().lower()
+            try:
+                import vision.blocks as _blocks
+            except Exception as exc:  # noqa: BLE001
+                body = {"ok": False, "msg": f"物料模块不可用：{type(exc).__name__}: {exc}"}
+            else:
+                if name not in _blocks.BC_COLORS:
+                    body = {"ok": False,
+                            "msg": "name 只能是 green / darkblue / lightblue"}
+                else:
+                    snap = _vision_snapshot()
+                    result = _color_range_from_roi(snap.get("raw_small"))
+                    if not result.get("ok"):
+                        body = result
+                    else:
+                        saved, save_msg = _blocks.save_color_range(
+                            name, result["lower"], result["upper"])
+                        body = {
+                            "ok": bool(saved),
+                            "name": name,
+                            "lower": result["lower"],
+                            "upper": result["upper"],
+                            "median": result["median"],
+                            "pixels": int(result["pixels"]),
+                            "msg": save_msg,
+                        }
+            self._send(200, json.dumps(body, ensure_ascii=False).encode(),
+                       "application/json; charset=utf-8")
+        elif self.path.split("?")[0] == "/calib/color/reset":
+            # 恢复出厂 HSV 范围并删掉 color_calib.json（可选功能，按钮在标定页）
+            try:
+                import vision.blocks as _blocks
+
+                ok, msg = _blocks.reset_color_ranges()
+                ranges = {
+                    color: [[list(lo), list(hi)] for lo, hi in segments]
+                    for color, segments in _blocks.COLOR_RANGES.items()
+                }
+                body = {"ok": bool(ok), "msg": msg, "ranges": ranges}
+            except Exception as exc:  # noqa: BLE001
+                body = {"ok": False,
+                        "msg": f"恢复默认失败：{type(exc).__name__}: {exc}"}
+            self._send(200, json.dumps(body, ensure_ascii=False).encode(),
+                       "application/json; charset=utf-8")
         elif self.path.split("?")[0] == "/calib":
             html = CALIB_PAGE.replace("__TPM__", f"{params.TICKS_PER_METER:g}").replace(
                 "__WB__", f"{params.WHEEL_BASE:g}"
