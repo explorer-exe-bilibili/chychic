@@ -16,7 +16,7 @@
 
 2) 跑 UVC 相机，原始帧和标注帧都留着：
 
-     python host/tools/ring_lab.py --source uvc --frames 300 --every 5 --save-raw --out host/logs/ring_lab/uvc
+     python host/tools/ring_lab.py --source uvc --frames 300 --every 5 --save-raw --show --out host/logs/ring_lab/uvc
 
 3) 跑一段录像：
 
@@ -570,6 +570,9 @@ class RingLab:
         self.mask_dir = self.out_dir / "masks"
         self.sources = resolve_sources(args.source)
         self.crop = parse_crop(args.crop)
+        self._preview_window = "ring_lab preview (q/Esc quit)"
+        self._preview_opened = False
+        self._show_failed = False
         self._undistorter: Any = None
         self._undistort_tried = False
         self._auto_undistort = False
@@ -653,6 +656,7 @@ class RingLab:
                 "height": int(self.args.height),
                 "fps": int(self.args.fps),
                 "fresh_detector_per_image": kind == "image",
+                "show": bool(self.args.show),
                 "undistort": self.args.undistort,
                 "calib": self.args.calib or "",
             },
@@ -844,6 +848,41 @@ class RingLab:
             }
             return None
 
+    def _show_frame(self, result: FrameResult, wait_ms: int = 1) -> bool:
+        """实时预览 annotated 帧；返回 False 表示用户按 q/Esc 要求退出。"""
+        if not self.args.show or self._show_failed:
+            return True
+        try:
+            image = result.annotated
+            state = "undist=on" if self.undistort_enabled else "undist=off"
+            text = (
+                f"{state}  {result.width}x{result.height}  "
+                f"detect={result.detect_ms:.1f}ms  rings={len(result.rings)}"
+            )
+            cv2.putText(image, text, (8, 26), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7, (0, 255, 0), 2)
+            height, width = image.shape[:2]
+            if width > 1100:
+                image = cv2.resize(image, (1100, int(height * 1100.0 / width)))
+            cv2.imshow(self._preview_window, image)
+            self._preview_opened = True
+            key = cv2.waitKey(wait_ms) & 0xFF
+            if key in (27, ord("q"), ord("Q")):
+                return False
+        except cv2.error as exc:  # noqa: BLE001 - 无图形界面时只警告一次
+            self._show_failed = True
+            print(f"[warn] preview unavailable: {exc}")
+        return True
+
+    def _close_preview(self) -> None:
+        """关闭预览窗口；headless 环境下 destroy 也可能抛，忽略即可。"""
+        if self._preview_opened:
+            try:
+                cv2.destroyWindow(self._preview_window)
+            except cv2.error:
+                pass
+            self._preview_opened = False
+
     def _save_visuals(
         self, result: FrameResult, stem: str
     ) -> tuple[str, str | None, str | None]:
@@ -960,6 +999,10 @@ class RingLab:
                 + (f" raw={raw_rel}" if raw_rel else "")
                 + (f" mask={mask_rel}" if mask_rel else "")
             )
+            if not self._show_frame(result, wait_ms=0):
+                print("[preview] stop requested")
+                self.interrupted = True
+                break
             self._maybe_write_report()
 
         if self.processed == 0:
@@ -1068,6 +1111,10 @@ class RingLab:
                     window_started = now
                     window_frames = 0
 
+                if not self._show_frame(result):
+                    print("[preview] stop requested")
+                    self.interrupted = True
+                    break
                 self._maybe_write_report()
         finally:
             self._close_stream()
@@ -1215,6 +1262,7 @@ class RingLab:
             print(f"[warn] periodic report write failed: {type(exc).__name__}: {exc}")
 
     def _finish(self) -> None:
+        self._close_preview()
         self._close_stream()
         summary = self._update_summary()
         self.report["finished_at"] = _now_iso()
@@ -1251,7 +1299,7 @@ _EXAMPLES = """\
      python host/tools/ring_lab.py --source host/logs/ring_shots/shot_222836.png host/logs/ring_shots/shot_223643.png host/logs/ring_shots/shot_223726.png host/logs/ring_shots/shot_224817.png host/logs/ring_shots/shot_230544.png host/logs/ring_shots/shot_232106.png --mask-overlay --out host/logs/ring_lab/shots
 
   2) 跑 UVC 相机 300 帧，每 5 帧存一帧，原始帧和标注帧都留：
-     python host/tools/ring_lab.py --source uvc --frames 300 --every 5 --save-raw --out host/logs/ring_lab/uvc
+     python host/tools/ring_lab.py --source uvc --frames 300 --every 5 --save-raw --show --out host/logs/ring_lab/uvc
 
   3) 跑一段录像，每 3 帧存一帧：
      python host/tools/ring_lab.py --source host/logs/race.mp4 --every 3 --out host/logs/ring_lab/race
@@ -1314,6 +1362,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--save-raw",
         action="store_true",
         help="同时保存没有检测框的原始帧（raw/，去畸变后、crop/mask 之后、draw 之前；加 --no-undistort 保存相机原图）。",
+    )
+    parser.add_argument(
+        "--show",
+        action="store_true",
+        help="实时预览 annotated 帧（q/Esc 退出）；需要图形界面，相机模式最有用。",
     )
     parser.add_argument(
         "--interval",
