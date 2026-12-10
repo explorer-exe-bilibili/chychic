@@ -742,10 +742,16 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                     retries += 1
                     note(f"{name}：贴太近没对正（off={err:+.2f}），退 {backoff_mm:.0f}mm 重来"
                          f"（{retries}/{backoff_max}）")
-                    # **直着退**：倒车时车头的摆动方向和前进时相反，边退边打方向
-                    # 容易把偏差越修越大（实测会发散）。退开一段 regained 距离，
-                    # 让接近段（前进时转向方向是对的）重新收敛。
-                    go_mm(-abs(backoff_mm), v=abs(backoff_v),
+                    # 倒车时方向要反打：前进时目标在右要右转，倒车时同样的
+                    # 右转会把车尾甩向左。这里取 _steer 的相反方向并限幅，让
+                    # 车尾在后退过程中先朝目标线偏一点，退完再正常接近，
+                    # 相当于一个幅度很小的三点掉头。
+                    basis = float(target.get("skew", 0.0))
+                    if abs(basis) < 1e-6:
+                        basis = err
+                    reverse_w = -0.5 * _steer(basis, w_gain, w_max)
+                    reverse_w = max(-0.35, min(0.35, reverse_w))
+                    go_mm(-abs(backoff_mm), v=abs(backoff_v), w=reverse_w,
                           timeout=abs(backoff_mm) / 1000.0 / abs(backoff_v) * 3.0 + 2.0)
                     continue
             else:
