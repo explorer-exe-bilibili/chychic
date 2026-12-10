@@ -109,9 +109,14 @@ def main() -> int:
         all(v <= 1e-9 for v, w in ctl.calls),
     )
     check(
-        "横向偏差的退让应带反向小转向",
-        any(v < 0 and abs(w) > 1e-6 for v, w in ctl.calls),
-        f"calls={ctl.calls[:3]}",
+        "横向偏差应先原地反打",
+        any(abs(v) < 1e-9 and abs(w) > 1e-6 for v, w in ctl.calls),
+        f"calls={ctl.calls[:4]}",
+    )
+    check(
+        "反打后应直着退",
+        any(v < 0 and abs(w) < 1e-9 for v, w in ctl.calls),
+        f"calls={ctl.calls[:4]}",
     )
 
     # 2. 对称居中
