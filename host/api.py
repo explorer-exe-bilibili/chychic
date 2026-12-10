@@ -723,7 +723,9 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                 # 偏得多 → 转正没用（横向挪不过去），必须**退开一段**，
                 # 退的时候反打方向盘，退完再让正常接近段带方向挪过去。
                 ok = 0
-                big = abs(err) > big_err
+                # 原地转只能修航向，修不了横向位移；横向偏大时直接退开重来。
+                lateral = abs(float(target.get("skew", 0.0)))
+                big = abs(err) > big_err or lateral > max(center_tol * 1.5, 0.04)
                 if not big and rotating_since is None:
                     rotating_since = time.monotonic()
                     note(f"{name}：贴住了但偏 {err:+.2f}，原地转正")

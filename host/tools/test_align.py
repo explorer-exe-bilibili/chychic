@@ -30,6 +30,7 @@ class FakeCtl:
         self.rings = rings or []
         self.blocks = blocks or []
         self.calls: list[tuple[float, float]] = []
+        self._enc = 0
 
     def running(self) -> bool:
         return True
@@ -45,6 +46,8 @@ class FakeCtl:
 
     def go(self, v: float, w: float) -> None:
         self.calls.append((float(v), float(w)))
+        # 让 go_mm 的编码器闭环在假控制器里也能走完
+        self._enc += int(abs(float(v)) * 0.10 * 7357.9)
 
     def halt(self) -> None:
         pass
@@ -53,7 +56,7 @@ class FakeCtl:
         pass
 
     def enc(self) -> tuple[int, int]:
-        return (0, 0)
+        return (self._enc, self._enc)
 
     def yaw(self) -> tuple[float, float]:
         return (0.0, 1e9)
@@ -102,8 +105,8 @@ def main() -> int:
     )
     check("横向+航向抵消 pose 不应判到位", not bool(res), f"reason={res.reason}")
     check(
-        "够近但没对准应原地转、不能往前顶",
-        any(abs(v) < 1e-9 and abs(w) > 1e-6 for v, w in ctl.calls),
+        "够近但没对准不能往前顶",
+        all(v <= 1e-9 for v, w in ctl.calls),
         f"calls={ctl.calls[:3]}",
     )
 
