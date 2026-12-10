@@ -923,7 +923,7 @@ def _mean_skew(feats) -> tuple[float, float]:
 
 def align_three(kind: str = "material", colors=None, numbers=None,
                 near: float | None = None, near_mm: float | None = None,
-                target: float = 0.0, visible_all: bool = True,
+                target: float = 0.0, visible_all: bool = False,
                 speed: float = 0.12, center_tol: float = 0.03, timeout: float = 25.0,
                 k_mean: float = 0.5, k_skew: float = 1.0) -> AlignResult:
     """**三个特征一起对准**：B 区三个物料 ↔ 叉子三个凹槽，C 区三个环 ↔ 三个内圈。
@@ -954,6 +954,8 @@ def align_three(kind: str = "material", colors=None, numbers=None,
               观。给了它就用距离，没标定自动退回 ``near``
     k_skew  : 横向偏差增益（最敏感，先调这个）
     k_mean  : 航向/整体偏移增益
+    visible_all : True = 必须三个都看见才继续（C 区三个环用）；
+                  False（默认）= 只看见 1~2 个也继续（B 区物料被挡时用）。
 
     返回
     ----
@@ -962,7 +964,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
     用法（B 区，一次铲三个）：
         res = align_three("material", colors=order, near=0.62)
     C 区：
-        res = align_three("ring", near=0.18)
+        res = align_three("ring", near=0.18, visible_all=True)
     """
     is_mat = kind == "material"
     near = (0.62 if is_mat else 0.18) if near is None else float(near)

@@ -196,11 +196,11 @@ def start_b() -> None:
     turn_left(90)
     go_mm(-300, v=0.15)  # 先退点距离再对准
     turn_right(90)
-    go_mm(500, v=0.15)
+    go_mm(350, v=0.15)
     turn_left(90)
     go(0.1,0.0)
     wait_material(target, within_mm=400, min_width=0.02, seen=5, timeout=30)
-    res=align_three("material", colors=targets, near=0.48, target=0, speed=0.05,timeout=100)
+    res=align_three("material", colors=targets, near=0.48, target=0, speed=0.05,timeout=100, visible_all=False)
     go_mm(10,0.03,0.0)
     stop()
     lift_to(50)
@@ -261,7 +261,7 @@ def start_c() -> None:
     turn_left(85)                    # 正对三个环
     go_mm(-200,v=0.05)
     note("C 区：对准环")
-    res = align_three("ring", near_mm=100,k_skew=0.7)   # 三个环一起对（不是只对中间）
+    res = align_three("ring", near_mm=100,k_skew=0.7, visible_all=True)   # 三个环一起对（不是只对中间）
     if not res:                      # close_misaligned / lost / timeout
         note(f"C 区：没对上：{res.reason}"); return
     note("C 区：对上了，降到低位")
@@ -287,6 +287,5 @@ def start_c() -> None:
 def start_d() -> None:
     note("D 区：临时动作（对齐物料后直行一段）")
     targets=["green", "darkblue", "lightblue"]
-    res=align_three("material", colors=targets, near=0.48, target=0, speed=0.05,timeout=100)
-    go_mm(200, v=0.03)
+    res=align_three("material", colors=targets, near=0.48, target=0, speed=0.05,timeout=100, visible_all=False)
     stop()
