@@ -118,6 +118,11 @@ def main() -> int:
         any(v < 0 and abs(w) < 1e-9 for v, w in ctl.calls),
         f"calls={ctl.calls[:4]}",
     )
+    check(
+        "退完应转回原航向",
+        any(abs(v) < 1e-9 and w < -1e-6 for v, w in ctl.calls),
+        f"calls={ctl.calls[-6:]}",
+    )
 
     # 2. 对称居中
     ctl = FakeCtl([ring(1, -0.30), ring(2, 0.0), ring(3, 0.30)])

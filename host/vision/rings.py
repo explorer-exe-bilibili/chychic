@@ -1612,7 +1612,7 @@ def draw(frame_bgr: np.ndarray, rings: list[Ring]) -> np.ndarray:
     """
     out = frame_bgr.copy()
     width = out.shape[1]
-    cv2.line(out, (width // 2, 0), (width // 2, out.shape[0]), (255, 255, 255), 1)
+
     for ring in rings:
         center = (int(ring.cx), int(ring.cy))
         radius = max(2, int(ring.radius))
