@@ -22,10 +22,14 @@
 
      python host/tools/ring_lab.py --source host/logs/race.mp4 --every 3 --out host/logs/ring_lab/race
 
+   相机模式默认按 host/calibration_result.npz 自动去畸变（和 teleop 检测输入一致）；
+   不是标定那颗相机时加 --no-undistort 或 --calib 指定它的标定。
+   图片/录像默认不去畸变（可能已经拉直）；车载原始录像要显式加 --undistort。
+
 输出
 ----
     <out>/annotated/  画了检测框的帧（PNG，文件名带帧号或图片名）
-    <out>/raw/        没有检测框的原始帧（--save-raw 才有；crop/mask 之后、draw 之前）
+    <out>/raw/        没有检测框的原始帧（--save-raw 才有；去畸变后、crop/mask 之后、draw 之前）
     <out>/masks/      颜色掩膜（--save-mask 且 --mask-overlay 才有）
     <out>/report.json 每帧的 rings(number/cx/cy/radius/circles/score)、耗时、源信息
 
@@ -566,6 +570,10 @@ class RingLab:
         self.mask_dir = self.out_dir / "masks"
         self.sources = resolve_sources(args.source)
         self.crop = parse_crop(args.crop)
+        self._undistorter: Any = None
+        self._undistort_tried = False
+        self._auto_undistort = False
+        self.undistort_enabled = False
 
         try:
             self.detector_cls, self.draw_rings = _import_rings()
@@ -645,7 +653,10 @@ class RingLab:
                 "height": int(self.args.height),
                 "fps": int(self.args.fps),
                 "fresh_detector_per_image": kind == "image",
+                "undistort": self.args.undistort,
+                "calib": self.args.calib or "",
             },
+            "undistort": {"enabled": False, "calib": self.args.calib or "", "reason": "not tried"},
             "detector": self.detector_info,
             "frames": self.frames,
             "summary": {},
@@ -717,6 +728,7 @@ class RingLab:
     def _process_frame(self, frame: np.ndarray, force_detect: bool = False) -> FrameResult:
         started = time.perf_counter()
         frame = to_bgr(frame)
+        frame = self._maybe_undistort(frame)
         source_height, source_width = frame.shape[:2]
         crop_used = None
         if self.crop is not None:
@@ -767,6 +779,70 @@ class RingLab:
             src_height=source_height,
             crop=crop_used,
         )
+
+    def _wants_undistort(self) -> bool:
+        """这一帧要不要去畸变：显式开关优先，否则相机源自动、图片/录像默认关。"""
+        if self.args.undistort is not None:
+            return bool(self.args.undistort)
+        return bool(self._auto_undistort)
+
+    def _maybe_undistort(self, frame: np.ndarray) -> np.ndarray:
+        """需要时按第一帧分辨率建去畸变器，之后每帧 remap；失败就原样放行。"""
+        if not self._wants_undistort():
+            if self.report["undistort"].get("reason") == "not tried":
+                self.report["undistort"]["reason"] = (
+                    "auto off for image/video" if self.args.undistort is None else "disabled"
+                )
+            return frame
+        if not self._undistort_tried:
+            self._undistort_tried = True
+            self._undistorter = self._make_undistorter(frame)
+        if self._undistorter is None:
+            return frame
+        self.undistort_enabled = True
+        return self._undistorter(frame)
+
+    def _make_undistorter(self, frame: np.ndarray) -> Any:
+        """用标定文件建去畸变器；标定缺失/畸变系数为 0/初始化失败都返回 None。"""
+        try:
+            from vision import distance as dist
+            from vision.distortion import Undistorter, needed
+
+            calib = dist.load(self.args.calib or None, reload=True)
+            if calib is None:
+                print("[undistort] no calibration found; pass --calib or use --no-undistort")
+                self.report["undistort"] = {
+                    "enabled": False, "calib": self.args.calib or "", "reason": "calibration not found",
+                }
+                return None
+            if not needed(calib):
+                print("[undistort] calibration has zero distortion; skip")
+                self.report["undistort"] = {
+                    "enabled": False, "calib": str(calib.path), "reason": "zero distortion",
+                }
+                return None
+            height, width = frame.shape[:2]
+            undistorter = Undistorter(calib, alpha=0.0, size=(width, height))
+            print(
+                f"[undistort] on: frame {width}x{height}, calib {calib.w}x{calib.h}, "
+                f"fx {calib.fx:.0f} -> {undistorter.fx:.0f}"
+            )
+            print("[undistort] 如果这不是标定那颗相机，请加 --no-undistort 或 --calib 指定它的标定")
+            self.report["undistort"] = {
+                "enabled": True,
+                "calib": str(calib.path),
+                "calib_size": [int(calib.w), int(calib.h)],
+                "frame_size": [int(width), int(height)],
+                "fx": float(undistorter.fx),
+            }
+            return undistorter
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] undistort init failed: {type(exc).__name__}: {exc}")
+            self.report["undistort"] = {
+                "enabled": False, "calib": self.args.calib or "",
+                "reason": f"{type(exc).__name__}: {exc}",
+            }
+            return None
 
     def _save_visuals(
         self, result: FrameResult, stem: str
@@ -832,6 +908,7 @@ class RingLab:
     # -- 图片模式 -------------------------------------------------------
     def _run_images(self) -> int:
         self._prepare_dirs()
+        self._auto_undistort = False
         total = len(self.sources)
         limit = total if self.args.frames <= 0 else min(total, self.args.frames)
         if limit < total:
@@ -893,6 +970,7 @@ class RingLab:
     # -- 录像/相机模式 --------------------------------------------------
     def _run_stream(self, src: Source) -> int:
         self._prepare_dirs()
+        self._auto_undistort = (src.kind == "camera")
         if self.args.mask_overlay:
             print("[warn] --mask-overlay is for WebUI screenshots; live frames may lose real colored objects")
         self._open_stream(src)
@@ -1178,6 +1256,10 @@ _EXAMPLES = """\
   3) 跑一段录像，每 3 帧存一帧：
      python host/tools/ring_lab.py --source host/logs/race.mp4 --every 3 --out host/logs/ring_lab/race
 
+   相机模式默认按 host/calibration_result.npz 自动去畸变（和 teleop 检测输入一致）；
+   不是标定那颗相机时加 --no-undistort 或 --calib 指定它的标定。
+   图片/录像默认不去畸变（可能已经拉直）；车载原始录像要显式加 --undistort。
+
 截图边缘带页面边框/黑边时再加 --crop x,y,w,h；Ctrl-C 会释放相机并写完 report.json。
 """
 
@@ -1231,7 +1313,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--save-raw",
         action="store_true",
-        help="同时保存没有检测框的原始帧（raw/，crop 和 mask 之后、draw 之前）。",
+        help="同时保存没有检测框的原始帧（raw/，去畸变后、crop/mask 之后、draw 之前；加 --no-undistort 保存相机原图）。",
     )
     parser.add_argument(
         "--interval",
@@ -1249,6 +1331,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-digits",
         action="store_true",
         help="透传给 RingDetector(no_digits=True)：新检测器支持时关闭数字识别；不支持时警告并继续。",
+    )
+    undistort_group = parser.add_mutually_exclusive_group()
+    undistort_group.add_argument(
+        "--undistort",
+        dest="undistort",
+        action="store_true",
+        default=None,
+        help="强制去畸变（读 host/calibration_result.npz；相机模式默认自动尝试）。",
+    )
+    undistort_group.add_argument(
+        "--no-undistort",
+        dest="undistort",
+        action="store_false",
+        help="强制不去畸变：相机不是标定那颗、或输入已经拉直过时用。",
+    )
+    parser.add_argument(
+        "--calib",
+        default="",
+        help="去畸变标定文件路径，默认 host/calibration_result.npz。",
     )
     parser.add_argument("--width", type=int, default=1280, help="相机请求宽度，默认 1280。")
     parser.add_argument("--height", type=int, default=720, help="相机请求高度，默认 720。")

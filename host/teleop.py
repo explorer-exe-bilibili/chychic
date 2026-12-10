@@ -2255,7 +2255,7 @@ def main() -> int:
     ap.add_argument("--lift-cpm", type=float, default=0.0, help="升降标定值 counts/mm，0 表示还没标")
     ap.add_argument("--lift-max", type=int, default=0, help="升降软件行程上限 mm，0 表示还没标")
     ap.add_argument("--lf-speed", type=float, default=120.0, help="循迹模块前进速度 mm/s，默认与固件一致")
-    ap.add_argument("--save-frames", default="", help="每隔 --save-every 帧把去畸变后的原始画面存到该目录，用于离线调参")
+    ap.add_argument("--save-frames", default="", help="每隔 --save-every 帧把检测输入画面存到该目录（默认去畸变后；--no-undistort 时是相机原图）")
     ap.add_argument("--save-every", type=int, default=10, help="--save-frames 的抽帧间隔（帧），默认 10")
     ap.add_argument(
         "--camera",
