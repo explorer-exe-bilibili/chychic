@@ -707,7 +707,7 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
             except Exception:  # noqa: BLE001
                 close = False
 
-            if close and abs(err) <= center_tol:
+            if close and bool(target.get("aligned", True)) and abs(err) <= center_tol:
                 ok += 1
                 rotating_since = None
                 _c().go(0.0, 0.0)       # 等连续帧数达标时先停住，别再往前蹭
@@ -937,9 +937,13 @@ def align_three(kind: str = "material", colors=None, numbers=None,
     =========================== ====================================
     ``mean = (左+中+右)/3``      横向偏移 + 航向偏差的混合
     ``skew = 中 − (左+右)/2``    只剩横向偏移（航向那项被减掉了）
+    heading = mean - skew     航向偏差
     =========================== ====================================
 
-    转向量 = ``k_skew·skew + k_mean·mean``：既把航向摆正，又把车横着挪到位。
+    转向量按主导项取：|heading| >= |skew| 时用 k_mean*heading，
+    否则用 k_skew*skew。不能把两项加权成一个标量再判到位：正横向
+    +负航向会互相抵消，车明明歪着也会落进 center_tol。停车要求
+    |skew| <= center_tol 且 |heading| <= center_tol。
     只看到两个时退化成一条线（skew 记 0），只看到一个就等同于单目标对准，
     所以部分被挡住也能继续。
 
@@ -953,7 +957,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
     near_mm : 圆环专用：有地面标定时直接按**真实距离**（毫米）停，比半径比例直
               观。给了它就用距离，没标定自动退回 ``near``
     k_skew  : 横向偏差增益（最敏感，先调这个）
-    k_mean  : 航向/整体偏移增益
+    k_mean  : 航向偏差增益（heading 主导时用）
     visible_all : True = 必须三个都看见才继续（C 区三个环用）；
                   False（默认）= 只看见 1~2 个也继续（B 区物料被挡时用）。
 
@@ -991,20 +995,31 @@ def align_three(kind: str = "material", colors=None, numbers=None,
             if close:
                 err = float(ref["offset"]) - target
                 return {"offset": err, "size": size, "count": len(feats),
-                        "dist": dist, "mean": err, "skew": 0.0}
+                        "dist": dist, "mean": err, "skew": 0.0, "heading": 0.0,
+                        "aligned": abs(err) <= center_tol}
             return {"offset": 0.6, "size": size_of(ref), "count": len(feats),
                     "dist": _ring_dist(ref) if not is_mat else None,
-                    "mean": 0.6, "skew": 0.0}
+                    "mean": 0.6, "skew": 0.0, "heading": 0.0, "aligned": False}
+        heading = 0.0
         if len(feats) >= 3:
             mean, skew = _mean_skew(feats)
             ref = feats[len(feats) // 2]
-            err = k_skew * skew + k_mean * (mean - target)
+            # mean 是「横向+航向」的混合，skew 只剩横向；两者相减得到航向。
+            # 不能把两个误差加权成一个标量就判到位：正横向+负航向会互相抵消，
+            # 车明明歪着却正好落在 center_tol 里。转向取主导项，停车要求两者都小。
+            heading = (mean - target) - skew
+            if abs(heading) >= abs(skew):
+                err = k_mean * heading
+            else:
+                err = k_skew * skew
+            aligned = (abs(skew) <= center_tol and abs(heading) <= center_tol)
         else:
             # 只看到 1~2 个：挑离参考位置最近的那个当基准，**不能平均**
             #（两个一左一右平均后误差正好抵消，车以为自己对上了）
             ref = min(feats, key=lambda f: abs(float(f["offset"]) - target))
             err = float(ref["offset"]) - target
             mean, skew = err, 0.0
+            aligned = abs(err) <= center_tol
         return {
             "offset": err,
             "size": size_of(ref),
@@ -1012,9 +1027,13 @@ def align_three(kind: str = "material", colors=None, numbers=None,
             "count": len(feats),
             "mean": mean,
             "skew": skew,
+            "heading": heading,
+            "aligned": bool(aligned),
         }
 
     def done(t):
+        # 只判断距离/大小；横向/航向由 aligned 单独判断，避免「够近但没对准」
+        # 被当成「不近」而继续往前顶。
         # 有地面标定并且给了 near_mm，就按真实距离停；否则退回按大小比例
         if near_mm is not None and t.get("dist") is not None:
             return float(t["dist"]) <= float(near_mm)
