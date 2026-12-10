@@ -980,9 +980,18 @@ def align_three(kind: str = "material", colors=None, numbers=None,
         if not feats:
             return None
         if visible_all and len(feats) < 3:
-            # 要求三个都看见却只看到 1~2 个：说明车偏出去一截了，先当成
-            # 「很偏」处理，触发退后重对，等退到三个都进画面再继续。
-            ref = feats[len(feats) // 2]
+            # 远/中距只看到 1~2 个：多半是车偏出去了，先当「很偏」触发退后重对。
+            # 但近距离铲子会先挡住最下面的靶标，这时不能再退/转——挑离参考位置
+            # 最近的那个，用它的真实 offset 继续 settle，让 close 分支把车停住。
+            ref = min(feats, key=lambda f: abs(float(f["offset"]) - target))
+            size = size_of(ref)
+            dist = _ring_dist(ref) if not is_mat else None
+            close = (dist is not None and near_mm is not None
+                     and float(dist) <= float(near_mm) * 0.85) or size >= near * 1.05
+            if close:
+                err = float(ref["offset"]) - target
+                return {"offset": err, "size": size, "count": len(feats),
+                        "dist": dist, "mean": err, "skew": 0.0}
             return {"offset": 0.6, "size": size_of(ref), "count": len(feats),
                     "dist": _ring_dist(ref) if not is_mat else None,
                     "mean": 0.6, "skew": 0.0}
