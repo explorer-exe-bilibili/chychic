@@ -130,19 +130,20 @@ _DIGIT_SURROUND_PAD: float = 0.25
 _DIGIT_AREA_FRAC: tuple[float, float] = (0.00012, 0.02)
 _DIGIT_HEIGHT_FRAC: tuple[float, float] = (0.018, 0.16)
 _DIGIT_WIDTH_FRAC: tuple[float, float] = (0.006, 0.08)
-#: 长宽比下限放到 0.85：35 度俯角会把数字竖向压扁，实测 3 号数字能到 1.0 附近，
-#: 原来卡 1.1 会把整个 right 靶标丢掉。
-_DIGIT_ASPECT: tuple[float, float] = (0.85, 4.5)
+#: 长宽比下限放到 0.60：35 度俯角会把数字竖向压扁，远端实测 3 号数字能到 0.76
+#: （原来卡 0.85 会把整个 right 靶标丢掉）；环网通常更扁且中心为空，另有过滤。
+_DIGIT_ASPECT: tuple[float, float] = (0.60, 4.5)
 _DIGIT_FILL: tuple[float, float] = (0.22, 0.85)
 #: 实心度下限：数字是实心笔画，环网/环带是细线围出来的“空心饼”，实心度明显低。
-_DIGIT_SOLIDITY_MIN: float = 0.55
+#: 2/3 号数字远端实测 0.41~0.45，环网/环带一般 <0.32，取 0.35 分开。
+_DIGIT_SOLIDITY_MIN: float = 0.35
 #: 数字周围的纸面亮度下限。数字印在白纸上，外围一圈必须够亮；地面/黑布上
 #: 的暗块即使形状像数字，周围也亮不起来，用这一条挡掉。
 _DIGIT_PAPER_MIN: float = 110.0
-#: 外框正中间 40% 区域里必须有笔画。数字 1/2/3 的中间都有笔画，而“整块环网”
-#: 的中间是留白的数字空地——远距离下两者的外框尺寸/填充率几乎一样，只能靠
-#: 这一点分开（否则数字会被环网挤掉，圆心还会偏低七八个像素）。
-_DIGIT_CENTER_FILL_MIN: float = 0.12
+#: 外框正中间 40% 区域里必须有点笔画。环网中间是留白的数字空地，靠这一条分开。
+#: 数字 1 是窄竖笔画，远端/斜视时中心可能是 0，代码里对 aspect>=1.35 且 fill>=0.30
+#: 的竖长候选开特例放过（环网通常 aspect<1 且 fill 低，不会走特例）。
+_DIGIT_CENTER_FILL_MIN: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -635,7 +636,11 @@ class RingDetector:
             cy1 = max(cy0 + 1, int(round(bh * 0.60)))
             center_fill = float(mask[cy0:cy1, cx0:cx1].mean())
             if center_fill < _DIGIT_CENTER_FILL_MIN:
-                continue
+                # 数字 1 是窄竖笔画：远处/斜视时外框正中 20% 可能正好是空白
+                # （实测 center_fill=0.00），但长宽比明显大于 1、填充也正常。
+                # 环网外框通常宽大于高（aspect<1）且中心为空，不会走这个特例。
+                if not (aspect >= 1.35 and fill >= 0.30):
+                    continue
 
             inner = work[y0:y0 + bh, x0:x0 + bw]
             inner_values = inner[mask.astype(bool)]
@@ -746,7 +751,8 @@ class RingDetector:
         if max(d1, d2) / min(d1, d2) > 2.0:
             return None
         ratio = spacing / median_height
-        if ratio < 1.2 or ratio > 6.5:
+        # 远端/俯视下数字高度被压缩，实测 spacing/height 可到 6.7；上限放到 9.0。
+        if ratio < 1.2 or ratio > 9.0:
             return None
         line_y = p1.cy + (p3.cy - p1.cy) * (p2.cx - p1.cx) / (p3.cx - p1.cx)
         residual = abs(p2.cy - line_y)
