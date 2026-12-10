@@ -67,9 +67,14 @@ QR_EVERY = 5
 _vision = {
     "line": None,
     "conf": 0.0,
+    "curve": 0.0,
+    "rows": 0,
     "blocks": [],
     "rings": [],
     "tags": [],
+    #: 双边车道线（vision.line.DualLane）。接口没落地/没检测到都是 None，
+    #: 考核页靠 lanes_ready 区分「未就绪」和「未检测」。
+    "lanes": None,
     "qr": "",
     "seq": 0,
     "w": 640,
@@ -96,6 +101,82 @@ def _vision_snapshot() -> dict:
         snap = dict(_vision)
     snap["age"] = time.monotonic() - snap.get("t", 0.0) if snap.get("t") else 1e9
     return snap
+
+
+# ---------------------------------------------------------------- 双边车道线
+#: 双边线接口（vision.line.detect_dual_lanes）的加载状态。
+#:
+#: 这个接口由另一个分支在 vision/line.py 里加，可能比 teleop.py 晚落地。
+#: 所以**不在模块顶层 import**：没有它 teleop 也必须能正常启动，考核页显示
+#: 「双边线未就绪」，遥控、视觉、剧本一点都不受影响。
+_lane_api: dict = {"tried": False, "detect": None, "draw": None,
+                   "err": "", "warned": set()}
+
+
+def _lane_fns():
+    """延迟 import 双边线接口，返回 (detect_dual_lanes, draw_dual_lanes)。
+
+    只试着 import 一次（结果缓存在 _lane_api 里），失败就把异常信息记下来
+    并打印一次警告，之后每次调用都直接返回 (None, None)，不再反复 import。
+
+    返回
+    ----
+    tuple[Callable | None, Callable | None]
+        (检测函数, 绘制函数)；接口没就绪时两个都是 None。
+    """
+    if not _lane_api["tried"]:
+        _lane_api["tried"] = True
+        try:
+            from vision.line import detect_dual_lanes, draw_dual_lanes
+        except Exception as exc:  # noqa: BLE001 - 新接口没就绪不能拖垮 teleop
+            _lane_api["err"] = f"{type(exc).__name__}: {exc}"
+            print(f"  [warn] 双边线接口未就绪（{_lane_api['err']}）："
+                  "考核页显示「双边线未就绪」，其余功能照常", flush=True)
+        else:
+            _lane_api["detect"] = detect_dual_lanes
+            _lane_api["draw"] = draw_dual_lanes
+    return _lane_api["detect"], _lane_api["draw"]
+
+
+def _lane_warn_once(what: str, exc: Exception) -> None:
+    """双边线检测/绘制出错时每类只打印一次，别每帧刷屏。"""
+    if what in _lane_api["warned"]:
+        return
+    _lane_api["warned"].add(what)
+    print(f"  [warn] 双边线 {what} 出错（只提示一次）：{type(exc).__name__}: {exc}",
+          flush=True)
+
+
+def _dual_detect(frame):
+    """跑一遍双边线检测；接口没就绪或这一帧出错都返回 None，绝不影响主循环。"""
+    detect, _draw = _lane_fns()
+    if detect is None:
+        return None
+    try:
+        return detect(frame)
+    except Exception as exc:  # noqa: BLE001 - 视觉线程不能因为新接口挂掉
+        _lane_warn_once("detect", exc)
+        return None
+
+
+def _dual_draw(frame, lane):
+    """把双边线画到画面副本上；没有车道线或接口没就绪就原样返回。
+
+    注意：**共享视频默认不调用它**。主页面和考核页共用 /video，画面上不能有
+    循迹线；考核页改用 canvas 拿 left_pts/right_pts 描点。要恢复视频上的
+    双边线标注，在 _vision_worker 里加一行即可。
+    """
+    if lane is None:
+        return frame
+    _detect, draw = _lane_fns()
+    if draw is None:
+        return frame
+    try:
+        out = draw(frame, lane)
+        return frame if out is None else out
+    except Exception as exc:  # noqa: BLE001
+        _lane_warn_once("draw", exc)
+        return frame
 
 
 def _build_undistorter(frame, force: bool | None = None):
@@ -182,6 +263,9 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                 if ok:
                     buf.tofile(str(save_dir / f"frame_{frame_no:06d}.jpg"))
             det = line_det.detect(frame)
+            # 双边线：接口可能还没落地，_dual_detect 里延迟 import + 吞异常，
+            # 拿不到就是 None，页面显示「双边线未就绪」，不影响其它检测。
+            lanes = _dual_detect(frame)
             blocks = block_det.detect(frame)
             rings = ring_det.detect(frame)
             tags = tag_det.detect(frame) if tag_det is not None else []
@@ -195,11 +279,18 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                            else sorted(rings, key=lambda r: r.radius, reverse=True)[:3])
             annotated = draw_tags(
                 draw_rings(draw_blocks(frame, blocks), shown_rings), tags)
-            annotated = _overlay(annotated, det)
+            # 共享视频只画物料/圆环/tag。视觉循迹线（_overlay 的绿色竖线 +
+            # line/conf 文字）和双边车道线的直线都不再画到画面上：主页面和
+            # 考核页共用同一路 /video，画面上不许出现那根线；车道线改由
+            # /demo 的 canvas 用 left_pts/right_pts 描点（见 DEMO_PAGE）。
+            # 需要恢复双边线标注时，这里加回 annotated = _dual_draw(annotated, lanes)。
             with _vision_lock:
                 _vision.update(
                     line=det.offset if det else None,
                     conf=det.confidence if det else 0.0,
+                    curve=det.curve if det else 0.0,
+                    rows=int(det.rows) if det else 0,
+                    lanes=lanes,
                     blocks=blocks,
                     rings=rings,
                     tags=tags,
@@ -216,21 +307,6 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                 _vision["err"] = f"{type(exc).__name__}: {exc}"
             time.sleep(0.2)
         time.sleep(0.005)
-
-
-def _overlay(frame, det):
-    """在画面上叠一行 ASCII 状态。cv2.putText 画不了中文，别用。"""
-    import cv2
-
-    h, w = frame.shape[:2]
-    if det is not None:
-        x = int((det.offset * 0.5 + 0.5) * w)
-        cv2.line(frame, (x, 0), (x, h), (0, 255, 0), 2)
-        text = f"line {det.offset:+.2f}  conf {det.confidence:.2f}"
-    else:
-        text = "line ---  conf 0.00"
-    cv2.putText(frame, text, (8, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-    return frame
 
 
 def _placeholder_jpeg() -> bytes:
@@ -732,6 +808,235 @@ def _lift_payload(mcu: "MCU | None") -> dict | None:
     }
 
 
+# ---------------------------------------------------------------- 中期考核页
+
+def _lane_dict(lane) -> "dict | None":
+    """把 DualLane 压成 JSON 友好的字典；没检测到（None）就原样返回 None。
+
+    字段
+    ----
+    left / right / center / width : -1..1 的归一化 x（None = 那一侧没找到）
+    confidence : 0~1
+    rows       : 参与计算的行数（有的实现给的是行列表，这里取长度）
+    left_pts / right_pts : [[x, y], ...] 原始画面像素坐标，考核页 canvas 用它
+                           把两条黑线描出来（共享视频上不再画直线）
+
+    页面只看 left/right 有没有值来区分「双边（绿）/单边（黄）/未检测（红）」，
+    所以这里不做任何合并，原样给出去。
+    """
+    if lane is None:
+        return None
+
+    def val(name, default=None):
+        got = lane.get(name) if isinstance(lane, dict) else getattr(lane, name, None)
+        return default if got is None else got
+
+    def rnd(name, nd: int = 3):
+        try:
+            return round(float(val(name)), nd)
+        except (TypeError, ValueError):
+            return None
+
+    rows = val("rows")
+    if isinstance(rows, (list, tuple)):
+        rows = len(rows)
+    try:
+        rows = int(rows)
+    except (TypeError, ValueError):
+        rows = None
+
+    def pts(name: str) -> list:
+        """拟合内点 [[x, y], ...]，原始画面像素坐标（考核页 canvas 描点用）。"""
+        out = []
+        for item in val(name) or ():
+            try:
+                out.append([round(float(item[0]), 1), round(float(item[1]), 1)])
+            except (TypeError, ValueError, IndexError):
+                continue
+        return out
+
+    return {
+        "left": rnd("left"),
+        "right": rnd("right"),
+        "center": rnd("center"),
+        "width": rnd("width"),
+        "confidence": rnd("confidence", 2),
+        "rows": rows,
+        "left_pts": pts("left_pts"),
+        "right_pts": pts("right_pts"),
+    }
+
+
+def _demo_empty(error: str = "") -> dict:
+    """_demo_payload 出错时的兜底结构：字段一个不少，值全是空/零。
+
+    页面按字段读，少一个字段就是白屏。宁可给一份「什么也没看到」的数据，
+    也不要让评委看到一块空白。
+    """
+    return {
+        "online": False,
+        "mode": -1,
+        "lf_state": -1,
+        "estop": bool(_state.get("estop")),
+        "error": error,
+        "vision": {
+            "line": None, "conf": 0.0, "curve": 0.0, "rows": 0, "age": 1e9,
+            "w": 0, "h": 0, "err": error,
+            "qr": "", "qr_task": None, "lanes": None, "lanes_ready": False,
+            "blocks": [], "rings": [],
+        },
+        "serial": {
+            "online": False, "mode": -1, "lf_state": -1, "tick_ms": 0,
+            "enc_l": 0, "enc_r": 0, "v_l": 0.0, "v_r": 0.0, "status": 0,
+            "link_stats": {"frames": 0, "crc_errors": 0, "sent": 0},
+            "frames": 0, "crc_errors": 0, "sent": 0,
+        },
+        "lift": None,
+        "imu": None,
+        "mission": _mission_payload(),
+    }
+
+
+def _demo_payload(mcu: "MCU | None") -> dict:
+    """中期考核页 /demo/data：考核表五项要看的原始数据，一次全给。
+
+    「连续稳定 N 秒」的计时全在前端做：后端只报当前这一帧，不存历史。
+    这样刷新页面、同时开几个页面都不会互相干扰，也不用担心时序数据把
+    内存涨上去。
+
+    参数
+    ----
+    mcu : MCU | None
+        当前下位机对象；没连上时传 None 也能正常返回。
+
+    返回
+    ----
+    dict
+        字段固定（见 _demo_empty），null 安全，前端缺省值直接可用。
+    """
+    snap = _vision_snapshot()
+    w = max(1, int(snap.get("w") or 0))
+    h = max(0, int(snap.get("h") or 0))
+    st = mcu.state if mcu is not None else None
+
+    # -- B 区物料：只转 JSON 友好的字段，颜色判断留给前端 --
+    blocks = []
+    for b in snap.get("blocks") or []:
+        try:
+            blocks.append({
+                "color": str(b.color),
+                "cx": round(float(b.cx), 1),
+                "cy": round(float(b.cy), 1),
+                "width": int(b.width),
+                "height": int(b.height),
+                "offset": round(float(b.offset(w)), 3),
+                "bottom": round(float(b.bottom()), 1),
+            })
+        except (AttributeError, TypeError, ValueError):
+            continue  # 坏掉的一个物料不该让整页空白
+
+    # -- C 区圆环：距离用地面标定，一帧只读一次映射表 --
+    all_rings = snap.get("rings") or []
+    try:
+        from vision.distance import ring_distances_mm
+
+        ring_dists = ring_distances_mm(all_rings, h)
+    except Exception:  # noqa: BLE001 - 没标定/没 numpy 都只是少一列距离
+        ring_dists = [None] * len(all_rings)
+    rings = []
+    for r, d in zip(all_rings, ring_dists):
+        try:
+            rings.append({
+                "number": int(r.number),
+                "cx": round(float(r.cx), 1),
+                "cy": round(float(r.cy), 1),
+                "radius": round(float(r.radius), 1),
+                "circles": int(r.circles),
+                "score": round(float(r.score), 2),
+                "offset": round(float(r.offset(w)), 3),
+                "dist": None if d is None else int(round(float(d))),
+            })
+        except (AttributeError, TypeError, ValueError):
+            continue
+
+    # -- 启动区二维码：原始字符串 + 解析结果（解析不了就是 None） --
+    qr_raw = str(snap.get("qr") or "")
+    qr_task = None
+    if qr_raw:
+        try:
+            from vision.qr import parse_task
+
+            task = parse_task(qr_raw)
+            if task is not None:
+                qr_task = {"colors": [str(c) for c in task.colors],
+                           "rings": [int(x) for x in task.rings]}
+        except Exception:  # noqa: BLE001
+            qr_task = None
+
+    # -- 双边线：这里也是延迟 import；接口没就绪就给 None + lanes_ready=False --
+    detect_lanes, _draw_lanes = _lane_fns()
+    lanes = _lane_dict(snap.get("lanes")) if detect_lanes is not None else None
+
+    # -- 串口链路统计（有的链路没有 stats，或属性会抛异常） --
+    stats: dict = {}
+    if mcu is not None:
+        try:
+            stats = dict(getattr(mcu.link, "stats", None) or {})
+        except Exception:  # noqa: BLE001
+            stats = {}
+
+    def _stat(key: str) -> int:
+        try:
+            return int(stats.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    online = bool(mcu is not None and mcu.is_online())
+    serial = {
+        "online": online,
+        "mode": int(st.mode) if st is not None else -1,
+        "lf_state": int(st.lf_state) if st is not None else -1,
+        "tick_ms": int(st.tick_ms) if st is not None else 0,
+        "enc_l": int(st.enc_l) if st is not None else 0,
+        "enc_r": int(st.enc_r) if st is not None else 0,
+        "v_l": round(float(st.v_l), 1) if st is not None else 0.0,
+        "v_r": round(float(st.v_r), 1) if st is not None else 0.0,
+        "status": int(st.status) if st is not None else 0,
+        "link_stats": stats,
+        "frames": _stat("frames"),
+        "crc_errors": _stat("crc_errors"),
+        "sent": _stat("sent"),
+    }
+
+    return {
+        "online": online,
+        "mode": serial["mode"],
+        "lf_state": serial["lf_state"],
+        "estop": bool(_state.get("estop")),
+        "error": str(_state.get("error") or ""),
+        "vision": {
+            "line": None if snap.get("line") is None else round(float(snap["line"]), 3),
+            "conf": round(float(snap.get("conf") or 0.0), 2),
+            "curve": round(float(snap.get("curve") or 0.0), 3),
+            "rows": int(snap.get("rows") or 0),
+            "age": round(float(snap.get("age") or 0.0), 2),
+            "w": w,
+            "h": h,
+            "err": str(snap.get("err") or ""),
+            "qr": qr_raw,
+            "qr_task": qr_task,
+            "lanes": lanes,
+            "lanes_ready": detect_lanes is not None,
+            "blocks": blocks,
+            "rings": rings,
+        },
+        "serial": serial,
+        "lift": _lift_payload(mcu),
+        "imu": _imu_payload(),
+        "mission": _mission_payload(),
+    }
+
+
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
@@ -758,6 +1063,8 @@ header .t{font-weight:650;letter-spacing:.4px;margin-right:4px}
 .pill.ok{color:#b9f5cf;border-color:#2c5b3c;background:#15261c}
 .pill.warn{color:#ffe1a3;border-color:#5b4a20;background:#2a2213}
 .pill.bad{color:#ffc9c4;border-color:#5e2a26;background:#2a1716}
+a.pill{text-decoration:none;cursor:pointer}
+a.pill:hover{color:var(--text);border-color:#3b4753}
 header .sp{flex:1}
 button{font:inherit;color:var(--text);background:#212a32;border:1px solid var(--line);
   border-radius:10px;padding:9px 14px;cursor:pointer;transition:background .15s,transform .05s}
@@ -842,6 +1149,7 @@ input[type=number]{width:78px;background:#0f1418;color:var(--text);
 
 <header>
   <span class="t">机甲遥控</span>
+  <a class="pill" href="/demo" title="算法组中期考核实时检测">中期考核</a>
   <span id="link" class="pill bad">未连接</span>
   <span id="mode" class="pill">模式 —</span>
   <span id="hz" class="pill">上报 0.0 Hz</span>
@@ -1801,6 +2109,628 @@ $('lapply').onclick=async()=>{
 """
 
 
+DEMO_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>中期考核 · 实时检测</title>
+<style>
+:root{
+  --bg:#0e1114; --panel:#161b20; --panel2:#1b2128; --line:#2a323a;
+  --text:#dfe6ee; --muted:#8a97a3; --accent:#3f9bfa;
+  --ok:#3ddc84; --warn:#f0b429; --bad:#ff5c52; --radius:14px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:var(--bg);color:var(--text);
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  padding:10px;max-width:1500px;margin:0 auto;padding-bottom:24px;
+  display:flex;flex-direction:column;gap:10px}
+header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  padding:10px 14px;position:sticky;top:0;z-index:20}
+header .t{font-size:16px;font-weight:700;letter-spacing:.5px}
+header .sp{flex:1}
+.pill{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--panel2);
+  color:var(--muted);border:1px solid var(--line);white-space:nowrap;
+  font-variant-numeric:tabular-nums}
+a.pill{text-decoration:none;cursor:pointer;font-size:13px;padding:5px 12px}
+a.pill:hover{color:var(--text);border-color:#3b4753}
+.pill.ok{color:#b9f5cf;border-color:#2c5b3c;background:#15261c}
+.pill.bad{color:#ffc9c4;border-color:#5e2a26;background:#2a1716}
+main{display:grid;gap:10px;grid-template-columns:1fr;align-items:start}
+@media(min-width:980px){main{grid-template-columns:minmax(0,1.05fr) minmax(0,1fr)}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  padding:12px;min-width:0}
+/* 宽屏时视频跟着滚动停在顶部，评委看下面卡片时画面一直在 */
+@media(min-width:980px){.card.video{position:sticky;top:74px}}
+#cam{width:100%;aspect-ratio:16/9;object-fit:contain;background:#05070a;
+  border-radius:10px;display:block}
+/* 车道线画布：盖在视频上，只画画、不吃鼠标事件 */
+.cambox{position:relative;line-height:0;border-radius:10px;overflow:hidden}
+#lane-canvas{position:absolute;left:0;top:0;width:100%;height:100%;
+  pointer-events:none}
+.statusbar{display:flex;gap:16px;flex-wrap:wrap;align-items:baseline;margin-top:10px;
+  font-size:13px;color:var(--muted)}
+.statusbar b{color:var(--text);font-variant-numeric:tabular-nums;font-size:15px;
+  font-weight:600}
+.statusbar .err b{color:var(--warn);font-size:12px;font-weight:500;word-break:break-all}
+.vismeta{margin-top:6px;font-size:12px;color:var(--muted);line-height:1.7;
+  font-variant-numeric:tabular-nums}
+.foot{margin-top:6px;font-size:12px;color:#5f6b76;font-variant-numeric:tabular-nums}
+.grid{display:grid;grid-template-columns:1fr;gap:10px}
+@media(min-width:820px){.grid{grid-template-columns:1fr 1fr}}
+.grid > .wide{grid-column:1/-1}
+.cardhead{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+.cardhead h2{margin:0;font-size:13px;font-weight:650;letter-spacing:.4px}
+.cardhead .score{font-size:11px;color:var(--muted);border:1px solid var(--line);
+  border-radius:999px;padding:1px 7px}
+.cardhead .sp{flex:1}
+.badge{font-size:13px;font-weight:700;padding:4px 12px;border-radius:999px;
+  border:1px solid var(--line);background:var(--panel2);color:var(--muted);
+  white-space:nowrap;font-variant-numeric:tabular-nums}
+.badge.ok{background:#153a25;border-color:#2f7a4c;color:#8cf2b4}
+.badge.warn{background:#2f2713;border-color:#7a6320;color:#ffe1a3}
+.badge.bad{background:#331a18;border-color:#7a3730;color:#ffc9c4}
+.badge.idle{background:#1b2128;border-color:var(--line);color:var(--muted)}
+.kv{display:flex;align-items:baseline;gap:8px;margin-top:7px;font-size:13px;color:var(--muted)}
+.kv .k{flex:0 0 auto;min-width:72px}
+.kv .v{margin-left:auto;color:var(--text);font-variant-numeric:tabular-nums;
+  font-size:17px;font-weight:650;text-align:right}
+.kv .v.small{font-size:13px;font-weight:500}
+.kv .v.bad{color:var(--bad)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.rowline{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px}
+@media(max-width:520px){.rowline{grid-template-columns:1fr}}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.chip{flex:1 1 92px;min-width:92px;border:1px solid var(--line);border-radius:10px;
+  padding:8px 10px;background:var(--panel2)}
+.chip .cname{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px}
+.chip .dot{width:10px;height:10px;border-radius:50%;background:#3a444e;display:inline-block}
+.chip.green .dot{background:#22c55e}
+.chip.darkblue .dot{background:#1d4ed8}
+.chip.lightblue .dot{background:#7dd3fc}
+.chip .cstate{font-size:13px;font-weight:650;margin-top:4px;color:var(--muted)}
+.chip.on{border-color:#2f7a4c}
+.chip.on .cstate{color:#8cf2b4}
+.chip .cnum{font-size:11px;color:var(--muted);margin-top:2px;
+  font-variant-numeric:tabular-nums}
+.bar{height:6px;border-radius:999px;background:#0b0f13;border:1px solid var(--line);
+  overflow:hidden;margin-top:8px}
+.bar > i{display:block;height:100%;width:0;background:var(--warn);
+  transition:width .18s linear}
+.bar.done > i{background:var(--ok)}
+.timer{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;margin-top:6px}
+table{width:100%;border-collapse:collapse;margin-top:4px;font-size:13px}
+th,td{text-align:right;padding:6px 4px;border-bottom:1px solid var(--line);
+  font-variant-numeric:tabular-nums}
+th{font-size:11px;font-weight:600;color:var(--muted);letter-spacing:.3px}
+th:first-child,td:first-child{text-align:left}
+td.big{font-size:15px;font-weight:600}
+td.miss{color:#6b7783}
+</style></head>
+<body>
+<header>
+  <span class="t">算法组中期考核 · 实时检测</span>
+  <span id="clock" class="pill">—</span>
+  <span class="sp"></span>
+  <span id="net" class="pill bad">离线</span>
+  <a class="pill" href="/">← 返回遥控</a>
+</header>
+
+<main>
+  <section class="card video">
+    <div class="cambox">
+      <img id="cam" src="/video" alt="camera">
+      <canvas id="lane-canvas"></canvas>
+    </div>
+    <div class="statusbar">
+      <span>模式 <b id="st-mode">—</b></span>
+      <span>视觉年龄 <b id="st-age">—</b></span>
+      <span class="err">最后错误 <b id="st-err">无</b></span>
+    </div>
+    <div class="vismeta" id="vismeta">等待视觉数据…</div>
+    <div class="foot" id="extra"></div>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <div class="cardhead">
+        <h2>① 启动区二维码</h2><span class="score">5 分</span>
+        <span class="sp"></span><span id="qr-badge" class="badge idle">等待</span>
+      </div>
+      <div class="kv"><span class="k">原始字符串</span>
+        <span class="v small mono" id="qr-raw">—</span></div>
+      <div class="kv"><span class="k">解析颜色</span>
+        <span class="v small" id="qr-colors">—</span></div>
+      <div class="kv"><span class="k">放置圆环</span>
+        <span class="v small mono" id="qr-rings">—</span></div>
+      <div class="timer">连续稳定 <b id="qr-timer">0.0 / 5.0 s</b></div>
+      <div class="bar" id="qr-bar"><i></i></div>
+    </section>
+
+    <section class="card">
+      <div class="cardhead">
+        <h2>② D 区双边车道线</h2><span class="score">5 分</span>
+        <span class="sp"></span><span id="lane-badge" class="badge bad">未检测</span>
+      </div>
+      <div class="rowline">
+        <div class="kv"><span class="k">左线</span><span class="v" id="lane-left">—</span></div>
+        <div class="kv"><span class="k">右线</span><span class="v" id="lane-right">—</span></div>
+        <div class="kv"><span class="k">中心</span><span class="v" id="lane-center">—</span></div>
+        <div class="kv"><span class="k">宽度</span><span class="v" id="lane-width">—</span></div>
+        <div class="kv"><span class="k">置信度</span><span class="v" id="lane-conf">—</span></div>
+        <div class="kv"><span class="k">行数</span><span class="v" id="lane-rows">—</span></div>
+      </div>
+      <div class="timer">连续稳定 <b id="lane-timer">0.0 / 1.0 s</b></div>
+      <div class="bar" id="lane-bar"><i></i></div>
+    </section>
+
+    <section class="card wide">
+      <div class="cardhead">
+        <h2>③ B 区三色物料</h2><span class="score">10 分</span>
+        <span class="sp"></span><span id="blk-badge" class="badge idle">0 / 3 种</span>
+      </div>
+      <div class="chips">
+        <div class="chip green" data-color="green">
+          <div class="cname"><i class="dot"></i>绿色</div>
+          <div class="cstate">未看到</div><div class="cnum">数量 0 · offset —</div>
+        </div>
+        <div class="chip darkblue" data-color="darkblue">
+          <div class="cname"><i class="dot"></i>深蓝色</div>
+          <div class="cstate">未看到</div><div class="cnum">数量 0 · offset —</div>
+        </div>
+        <div class="chip lightblue" data-color="lightblue">
+          <div class="cname"><i class="dot"></i>浅蓝色</div>
+          <div class="cstate">未看到</div><div class="cnum">数量 0 · offset —</div>
+        </div>
+      </div>
+      <div class="timer">三种齐全 <b id="blk-timer">0.0 / 1.0 s</b></div>
+      <div class="bar" id="blk-bar"><i></i></div>
+    </section>
+
+    <section class="card wide">
+      <div class="cardhead">
+        <h2>④ C 区数字与圆心</h2><span class="score">15 分</span>
+        <span class="sp"></span><span id="ring-badge" class="badge idle">0 / 3</span>
+      </div>
+      <table>
+        <thead><tr><th>编号</th><th>cx</th><th>cy</th><th>radius</th><th>dist</th></tr></thead>
+        <tbody id="ring-rows">
+          <tr><td class="miss">#1 · 缺失</td><td class="miss">—</td><td class="miss">—</td><td class="miss">—</td><td class="miss">—</td></tr>
+          <tr><td class="miss">#2 · 缺失</td><td class="miss">—</td><td class="miss">—</td><td class="miss">—</td><td class="miss">—</td></tr>
+          <tr><td class="miss">#3 · 缺失</td><td class="miss">—</td><td class="miss">—</td><td class="miss">—</td><td class="miss">—</td></tr>
+        </tbody>
+      </table>
+      <div class="timer">三个数字稳定 <b id="ring-timer">0.0 / 1.0 s</b></div>
+      <div class="bar" id="ring-bar"><i></i></div>
+    </section>
+
+    <section class="card wide">
+      <div class="cardhead">
+        <h2>⑤ 串口通讯</h2><span class="score">上限 15 分</span>
+        <span class="sp"></span><span id="ser-badge" class="badge bad">离线</span>
+      </div>
+      <div class="rowline">
+        <div class="kv"><span class="k">在线</span><span class="v small" id="ser-online">离线</span></div>
+        <div class="kv"><span class="k">模式</span><span class="v small" id="ser-mode">—</span></div>
+        <div class="kv"><span class="k">TX sent</span><span class="v" id="ser-sent">0</span></div>
+        <div class="kv"><span class="k">RX frames</span><span class="v" id="ser-frames">0</span></div>
+        <div class="kv"><span class="k">CRC errors</span><span class="v" id="ser-crc">0</span></div>
+        <div class="kv"><span class="k">enc_l / enc_r</span><span class="v" id="ser-enc">0 / 0</span></div>
+        <div class="kv"><span class="k">v_l / v_r</span><span class="v" id="ser-v">0.0 / 0.0</span></div>
+        <div class="kv"><span class="k">tick</span><span class="v small" id="ser-tick">0 ms</span></div>
+      </div>
+      <div class="timer">RX 持续增长 <b id="ser-timer">0.0 / 1.0 s</b></div>
+      <div class="bar" id="ser-bar"><i></i></div>
+    </section>
+  </div>
+</main>
+
+<script>
+"use strict";
+var MODE_CN = {0: "待机", 1: "循迹", 2: "手动", 3: "急停"};
+var COLOR_CN = {green: "绿色", darkblue: "深蓝色", lightblue: "浅蓝色"};
+var COLOR_ORDER = ["green", "darkblue", "lightblue"];
+var QR_NEED = 5.0;
+var HOLD_NEED = 1.0;
+var POLL_MS = 200;
+
+function $(id) { return document.getElementById(id); }
+function clampNum(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+
+function num(v, dflt) {
+  if (v === null || v === undefined || v === "" || typeof v === "boolean") {
+    return dflt === undefined ? 0 : dflt;
+  }
+  var x = Number(v);
+  return isFinite(x) ? x : (dflt === undefined ? 0 : dflt);
+}
+
+function fixed(v, n) {
+  if (v === null || v === undefined || v === "" || typeof v === "boolean") return "—";
+  var x = Number(v);
+  return isFinite(x) ? x.toFixed(n === undefined ? 2 : n) : "—";
+}
+
+function setText(id, text) {
+  var el = $(id);
+  if (el) el.textContent = text;
+}
+
+function setBadge(id, text, kind) {
+  var el = $(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = "badge " + kind;
+}
+
+function setBar(id, frac, done) {
+  var el = $(id);
+  if (!el) return;
+  var fill = el.firstElementChild;
+  if (fill) fill.style.width = (clampNum(frac, 0, 1) * 100).toFixed(1) + "%";
+  el.classList.toggle("done", !!done);
+}
+
+function parseQr(text) {
+  var m = /^(\d{3})\+(\d{3})$/.exec(String(text || "").trim());
+  if (!m) return null;
+  var cmap = {"1": "green", "2": "darkblue", "3": "lightblue"};
+  var colors = m[1].split("").map(function (c) { return cmap[c]; });
+  if (colors.some(function (c) { return !c; })) return null;
+  // 放置环号：和后端 vision.qr.RING_ORDER = "reversed" 保持一致
+  var rings = m[2].split("").map(function (c) { return parseInt(c, 10); }).reverse();
+  return {colors: colors, rings: rings};
+}
+
+var T = {
+  qr: {sec: 0, key: ""},
+  lane: {sec: 0},
+  blocks: {sec: 0},
+  rings: {sec: 0},
+  serial: {sec: 0, lastFrames: -1}
+};
+var lastTs = performance.now();
+var lastLanes = null;
+var lastLaneReady = true;
+
+// ---- 视频上的车道线画布 ----
+// 共享视频上不画直线（主页面 / 也用这一路流），车道线在这里用检测内点描出来：
+// 后端给的是「原始画面像素坐标」，按 video 的 naturalWidth/Height 和
+// object-fit:contain 的实际显示区域换算，换分辨率/窗口大小都能对齐。
+function drawLaneNote(ctx, text, color) {
+  ctx.font = "bold 15px system-ui, -apple-system, 'Segoe UI', sans-serif";
+  ctx.textBaseline = "middle";
+  var tw = ctx.measureText(text).width;
+  ctx.fillStyle = "rgba(8,12,16,0.62)";
+  if (ctx.roundRect) {
+    ctx.beginPath();
+    ctx.roundRect(12, 12, tw + 22, 30, 9);
+    ctx.fill();
+  } else {
+    ctx.fillRect(12, 12, tw + 22, 30);
+  }
+  ctx.fillStyle = color;
+  ctx.fillText(text, 23, 28);
+}
+
+function drawLaneSide(ctx, pts, color, ox, oy, scale) {
+  var mapped = [];
+  for (var i = 0; i < pts.length; i += 1) {
+    var p = pts[i];
+    if (!p || p.length < 2) continue;
+    var x = Number(p[0]);
+    var y = Number(p[1]);
+    if (!isFinite(x) || !isFinite(y)) continue;
+    mapped.push([ox + x * scale, oy + y * scale]);
+  }
+  if (!mapped.length) return;
+  mapped.sort(function (a, b) { return a[1] - b[1]; });
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(mapped[0][0], mapped[0][1]);
+  for (var j = 1; j < mapped.length; j += 1) ctx.lineTo(mapped[j][0], mapped[j][1]);
+  ctx.stroke();
+  ctx.fillStyle = color;
+  for (var k = 0; k < mapped.length; k += 1) {
+    ctx.beginPath();
+    ctx.arc(mapped[k][0], mapped[k][1], 2.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawLanes(lanes, ready) {
+  if (!laneCanvas || !camEl) return;
+  try {
+    var ew = camEl.clientWidth;
+    var eh = camEl.clientHeight;
+    if (!ew || !eh) return;
+    var dpr = window.devicePixelRatio || 1;
+    var pxw = Math.max(1, Math.round(ew * dpr));
+    var pxh = Math.max(1, Math.round(eh * dpr));
+    if (laneCanvas.width !== pxw || laneCanvas.height !== pxh) {
+      laneCanvas.width = pxw;
+      laneCanvas.height = pxh;
+    }
+    var ctx = laneCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, ew, eh);
+
+    var nw = camEl.naturalWidth || 0;
+    var nh = camEl.naturalHeight || 0;
+    var left = (lanes && Array.isArray(lanes.left_pts)) ? lanes.left_pts : [];
+    var right = (lanes && Array.isArray(lanes.right_pts)) ? lanes.right_pts : [];
+    if (!nw || !nh || (!left.length && !right.length)) {
+      drawLaneNote(ctx, ready === false ? "双边线未就绪" : "未检测",
+        ready === false ? "rgba(138,151,163,0.95)" : "rgba(255,92,82,0.95)");
+      return;
+    }
+    // object-fit:contain 会把画面居中缩放，留黑边；坐标按这个比例换算
+    var scale = Math.min(ew / nw, eh / nh);
+    var ox = (ew - nw * scale) / 2;
+    var oy = (eh - nh * scale) / 2;
+    drawLaneSide(ctx, left, "#3ddc84", ox, oy, scale);
+    drawLaneSide(ctx, right, "#7dd3fc", ox, oy, scale);
+  } catch (e) {
+    if (window.console && console.error) console.error(e);
+  }
+}
+
+function ringRow(n, r) {
+  if (!r) {
+    var label = n ? "#" + n + " · 缺失" : "#? · 缺失";
+    return '<tr><td class="miss">' + label + '</td><td class="miss">—</td>'
+      + '<td class="miss">—</td><td class="miss">—</td><td class="miss">—</td></tr>';
+  }
+  var tag = n ? "#" + n : "#?";
+  var dist = (r.dist === null || r.dist === undefined) ? "—" : num(r.dist, 0) + " mm";
+  return '<tr><td class="big">' + tag + '</td>'
+    + '<td class="big">' + fixed(r.cx, 0) + '</td>'
+    + '<td>' + fixed(r.cy, 0) + '</td>'
+    + '<td>' + fixed(r.radius, 1) + '</td>'
+    + '<td>' + dist + '</td></tr>';
+}
+
+function render(d, ok, now) {
+  var dt = clampNum((now - lastTs) / 1000, 0, 1.0);
+  lastTs = now;
+
+  var has = !!(ok && d && typeof d === "object");
+  var v = (has && d.vision && typeof d.vision === "object") ? d.vision : {};
+  var s = (has && d.serial && typeof d.serial === "object") ? d.serial : {};
+  var online = !!(has && d.online);
+
+  var net = $("net");
+  if (net) {
+    net.textContent = ok ? (has ? (online ? "在线" : "离线") : "无数据") : "数据中断";
+    net.className = "pill " + ((has && online) ? "ok" : "bad");
+  }
+  setText("clock", new Date().toLocaleTimeString("zh-CN", {hour12: false}));
+
+  var mode = has ? num(d.mode, -1) : -1;
+  setText("st-mode", mode >= 0 ? (MODE_CN[mode] || ("模式 " + mode)) : "—");
+  var age = num(v.age, -1);
+  setText("st-age", (age >= 0 && age < 1e8) ? fixed(age, 2) + " s" : "—");
+  var err = String(v.err || (has && d.error) || "");
+  setText("st-err", err || "无");
+
+  var w = num(v.w, 0), h = num(v.h, 0);
+  var nBlocks = Array.isArray(v.blocks) ? v.blocks.length : 0;
+  var nRings = Array.isArray(v.rings) ? v.rings.length : 0;
+  setText("vismeta", "画面 " + ((w && h) ? w + " × " + h : "—")
+    + " · 线 offset " + fixed(v.line, 3)
+    + " · conf " + fixed(v.conf, 2)
+    + " · curve " + fixed(v.curve, 2)
+    + " · 物料 " + nBlocks + " · 圆环 " + nRings);
+
+  var m = (has && d.mission && typeof d.mission === "object") ? d.mission : {};
+  var lift = (has && d.lift && typeof d.lift === "object") ? d.lift : null;
+  setText("extra", "剧本 " + (m.active ? ((m.name || "运行中") + " " + fixed(m.t, 1) + "s") : "未运行")
+    + (m.note ? "（" + m.note + "）" : "")
+    + " · 升降 " + (lift ? ((lift.state_cn || "?") + " " + fixed(lift.pos, 1) + " mm") : "未上报"));
+
+  // ---- ① 启动区二维码 ----
+  var qrRaw = String(v.qr || "");
+  var qrTask = (v.qr_task && typeof v.qr_task === "object") ? v.qr_task : null;
+  var qrParsed = qrTask || parseQr(qrRaw);
+  var qColors = (qrParsed && Array.isArray(qrParsed.colors)) ? qrParsed.colors : [];
+  var qRings = (qrParsed && Array.isArray(qrParsed.rings)) ? qrParsed.rings : [];
+  var qrOk = !!(qrRaw && qColors.length === 3 && qRings.length === 3);
+  var qrSec = 0;
+  if (qrOk) {
+    if (T.qr.key !== qrRaw) { T.qr.key = qrRaw; T.qr.sec = 0; }
+    T.qr.sec = T.qr.sec + dt;
+    qrSec = T.qr.sec;
+  } else {
+    T.qr.key = "";
+    T.qr.sec = 0;
+  }
+  setText("qr-raw", qrRaw || "—");
+  setText("qr-colors", qColors.length
+    ? qColors.map(function (c) { return COLOR_CN[c] || c; }).join(" → ")
+    : (qrRaw ? "无法解析" : "—"));
+  setText("qr-rings", qRings.length ? qRings.join(" → ") : (qrRaw ? "无法解析" : "—"));
+  setText("qr-timer", Math.min(qrSec, QR_NEED).toFixed(1) + " / 5.0 s");
+  setBar("qr-bar", qrSec / QR_NEED, qrSec >= QR_NEED);
+  if (qrSec >= QR_NEED) setBadge("qr-badge", "✓ 已锁定", "ok");
+  else if (qrOk) setBadge("qr-badge", "识别中", "warn");
+  else if (qrRaw) setBadge("qr-badge", "格式不对", "bad");
+  else setBadge("qr-badge", "等待二维码", "idle");
+
+  // ---- ② D 区双边车道线 ----
+  var lanes = (v.lanes && typeof v.lanes === "object") ? v.lanes : null;
+  var laneReady = v.lanes_ready !== false;
+  var lLeft = lanes ? lanes.left : null;
+  var lRight = lanes ? lanes.right : null;
+  var hasL = lLeft !== null && lLeft !== undefined;
+  var hasR = lRight !== null && lRight !== undefined;
+  var dual = !!(lanes && hasL && hasR);
+  var single = !!(lanes && !dual && (hasL || hasR));
+  T.lane.sec = dual ? T.lane.sec + dt : 0;
+  var laneSec = T.lane.sec;
+  setText("lane-left", (lanes && hasL) ? fixed(lLeft, 3) : "—");
+  setText("lane-right", (lanes && hasR) ? fixed(lRight, 3) : "—");
+  setText("lane-center", lanes ? fixed(lanes.center, 3) : "—");
+  setText("lane-width", lanes ? fixed(lanes.width, 3) : "—");
+  setText("lane-conf", lanes ? fixed(lanes.confidence, 2) : "—");
+  setText("lane-rows", (lanes && lanes.rows !== null && lanes.rows !== undefined)
+    ? String(lanes.rows) : "—");
+  setText("lane-timer", Math.min(laneSec, HOLD_NEED).toFixed(1) + " / 1.0 s");
+  setBar("lane-bar", laneSec / HOLD_NEED, laneSec >= HOLD_NEED);
+  if (!laneReady) setBadge("lane-badge", "双边线未就绪", "idle");
+  else if (dual) setBadge("lane-badge", laneSec >= HOLD_NEED ? "✓ 双边" : "双边", "ok");
+  else if (single) setBadge("lane-badge", "单边", "warn");
+  else setBadge("lane-badge", "未检测", "bad");
+  lastLanes = lanes;
+  lastLaneReady = laneReady;
+  drawLanes(lanes, laneReady);
+
+  // ---- ③ B 区三色物料 ----
+  var blocks = Array.isArray(v.blocks) ? v.blocks : [];
+  var byColor = {green: [], darkblue: [], lightblue: []};
+  blocks.forEach(function (b) {
+    if (b && byColor[b.color]) byColor[b.color].push(b);
+  });
+  var nColor = 0;
+  COLOR_ORDER.forEach(function (color) {
+    var list = byColor[color];
+    if (list.length) nColor += 1;
+    var chip = document.querySelector('.chip[data-color="' + color + '"]');
+    if (!chip) return;
+    chip.classList.toggle("on", list.length > 0);
+    var st = chip.querySelector(".cstate");
+    var info = chip.querySelector(".cnum");
+    if (st) st.textContent = list.length ? ("已看到 ×" + list.length) : "未看到";
+    if (info) {
+      if (!list.length) {
+        info.textContent = "数量 0 · offset —";
+      } else {
+        var near = list[0];
+        list.forEach(function (b) {
+          if (num(b.bottom, 0) > num(near.bottom, 0)) near = b;
+        });
+        info.textContent = "数量 " + list.length + " · offset " + fixed(near.offset, 2);
+      }
+    }
+  });
+  var allThree = nColor === 3;
+  T.blocks.sec = allThree ? T.blocks.sec + dt : 0;
+  var blkSec = T.blocks.sec;
+  setText("blk-timer", Math.min(blkSec, HOLD_NEED).toFixed(1) + " / 1.0 s");
+  setBar("blk-bar", blkSec / HOLD_NEED, blkSec >= HOLD_NEED);
+  if (allThree && blkSec >= HOLD_NEED) setBadge("blk-badge", "✓ 三色齐全", "ok");
+  else if (allThree) setBadge("blk-badge", "三色齐全 " + blkSec.toFixed(1) + "s", "warn");
+  else setBadge("blk-badge", nColor + " / 3 种", "idle");
+
+  // ---- ④ C 区数字与圆心 ----
+  var rings = Array.isArray(v.rings) ? v.rings : [];
+  var found = {};
+  var extras = [];
+  rings.forEach(function (r) {
+    if (!r) return;
+    var n = num(r.number, 0) | 0;
+    if (n >= 1 && n <= 3) { if (!found[n]) found[n] = r; }
+    else extras.push(r);
+  });
+  var nSeen = 0;
+  var rows = [];
+  var haveAll = true;
+  [1, 2, 3].forEach(function (n) {
+    if (found[n]) nSeen += 1; else haveAll = false;
+    rows.push(ringRow(n, found[n]));
+  });
+  extras.slice(0, 3).forEach(function (r) { rows.push(ringRow(0, r)); });
+  var tbody = $("ring-rows");
+  if (tbody) tbody.innerHTML = rows.join("");
+  T.rings.sec = haveAll ? T.rings.sec + dt : 0;
+  var ringSec = T.rings.sec;
+  setText("ring-timer", Math.min(ringSec, HOLD_NEED).toFixed(1) + " / 1.0 s");
+  setBar("ring-bar", ringSec / HOLD_NEED, ringSec >= HOLD_NEED);
+  if (haveAll && ringSec >= HOLD_NEED) setBadge("ring-badge", "✓ 1/2/3 齐全", "ok");
+  else if (haveAll) setBadge("ring-badge", "齐全 " + ringSec.toFixed(1) + "s", "warn");
+  else setBadge("ring-badge", nSeen + " / 3", "idle");
+
+  // ---- ⑤ 串口通讯 ----
+  var sOnline = (s.online === undefined) ? online : !!s.online;
+  var frames = num(s.frames, 0);
+  if (sOnline) {
+    if (T.serial.lastFrames < 0 || frames < T.serial.lastFrames) {
+      T.serial.lastFrames = frames;
+      T.serial.sec = 0;
+    } else if (frames > T.serial.lastFrames) {
+      T.serial.sec = T.serial.sec + dt;
+      T.serial.lastFrames = frames;
+    } else {
+      T.serial.sec = Math.max(0, T.serial.sec - dt);
+    }
+  } else {
+    T.serial.lastFrames = -1;
+    T.serial.sec = 0;
+  }
+  var commOk = sOnline && T.serial.sec >= HOLD_NEED;
+  setBadge("ser-badge", commOk ? "✓ 通讯正常" : (sOnline ? "在线 · 等数据" : "离线"),
+    commOk ? "ok" : (sOnline ? "warn" : "bad"));
+  setText("ser-online", sOnline ? "在线" : "离线");
+  var sMode = num(s.mode, -1);
+  setText("ser-mode", sMode >= 0 ? (MODE_CN[sMode] || ("模式 " + sMode)) : "—");
+  setText("ser-sent", String(num(s.sent, 0)));
+  setText("ser-frames", String(frames));
+  var crc = num(s.crc_errors, 0);
+  var crcEl = $("ser-crc");
+  if (crcEl) {
+    crcEl.textContent = String(crc);
+    crcEl.className = "v" + (crc > 0 ? " bad" : "");
+  }
+  setText("ser-enc", num(s.enc_l, 0) + " / " + num(s.enc_r, 0));
+  setText("ser-v", fixed(s.v_l, 1) + " / " + fixed(s.v_r, 1));
+  setText("ser-tick", num(s.tick_ms, 0) + " ms");
+  setText("ser-timer", Math.min(T.serial.sec, HOLD_NEED).toFixed(1) + " / 1.0 s");
+  setBar("ser-bar", T.serial.sec / HOLD_NEED, commOk);
+}
+
+async function poll() {
+  var data = null;
+  var good = false;
+  try {
+    var res = await fetch("/demo/data?t=" + Date.now(), {cache: "no-store"});
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    data = await res.json();
+    good = !!(data && typeof data === "object");
+  } catch (e) {
+    good = false;
+    data = null;
+  }
+  try {
+    render(data, good, performance.now());
+  } catch (e) {
+    // 渲染异常绝不能停掉轮询：页面保持最后一帧，不白屏
+    if (window.console && console.error) console.error(e);
+  }
+  window.setTimeout(poll, POLL_MS);
+}
+
+var camEl = $("cam");
+var laneCanvas = $("lane-canvas");
+if (camEl) {
+  camEl.addEventListener("error", function () {
+    window.setTimeout(function () { camEl.src = "/video?r=" + Date.now(); }, 2000);
+  });
+  // 视频第一帧到了才知道 naturalWidth/Height，这时按它重算一次画布
+  camEl.addEventListener("load", function () { drawLanes(lastLanes, lastLaneReady); });
+}
+window.addEventListener("resize", function () { drawLanes(lastLanes, lastLaneReady); });
+
+render(null, true, performance.now());
+poll();
+</script>
+</body></html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     """极简 HTTP：一个页面 + 两个接口。故意不做鉴权——只在局域网内用。"""
 
@@ -1837,6 +2767,18 @@ class Handler(BaseHTTPRequestHandler):
                 .replace("__LIFTMAX__", str(self.lift_max) if self.lift_max else "")
             )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        elif self.path.split("?")[0] == "/demo":
+            # 中期考核展示页：考核表五项集中在一页，给评委看
+            self._send(200, DEMO_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif self.path.split("?")[0] == "/demo/data":
+            # 字段固定、null 安全。这里再兜一层：_demo_payload 万一抛异常，
+            # 也给页面一份结构齐全的空数据，绝不回 500 让页面白屏。
+            try:
+                body = json.dumps(_demo_payload(self.mcu), ensure_ascii=False)
+            except Exception as exc:  # noqa: BLE001
+                body = json.dumps(_demo_empty(f"{type(exc).__name__}: {exc}"),
+                                  ensure_ascii=False)
+            self._send(200, body.encode("utf-8"), "application/json; charset=utf-8")
         elif self.path.split("?")[0] == "/lf":
             # 循迹模块的轻量快照：页面按 60Hz 轮询，所以只回五个字段
             st = self.mcu.state if self.mcu else None
