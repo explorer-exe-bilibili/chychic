@@ -3202,7 +3202,7 @@ def main() -> int:
     ap.add_argument(
         "--camera",
         default="",
-        help="相机：uvc（USB 摄像头走 libuvc）/ 0（本机 V4L2）/ MJPEG URL；不给就不开视觉",
+        help="相机：uvc（USB 摄像头走 libuvc）/ 0（本机 V4L2）/ MJPEG URL / 本地视频文件（循环，测试用）；不给就不开视觉",
     )
     ap.add_argument(
         "--undistort",

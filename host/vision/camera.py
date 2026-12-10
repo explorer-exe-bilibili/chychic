@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -19,6 +20,7 @@ class Camera:
         Camera(0)                                    # 本机 USB 相机 / 树莓派 CSI
         Camera("http://127.0.0.1:8080/video")        # MJPEG 流（手机当主控时用这个）
         Camera("/dev/video0")                        # Linux V4L2 设备节点
+        Camera("logs/race.mp4")                      # 本地视频文件，循环播放（测试/演示）
 
     手机方案下，内置摄像头由 App 在本地开 MJPEG 服务，OpenCV 直接读 HTTP，
     不经过 USB，绕开 Android 内核没有 UVC 驱动的问题。
@@ -38,7 +40,17 @@ class Camera:
         self._cv2 = cv2
         # 字符串既可能是设备名，也可能是 MJPEG 地址。名字要换成索引，
         # 因为 OpenCV 只认下标，而下标会随插拔/虚拟摄像头变化。
-        if isinstance(source, str) and "://" not in source and not source.startswith("/dev/"):
+        # 本地视频文件：直接交给 OpenCV，循环播放；不能当摄像头名字去枚举
+        self._video_file = (
+            isinstance(source, str)
+            and "://" not in source
+            and not source.startswith("/dev/")
+            and os.path.isfile(source)
+        )
+        if self._video_file:
+            self.source = source
+            self.source_name = os.path.basename(source)
+        elif isinstance(source, str) and "://" not in source and not source.startswith("/dev/"):
             index = self.resolve_name(source)
             if index is None:
                 names = self.list_devices()
@@ -53,7 +65,15 @@ class Camera:
 
         self.cap = self._open(cv2, self.source)
         if not self.cap.isOpened():
-            raise RuntimeError(f"打不开摄像头 source={source!r}")
+            raise RuntimeError(f"打不开视频/摄像头 source={source!r}")
+        self._video_fps = float(fps)
+        if self._video_file:
+            try:
+                actual_fps = float(self.cap.get(cv2.CAP_PROP_FPS))
+            except Exception:
+                actual_fps = 0.0
+            if 1.0 <= actual_fps <= 240.0:
+                self._video_fps = actual_fps
 
         # 网络流不支持这些属性，设了也无害（返回 False）
         if not isinstance(source, str) or source.startswith("/dev/"):
@@ -119,11 +139,18 @@ class Camera:
         while self._alive:
             ok, frame = self.cap.read()
             if not ok:
+                if self._video_file:
+                    # 视频文件播到结尾：回到第一帧循环，方便无硬件演示
+                    self.cap.set(self._cv2.CAP_PROP_POS_FRAMES, 0)
+                    time.sleep(0.01)
+                    continue
                 time.sleep(0.005)
                 continue
             with self._lock:
                 self._frame = frame
                 self._seq += 1
+            if self._video_file:
+                time.sleep(1.0 / max(1.0, self._video_fps))
 
     def read(self) -> tuple[np.ndarray | None, int]:
         """返回 (最新帧, 帧序号)。帧序号用来判断视觉是否卡住。"""
