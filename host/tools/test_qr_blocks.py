@@ -60,6 +60,14 @@ cv2.rectangle(canvas2, (100, 100), (180, 170), hsv_bgr(96, 189, 150), -1)
 blocks2 = BlockDetector(colors=('green','darkblue','lightblue')).detect(canvas2)
 check('同一蓝色物料的亮/暗两半只出一个框', len(blocks2) == 1, f'{[(b.color,b.cx,b.cy) for b in blocks2]}')
 
+# 6) V 故意反过来：深蓝更亮(V150)但 S 更高，浅蓝更暗(V90)但 S 更低；应按 S 分
+canvas3 = np.full((480, 640, 3), 255, np.uint8)
+cv2.rectangle(canvas3, (80, 160), (150, 300), hsv_bgr(102, 228, 150), -1)
+cv2.rectangle(canvas3, (300, 160), (370, 300), hsv_bgr(96, 189, 90), -1)
+blocks3 = BlockDetector(colors=('green','darkblue','lightblue')).detect(canvas3)
+colors3 = sorted(b.color for b in blocks3)
+check('V 反转时仍按 S 分深浅', colors3 == ['darkblue','lightblue'] and len(blocks3)==2, str([(b.color,b.cx) for b in blocks3]))
+
 print()
 if all(checks):
     print(f'全部通过（{len(checks)} 项）')

@@ -308,6 +308,30 @@ def _blue_v_median(hsv: np.ndarray, block: Block) -> float | None:
     return float(np.median(values))
 
 
+def _blue_s_median(hsv: np.ndarray, block: Block) -> float | None:
+    """取 Block 外接框内蓝色系像素的 S 中位数。
+
+    深蓝 S≈228、浅蓝 S≈189；S 比 V 更抗打光/阴影，作为深/浅主判据。
+    框内没有足够蓝色像素时返回 None。
+    """
+    h, w = hsv.shape[:2]
+    x0 = max(0, int(round(block.cx - block.width * 0.5)))
+    x1 = min(w, int(round(block.cx + block.width * 0.5)))
+    y0 = max(0, int(round(block.cy - block.height * 0.5)))
+    y1 = min(h, int(round(block.cy + block.height * 0.5)))
+    patch = hsv[y0:y1, x0:x1]
+    if patch.size == 0:
+        return None
+    hue = patch[:, :, 0]
+    sat = patch[:, :, 1]
+    val = patch[:, :, 2]
+    mask = (hue >= 80) & (hue <= 130) & (sat >= 60) & (val >= 20)
+    values = sat[mask]
+    if values.size < 20:
+        return None
+    return float(np.median(values))
+
+
 def _blue_v_split() -> float:
     """返回 darkblue/lightblue 的 V 分界（默认范围是 129/130 -> 129.5）。
 
@@ -330,12 +354,17 @@ def _recolor_blue(hsv: np.ndarray, block: Block) -> Block:
     """
     if block.color not in ("darkblue", "lightblue"):
         return block
-    median_v = block.median_v
-    if median_v is None:
-        median_v = _blue_v_median(hsv, block)
-    if median_v is None:
-        return block
-    color = "lightblue" if median_v >= _blue_v_split() else "darkblue"
+    # 深蓝 S≈228、浅蓝 S≈189；S 比 V 抗打光/阴影，作为主判据。
+    median_s = _blue_s_median(hsv, block)
+    if median_s is not None:
+        color = "darkblue" if median_s >= 208.0 else "lightblue"
+    else:
+        median_v = block.median_v
+        if median_v is None:
+            median_v = _blue_v_median(hsv, block)
+        if median_v is None:
+            return block
+        color = "lightblue" if median_v >= _blue_v_split() else "darkblue"
     if color == block.color:
         return block
     return Block(color=color, cx=block.cx, cy=block.cy, width=block.width,
@@ -344,27 +373,30 @@ def _recolor_blue(hsv: np.ndarray, block: Block) -> Block:
 
 
 
-def _classify_blue_blocks(blocks: list[Block]) -> list[Block]:
-    """两个蓝色物料时按相对 V 排序分深/浅。
+def _classify_blue_blocks(blocks: list[Block], hsv: np.ndarray) -> list[Block]:
+    """两个蓝色物料时按相对 S 排序分深/浅。
 
-    B 区固定是一深蓝一浅蓝。场地灯会把两个物体的 V 一起抬高/压低，
-    绝对阈值 114.5 可能把两个都判深蓝；相对排序只看“谁更亮”，
-    V 中位数较高的判 lightblue，另一个 darkblue。只有一个蓝物体时
-    仍走绝对阈值（_recolor_blue 已处理）。
+    B 区固定是一深蓝一浅蓝。深蓝 S≈228、浅蓝 S≈189，S 比 V
+    更抗打光/阴影；两个蓝框里 S 中位数较高的判 darkblue，
+    另一个判 lightblue。只有一个蓝物体时仍走绝对 S 阈值。
 
     参数：
         blocks：已完成 _recolor_blue 的 Block 列表。
+        hsv：整帧 HSV 图，用于取 bbox 内 S 中位数。
     返回：
         重新分色后的列表；非蓝物体的顺序/内容不变。
     """
     blue = [block for block in blocks if block.color in ("darkblue", "lightblue")]
     if len(blue) < 2:
         return blocks
-    ranked = sorted(blue, key=lambda block: block.median_v if block.median_v is not None else -1.0,
-                    reverse=True)
+    def score(block: Block) -> float:
+        value = _blue_s_median(hsv, block)
+        return value if value is not None else -1.0
+
+    ranked = sorted(blue, key=score, reverse=True)
     recolored: list[Block] = []
     for index, block in enumerate(ranked):
-        color = "lightblue" if index == 0 else "darkblue"
+        color = "darkblue" if index == 0 else "lightblue"
         if color == block.color:
             recolored.append(block)
         else:
@@ -515,7 +547,7 @@ class BlockDetector:
 
         found = _dedupe_blocks(found)
         found = [_recolor_blue(hsv, block) for block in found]
-        found = _classify_blue_blocks(found)
+        found = _classify_blue_blocks(found, hsv)
         found.sort(key=lambda b: b.area, reverse=True)
         return found
 
