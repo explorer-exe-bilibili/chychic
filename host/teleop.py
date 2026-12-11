@@ -218,7 +218,7 @@ def _strict_rings(rings) -> list:
         - 正好 3 个环；
         - 编号集合正好是 {1, 2, 3}；
         - 每个环 score >= 0.55；
-        - 每个环 circles >= 3（真环径向一般能看到 4~8 道）。
+        - 三环里至少有一个 circles >= 3（融合后个别真环 circles 可能是 0）。
 
     白布/铲子这类画面偶尔会蹦出 1~2 个 number=0（页面上显示 #?）的假环，
     它们在严格模式下会被整组丢掉；宽松模式原样返回 0~3 个（含 #?）。
@@ -245,14 +245,19 @@ def _strict_rings(rings) -> list:
     if sorted(numbers) != [1, 2, 3]:
         return []
 
+    circles: list[int] = []
     for ring in items:
         try:
             score = float(_obj_get(ring, "score", 0.0))
-            circles = int(_obj_get(ring, "circles", 0))
+            circles.append(int(_obj_get(ring, "circles", 0)))
         except (TypeError, ValueError):
             return []
-        if score < 0.55 or circles < 3:
+        if score < 0.55:
             return []
+    # circles 是融合统计，真实 C 区 1/2 号环可能给 0；三环里至少一个
+    # 能看到 3 道以上径向纹路就够了。
+    if max(circles) < 3:
+        return []
     return items
 
 

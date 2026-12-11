@@ -102,7 +102,7 @@ def make_lane(left, right, width, confidence=0.8, rows=50,
 
 
 def test_strict_rings() -> None:
-    """严格圆环过滤：数量、编号、score、circles 四条规则都要生效。"""
+    """严格圆环过滤：数量、编号、score，以及三环里至少一个 circles 证据。"""
     print("\n[严格圆环]")
     good_dicts = [
         {"number": 1, "score": 0.90, "circles": 4},
@@ -126,8 +126,12 @@ def test_strict_rings() -> None:
     low_score = [make_ring(1, 0.9), make_ring(2, 0.9), make_ring(3, 0.40)]
     check("任一 score < 0.55 -> 丢弃", teleop._strict_rings(low_score) == [])
 
-    few_circles = [make_ring(1, 0.9, 4), make_ring(2, 0.9, 4), make_ring(3, 0.9, 2)]
-    check("任一 circles < 3 -> 丢弃", teleop._strict_rings(few_circles) == [])
+    few_circles = [make_ring(1, 0.9, 2), make_ring(2, 0.9, 2), make_ring(3, 0.9, 2)]
+    check("三环 circles 都 < 3 -> 丢弃", teleop._strict_rings(few_circles) == [])
+
+    # 实车 C 区：1/2 号融合后 circles=0，只有 3 号看到 6 道；不能整组丢掉
+    real_c = [make_ring(1, 0.82, 0), make_ring(2, 0.75, 0), make_ring(3, 0.72, 6)]
+    check("真实 C 区 circles 0/0/6 -> 保留", len(teleop._strict_rings(real_c)) == 3)
 
     bad_numbers = [make_ring(1), make_ring(2), make_ring(4)]
     check("编号不是 1/2/3 -> 丢弃", teleop._strict_rings(bad_numbers) == [])

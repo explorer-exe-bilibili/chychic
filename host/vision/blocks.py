@@ -313,17 +313,10 @@ def _blue_v_split() -> float:
 
     标定页改过范围时用标定后的上/下界中点，避免仍按旧的 130 分。
     """
-    try:
-        dark = COLOR_RANGES.get("darkblue")
-        light = COLOR_RANGES.get("lightblue")
-        dark_hi = float(dark[0][1][2])
-        light_lo = float(light[0][0][2])
-        # 默认/标定后两段可能重叠（浅蓝下限 100、深蓝上限 129），
-        # 仍然取两者中点 114.5；不要因为重叠退回旧的 129.5。
-        return (dark_hi + light_lo) * 0.5
-    except (IndexError, TypeError, ValueError):
-        pass
-    return 129.5
+    # 标定页会把 V 上限写成 255，深蓝范围会覆盖浅蓝，拿“深蓝上限+浅蓝下限”
+    # 算分界会得到 187，明显不对。分界固定 114.5：深蓝 V≈88 仍深，
+    # 浅蓝 V≈120~150 判浅；标定范围只决定掩膜，不参与分界。
+    return 114.5
 
 
 def _recolor_blue(hsv: np.ndarray, block: Block) -> Block:
