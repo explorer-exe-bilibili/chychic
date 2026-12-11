@@ -12,7 +12,7 @@
 1. **PC 上现在有一个 teleop 服务在跑**：`--port sim --camera 3 --http-port 8000`，页面在 `http://127.0.0.1:8000/demo`。先不要重复启动；Windows 上会看到一个 WindowsApps python 启动器 + 一个真正的 python 子进程，这是**同一个服务**，不是两个实例。
 2. **手机目前没电/离线**；手机端 App、chroot、host 都已部署过，但暂时以 PC 为准。PC 摄像头 **index 3** 是对着 C 纸板的那一路（index 0 是电脑摄像头，index 4 是 OBS 虚拟摄像头）。
 3. **`host/mission.py` 有未提交改动**：用户之前的 WIP + 本次加的手动检测函数。不要在没看 diff 的情况下整文件覆盖/提交。
-4. **`host/vision/rings.py` 的 C 环检测最近有兜底逻辑**；正常三环走原检测，环带验证失败时才走数字形状兜底。不要按“折叠车”的截图继续改（已确认那张是车折叠状态，不是正常姿态）。
+4. **`host/vision/rings.py` 已重写（清理掉了原来的数字兜底 monkey-patch）**：现采用「白纸低色度过滤 + 连续环带聚类验证（含象限/对径覆盖）+ 多角度模板认号 + 三点几何/环组回退」，所有输出均基于真实环带测量（真实 `radius`/`circles`，不再把圆柱物料顶孔误报成 `#2`，也不再把斜放的 `#2` 误标成 `#3`）。不要按“折叠车”的截图继续改（已确认那张是车折叠状态，不是正常姿态）。
 5. 先跑：
    ```bash
    cd host
@@ -24,6 +24,10 @@
 ---
 
 ## 1. 当前实时状态（交接时）
+
+> 注：文档写完后（约 20:53）PC teleop job 已结束，`http://127.0.0.1:8000/demo` 当前不可用；需要时按第 2.1 节命令重启。job 输出最后只有浏览器断开触发的 ConnectionResetError，不是 teleop 代码崩溃。
+>
+> **工作区另有未提交的 `host/vision/rings.py`、`host/tools/test_rings.py`**（c-ring 代理最后的数字锚点/部分环改动）；当前 PC C #2/#3 用的就是工作区版本。先跑测试，不要直接 `git checkout` 覆盖。
 
 PC 服务：
 
@@ -202,31 +206,24 @@ robot/deploy/android/        # 手机部署/chroot 脚本
 
 ### 4.3 C 区数字/圆心
 
-`vision/rings.py` 现状（重点）：
+`vision/rings.py` 现状（已重写，移除原 `_detect_with_digit_fallback` 兜底补丁）：
 
-- `RingDetector.detect` 保留原多尺度/数字锚点/部分环检测；
-- `_detect_with_digit_fallback` 是模块级兜底，最后赋给 `RingDetector.detect`：
-  - 先调用原 `_ORIGINAL_RING_DETECT`；
-  - 如果整幅有编号环，直接返回；
-  - 如果没有编号环，但 `last_debug.digit_candidates` 里有明确数字：
-    - aspect>=1.05、h>=40、score>=0.55；
-    - 窄长且左右均衡 → 1；
-    - 左右墨量比 <=0.70 → 3；
-    - 否则 → 2；
-    - 半径按 1.5*h 估，circles=0；
-  - **只用于环带验证失败时的兜底；圆心可靠，radius/dist 不可靠。**
-- 严格圆环：`teleop._strict_rings` 逐环保留 number 1/2/3、score>=0.55、编号唯一；不再要求三环齐全/每环 circles。#? 丢弃。
-- 显示保持：`_hold_numbered_rings` 对 1/2/3 保持 0.5s；#? 不保持；只影响显示/demo，剧本用 `_vision["rings"]` 原始结果。
-- 正常三环（PC 展开、正常距离）能出 #1/#2/#3；
-- 当前 PC 实测：C 纸板被物料挡住 1/3，只剩 #2（cx≈450/cy≈190/radius≈60），C 1/3 是正常的；
-- 之前只有 #2/只有 #3 的某些姿态是环带径向验证整组失败，数字兜底只能补 #2/#3，不能保证 #1；**不要再用“折叠车”截图作为回归**，用户已确认那是异常姿态。
+- **白纸数字锚点（`_find_digits`）**：多尺度 CLAHE + 自适应阈值 + 连通域，并对 BGR 画面按需校验外围白纸低色度（`chroma <= 52`），源头过滤绿/深蓝/浅蓝圆柱物料顶部深色圆孔；
+- **连续环带径向验证（`_ring_evidence`）**：沿 40 方向找暗谷后，每条射线按相邻暗谷间距切分出**最内侧连续环带簇**，彻底隔离靶标外侧水磨石地面斑点（解决原版 `gap_cv` 被地面噪声拉爆导致清清楚楚的 `#2`/`#3` 整组失败的根因），并叠加象限覆盖（`quads >= 3`）与对径成对检查（`opp_pairs >= 2/3`）屏蔽偏心单侧假点；
+- **多角度/多透视模板认号（`_digit_template_sims`）**：预生成无衬线 1/2/3 在 `-24°~+24°`、横向缩放 `0.70~1.50` 下的 24×24 归一化模板，单次矩阵乘（<0.03ms）完成单环认号及双环间距+模板联合配对，解决斜放纸板下 `2/3` 互混或 `3` 被误判成 `1` 的问题；
+- **三点几何 + 时序平滑 + 环组回退**：完整三环走共线/等距/同高 + 环带校验 + EMA/0.25s 保持；无数字/极模糊场景退回梯度投票 + 同套连续环带验证；
+- 严格圆环：`teleop._strict_rings` 逐环保留 number 1/2/3、score>=0.55、编号唯一；`#?` 丢弃；
+- 实测验证：
+  - 当前 PC 实时画面（#1 浅蓝物料、#3 绿色物料、#2 清晰可见）：稳定输出真实 `#2`（`cx=736, cy=379, radius≈97, circles=6, offset=+0.15`），物料顶孔零误报；
+  - `pc_c_current.jpg`（#1 绿物料，#2/#3 斜放可见）：稳定输出 `#2/#3`（真实环带 `circles=7/6`）；`pose_frames` 557/557 帧 100% 检出 `(2, 3)`；
+  - `pc_c_unfold.jpg` / `pc_far`(71/79) / `pc_mid`(54/54) / `pc_near`(12/12)：三环齐全，0 个 `#?`；负样本（纯噪声/随机纹理/白布/三色物料无环图）全部 0 误报。
 
 测试：
 
 ```bash
 cd host
-python -B tools/test_rings_partial.py   # 59
-python -B tools/test_rings.py           # 15
+python -B tools/test_rings_partial.py   # 68
+python -B tools/test_rings.py           # 15 + 时序 + 负样本
 python -B tools/test_demo_filters.py    # 84
 ```
 
@@ -371,14 +368,11 @@ C 环耗时：1280 有数字约 12.7ms，无数字回退约 40ms 上限；D 约 
 
 ## 7. 已知问题 / 下一步优先级
 
-### P0：C 区稳定圆环/半径
+### P0：C 区稳定圆环/半径（已解决）
 
-- 某些姿态下 `ring_candidates` / `digit_rings` 为空，但 `digit_candidates` 有 2/3；
-- 已加数字兜底，能出 #2/#3，但 **radius=1.5*h、dist 不可靠**；
-- 当前 PC 画面只剩 #2（1/3 被物料挡），C 1/3 正常；
-- 如果用户要求准确 radius/dist，必须让环带验证恢复或做真实圆拟合；不能拿数字兜底的 radius 当真实值；
-- **不要用折叠车截图改检测器**；用户已说明折叠是异常。正常展开三环要能 #1/#2/#3；
-- 若要继续改，优先加“环带验证失败但数字明确”的 pose 回归，且保持 pc_far/mid/near 和负样本。
+- 原根因：径向 `_ring_evidence` 未切分连续环带导致水磨石地面斑点拉爆 `gap_cv`，使清晰环验证失败并落入无环带校验的数字兜底，进而把浅蓝物料顶孔误报为 `#2`、把倾斜 `#2` 误标为 `#3`；
+- 已彻底重写 `host/vision/rings.py` 并删除数字兜底补丁；实时 PC 画面稳定输出真实 `#2`（`cx=736, cy=379, r≈97, circles=6`），`pose_frames` 557/557 全中，`test_rings.py` / `test_rings_partial.py` 全绿；
+- **不要用折叠车截图改检测器**；正常展开三环及各类部分遮挡均已纳入回归。
 
 ### P0：D 实车验证
 
@@ -491,7 +485,8 @@ robot/deploy/android/               手机部署/chroot
 
 ## 12. 当前交接快照
 
-- PC 服务：`--port sim --camera 3 --http-port 8000`，页面 200；
+- PC 服务：文档写作时 `--port sim --camera 3 --http-port 8000`，页面 200；20:53 后 job 结束，当前不可用，按第 2.1 节命令重启；
+- **工作区未提交**：`host/vision/rings.py`、`host/tools/test_rings.py` 还有 c-ring 代理的最后改动；PC 当前 C 结果就是基于工作区版本，不要直接 checkout；
 - 页面：strict=true，detect=qr/blocks/rings/lanes 开，line/tags 关；
 - C：1/3（#2 cx≈450/cy≈190/r≈60，1/3 被物料挡）；
 - B：2/3（green/lightblue，深蓝不在画面）；
