@@ -66,7 +66,11 @@ class TagDetector:
         self._dict = aruco.getPredefinedDictionary(code)
 
         # 车在动，tag 会糊、会斜：阈值窗口放宽一点，角点做亚像素精修
-        params = aruco.DetectorParameters()
+        # OpenCV 4.5 只有 DetectorParameters_create()；4.7+ 才有 DetectorParameters()。
+        if hasattr(aruco, "DetectorParameters"):
+            params = aruco.DetectorParameters()
+        else:
+            params = aruco.DetectorParameters_create()
         params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
         params.adaptiveThreshWinSizeMin = 5
         params.adaptiveThreshWinSizeMax = 23
