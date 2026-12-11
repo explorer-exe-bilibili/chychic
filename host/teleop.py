@@ -68,6 +68,12 @@ _strict_display = True
 #: 视觉线程的节奏拖垮；而且只在启动区需要，拿到一次就不再找了。
 QR_EVERY = 5
 
+#: vision 包不可用（笔记本没装 cv2）时的检测开关兜底，和
+#: vision.detect_config.DEFAULTS 保持一致（只开二维码）。
+#: 有视觉线程时永远以 detect_config.snapshot() 为准。
+_DETECT_DEFAULT = {"line": False, "tags": False, "qr": True,
+                   "blocks": False, "rings": False, "lanes": False}
+
 #: 视觉线程的最新结果。主循环只读，绝不在控制回路里做图像处理。
 _vision = {
     "line": None,
@@ -94,6 +100,9 @@ _vision = {
     #: 去畸变后缩放过的干净画面（BGR，短边约 360），标定页现采 HSV 用。
     #: 没有相机时保持 None。
     "raw_small": None,
+    #: 视觉线程这一帧用的检测开关快照（vision.detect_config.snapshot()）。
+    #: 页面据此区分「没开」和「开了但没检测到」。
+    "detect": dict(_DETECT_DEFAULT),
 }
 _vision_lock = threading.Lock()
 
@@ -113,6 +122,77 @@ def _vision_snapshot() -> dict:
         snap = dict(_vision)
     snap["age"] = time.monotonic() - snap.get("t", 0.0) if snap.get("t") else 1e9
     return snap
+
+
+# ---------------------------------------------------------------- 检测开关
+def _detect_module():
+    """拿到 vision.detect_config 模块；vision 包不可用（没装 cv2 的笔记本）返回 None。
+
+    返回：
+        module | None：检测开关模块；None 表示只能用 _DETECT_DEFAULT 兜底。
+    """
+    try:
+        from vision import detect_config
+
+        return detect_config
+    except Exception:  # noqa: BLE001 - 没有 cv2 也要能遥控/看页面
+        return None
+
+
+def _detect_snapshot() -> dict:
+    """读一次检测开关快照（给 /demo/data、/state、/demo/detect 用）。
+
+    返回：
+        dict[str, bool]：六个检测项；vision 包不可用时返回 _DETECT_DEFAULT。
+    """
+    mod = _detect_module()
+    if mod is None:
+        return dict(_DETECT_DEFAULT)
+    try:
+        return dict(mod.snapshot())
+    except Exception:  # noqa: BLE001 - 开关读失败不能拖垮页面
+        return dict(_DETECT_DEFAULT)
+
+
+def _parse_onoff(raw: str) -> bool | None:
+    """把网页传的开关值解析成 bool。
+
+    参数：
+        raw：查询串里的原始值，大小写不敏感。
+    返回：
+        True / False；认不出来（空串、乱写）返回 None，调用方应当忽略。
+    """
+    text = str(raw or "").strip().lower()
+    if text in ("1", "true", "on", "yes"):
+        return True
+    if text in ("0", "false", "off", "no"):
+        return False
+    return None
+
+
+def _apply_detect_query(query: str) -> dict:
+    """按 /demo/detect 的查询串改检测开关（只改传了的项）。
+
+    参数：
+        query：URL 里 ? 后面的部分（不含 ?），例如 "line=1&tags=0"。
+    返回：
+        dict[str, bool]：改完后的完整快照。
+    异常：
+        RuntimeError：vision 包不可用（没有 detect_config 可改）。
+    """
+    mod = _detect_module()
+    if mod is None:
+        raise RuntimeError("vision.detect_config 不可用")
+    changes: dict[str, bool] = {}
+    for key, values in parse_qs(query).items():
+        if key not in mod.FEATURES:
+            continue          # 不认识的参数直接忽略，手滑的 URL 不能弄坏页面
+        value = _parse_onoff((values or [""])[0])
+        if value is not None:
+            changes[key] = value
+    for key, value in changes.items():
+        mod.set_enabled(key, value)
+    return dict(mod.snapshot())
 
 
 # ---------------------------------------------------------------- 双边车道线
@@ -212,53 +292,43 @@ def _obj_get(obj, name: str, default=None):
 
 
 def _strict_rings(rings) -> list:
-    """严格模式的圆环过滤：只放行「3 个环、编号 1/2/3、证据够硬」的结果。
+    """严格模式的圆环过滤：**逐环**放行证据够硬的 1/2/3 号环。
 
-    规则（必须同时满足，否则返回空列表）：
-        - 正好 3 个环；
-        - 编号集合正好是 {1, 2, 3}；
-        - 每个环 score >= 0.55；
-        - 三环里至少有一个 circles >= 3（融合后个别真环 circles 可能是 0）。
+    C 区纸板在画面里时，2 号经常被物料挡住，1/3 号仍然可靠。以前要求
+    「正好 3 个环」，这种情况会整组丢掉、考核页直接空白，所以改成逐环：
 
-    白布/铲子这类画面偶尔会蹦出 1~2 个 number=0（页面上显示 #?）的假环，
-    它们在严格模式下会被整组丢掉；宽松模式原样返回 0~3 个（含 #?）。
+        - number 必须在 {1, 2, 3}（#?、非法编号丢）；
+        - score >= 0.55（数字/几何证据太弱的不算）；
+        - 同一个 number 只留第一个（重复编号丢）。
+
+    circles 不再当门槛：真实 C 区 1/2 号融合后可能是 0 道纹路，只有 3 号
+    看得到几道，按 circles 卡会把真环丢掉。
 
     参数：
-        rings：Ring 列表，或字段同名的 dict 列表。
+        rings：Ring 列表，或字段同名的 dict 列表；None 当空列表。
     返回：
-        list：严格合格时返回原列表（同一批对象），否则返回 []。
+        list：按输入顺序保留的合格环（同一批对象/字典），0~3 个。
     """
     items = list(rings or [])
-    if len(items) != 3:
-        return []
-
-    numbers = []
+    kept: list = []
+    seen: set[int] = set()
     for ring in items:
         # Ring 用 number；有的轻量 dict 版本可能写成 count，两种都兼容
         raw_number = _obj_get(ring, "number")
         if raw_number is None:
             raw_number = _obj_get(ring, "count", 0)
         try:
-            numbers.append(int(raw_number))
-        except (TypeError, ValueError):
-            return []
-    if sorted(numbers) != [1, 2, 3]:
-        return []
-
-    circles: list[int] = []
-    for ring in items:
-        try:
+            number = int(raw_number)
             score = float(_obj_get(ring, "score", 0.0))
-            circles.append(int(_obj_get(ring, "circles", 0)))
         except (TypeError, ValueError):
-            return []
-        if score < 0.55:
-            return []
-    # circles 是融合统计，真实 C 区 1/2 号环可能给 0；三环里至少一个
-    # 能看到 3 道以上径向纹路就够了。
-    if max(circles) < 3:
-        return []
-    return items
+            continue          # 坏掉的一个环不该拖累其它环
+        if number not in (1, 2, 3) or score < 0.55:
+            continue
+        if number in seen:
+            continue
+        seen.add(number)
+        kept.append(ring)
+    return kept
 
 
 def _strict_lanes(lane):
@@ -483,6 +553,7 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
     from vision.blocks import draw as draw_blocks
     from vision.rings import draw as draw_rings
     from vision.tags import draw as draw_tags
+    from vision import detect_config
     import cv2
 
     last_seq = -1
@@ -521,14 +592,19 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                 ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
                 if ok:
                     buf.tofile(str(save_dir / f"frame_{frame_no:06d}.jpg"))
-            det = line_det.detect(frame)
+            # 每帧只读一次检测开关快照：网页切开关，下一帧就生效。
+            cfg = detect_config.snapshot()
+            det = line_det.detect(frame) if cfg["line"] else None
             # 双边线：接口可能还没落地，_dual_detect 里延迟 import + 吞异常，
             # 拿不到就是 None，页面显示「双边线未就绪」，不影响其它检测。
-            lanes_all = _dual_detect(frame)
-            blocks = block_det.detect(frame)
-            rings_all = ring_det.detect(frame)
-            tags = tag_det.detect(frame) if tag_det is not None else []
-            if qr_reader is not None and not qr_text and frame_no % QR_EVERY == 0:
+            lanes_all = _dual_detect(frame) if cfg["lanes"] else None
+            blocks = block_det.detect(frame) if cfg["blocks"] else []
+            rings_all = ring_det.detect(frame) if cfg["rings"] else []
+            tags = (tag_det.detect(frame)
+                    if cfg["tags"] and tag_det is not None else [])
+            # QR 关掉就不扫；已拿到的码保留（启动区只读一次，页面显示上一次）。
+            if (cfg["qr"] and qr_reader is not None
+                    and not qr_text and frame_no % QR_EVERY == 0):
                 qr_text = qr_reader.read(frame) or ""
             # 严格过滤只做给「显示」：_vision['rings']/['lanes'] 保持原始结果，
             # MissionLink.snapshot() 和剧本拿到的永远是未过滤的数据。
@@ -563,6 +639,7 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                     rings_display=rings_display,
                     tags=tags,
                     qr=qr_text,
+                    detect=cfg,
                     seq=seq,
                     h=frame.shape[0],
                     w=frame.shape[1],
@@ -686,6 +763,8 @@ def _vision_payload() -> dict:
         except Exception:  # noqa: BLE001
             dist = None
     return {
+        # 检测开关：某一项结果是 None/空的时候，据此区分「没开」和「没检测到」
+        "detect": _detect_snapshot(),
         "line": None if snap["line"] is None else round(snap["line"], 3),
         "conf": round(snap["conf"], 2),
         "blocks": len(snap["blocks"]),
@@ -1150,6 +1229,8 @@ def _demo_empty(error: str = "") -> dict:
         "estop": bool(_state.get("estop")),
         # 严格开关即使后端异常也要让页面读得到，切换逻辑才不会卡住
         "strict": bool(_strict_display),
+        # 开关也要给，页面渲染卡片时要判断该项是不是「未启用」
+        "detect": _detect_snapshot(),
         "error": error,
         "vision": {
             "line": None, "conf": 0.0, "curve": 0.0, "rows": 0, "age": 1e9,
@@ -1289,6 +1370,8 @@ def _demo_payload(mcu: "MCU | None") -> dict:
         "lf_state": serial["lf_state"],
         "estop": bool(_state.get("estop")),
         "strict": bool(_strict_display),
+        # 六项检测开关：页面顶部的「检测开关」卡片据此初始化
+        "detect": _detect_snapshot(),
         "error": str(_state.get("error") or ""),
         "vision": {
             "line": None if snap.get("line") is None else round(float(snap["line"]), 3),
@@ -2507,6 +2590,19 @@ a.pill:hover{color:var(--text);border-color:#3b4753}
 .switch input{width:15px;height:15px;margin:0;accent-color:var(--accent);
   cursor:pointer}
 .switch.on{color:var(--text);border-color:#3b5a7a;background:#152433}
+/* 检测开关条：视频下面一条，六项 + 全开/全关；关掉的项页面显示「未启用」 */
+.detectbar{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:8px;
+  padding:7px 9px;background:var(--panel2);border:1px solid var(--line);
+  border-radius:10px}
+.detectbar .dt-title{font-size:12px;color:var(--muted);font-weight:650;
+  margin-right:2px}
+.detectbar .switch{padding:2px 8px;font-size:12px;gap:5px}
+.detectbar .switch input{width:13px;height:13px}
+.detectbar .dt-sp{flex:1}
+.dt-btn{font:inherit;font-size:12px;color:var(--text);background:var(--panel);
+  border:1px solid var(--line);border-radius:999px;padding:3px 10px;
+  cursor:pointer;white-space:nowrap}
+.dt-btn:hover{color:var(--text);border-color:#3b4753}
 .pill.ok{color:#b9f5cf;border-color:#2c5b3c;background:#15261c}
 .pill.bad{color:#ffc9c4;border-color:#5e2a26;background:#2a1716}
 main{display:grid;gap:10px;grid-template-columns:1fr;align-items:start}
@@ -2598,6 +2694,32 @@ td.miss{color:#6b7783}
     <div class="cambox">
       <img id="cam" src="/video" alt="camera">
       <canvas id="lane-canvas"></canvas>
+    </div>
+    <div class="detectbar" id="detect-bar">
+      <span class="dt-title">检测开关</span>
+      <label class="switch on" id="det-qr-wrap"
+             title="二维码只在启动区扫一次，拿到就不再扫">
+        <input type="checkbox" id="det-qr" checked>二维码 QR
+      </label>
+      <label class="switch" id="det-line-wrap"
+             title="视觉循迹线；A~C 区靠下位机红外，一般不用开">
+        <input type="checkbox" id="det-line">循迹 line
+      </label>
+      <label class="switch" id="det-tags-wrap" title="AprilTag 路标">
+        <input type="checkbox" id="det-tags">Tag
+      </label>
+      <label class="switch" id="det-blocks-wrap" title="B 区三色物料">
+        <input type="checkbox" id="det-blocks">B 物料
+      </label>
+      <label class="switch" id="det-rings-wrap" title="C 区圆环">
+        <input type="checkbox" id="det-rings">C 圆环
+      </label>
+      <label class="switch" id="det-lanes-wrap" title="D 区双边车道线">
+        <input type="checkbox" id="det-lanes">D 双边
+      </label>
+      <span class="dt-sp"></span>
+      <button type="button" class="dt-btn" id="det-all">全开</button>
+      <button type="button" class="dt-btn" id="det-none">全关</button>
     </div>
     <div class="statusbar">
       <span>模式 <b id="st-mode">—</b></span>
@@ -2782,6 +2904,61 @@ function setStrict(on) {
   if (strictWrap) strictWrap.classList.toggle("on", strictMode);
 }
 
+// 检测开关：初始状态从 /demo/data 的 detect 读，切换时先改后端再立刻 pollOnce。
+// 关掉的项视觉线程根本不跑，结果一定是空的，页面不能显示成「未检测」。
+var DET_FEATURES = ["line", "tags", "qr", "blocks", "rings", "lanes"];
+var detectCfg = {line: false, tags: false, qr: true,
+                 blocks: false, rings: false, lanes: false};
+
+function setDetect(cfg) {
+  DET_FEATURES.forEach(function (f) {
+    var on = !!(cfg && cfg[f]);
+    detectCfg[f] = on;
+    var el = $("det-" + f);
+    if (el) el.checked = on;
+    var wrap = $("det-" + f + "-wrap");
+    if (wrap) wrap.classList.toggle("on", on);
+  });
+}
+
+async function onDetectChange(feature) {
+  var el = $("det-" + feature);
+  var on = !!(el && el.checked);
+  detectCfg[feature] = on;
+  var wrap = $("det-" + feature + "-wrap");
+  if (wrap) wrap.classList.toggle("on", on);
+  try {
+    await fetch("/demo/detect?" + feature + "=" + (on ? "1" : "0"),
+                {cache: "no-store"});
+  } catch (e) {
+    if (window.console && console.error) console.error(e);
+  }
+  try {
+    await pollOnce();
+  } catch (e) {
+    if (window.console && console.error) console.error(e);
+  }
+}
+
+async function onDetectAll(on) {
+  var want = {};
+  DET_FEATURES.forEach(function (f) { want[f] = on; });
+  setDetect(want);                       // 先乐观更新，后端失败下一轮会纠正
+  var q = DET_FEATURES.map(function (f) {
+    return f + "=" + (on ? "1" : "0");
+  }).join("&");
+  try {
+    await fetch("/demo/detect?" + q, {cache: "no-store"});
+  } catch (e) {
+    if (window.console && console.error) console.error(e);
+  }
+  try {
+    await pollOnce();
+  } catch (e) {
+    if (window.console && console.error) console.error(e);
+  }
+}
+
 // ---- 视频上的车道线画布 ----
 // 共享视频上不画直线（主页面 / 也用这一路流），车道线在这里用检测内点描出来：
 // 后端给的是「原始画面像素坐标」，按 video 的 naturalWidth/Height 和
@@ -2851,6 +3028,11 @@ function drawLanes(lanes, ready) {
     var nh = camEl.naturalHeight || 0;
     var left = (lanes && Array.isArray(lanes.left_pts)) ? lanes.left_pts : [];
     var right = (lanes && Array.isArray(lanes.right_pts)) ? lanes.right_pts : [];
+    if (!detectCfg.lanes) {
+      // 检测项关着：画布上也写「未启用」，别让人误以为车道线丢了
+      drawLaneNote(ctx, "未启用", "rgba(138,151,163,0.95)");
+      return;
+    }
     if (!nw || !nh || (!left.length && !right.length)) {
       drawLaneNote(ctx, ready === false ? "双边线未就绪" : "未检测",
         ready === false ? "rgba(138,151,163,0.95)" : "rgba(255,92,82,0.95)");
@@ -2880,6 +3062,12 @@ function ringRow(n, r) {
     + '<td>' + fixed(r.cy, 0) + '</td>'
     + '<td>' + fixed(r.radius, 1) + '</td>'
     + '<td>' + dist + '</td></tr>';
+}
+
+// 检测项关着时 C 卡片的占位行：三行都写「未启用」，不写「缺失」
+function ringRowNA(n) {
+  return '<tr><td class="miss">#' + n + ' · 未启用</td><td class="miss">—</td>'
+    + '<td class="miss">—</td><td class="miss">—</td><td class="miss">—</td></tr>';
 }
 
 function render(d, ok, now) {
@@ -2921,12 +3109,13 @@ function render(d, ok, now) {
     + " · 升降 " + (lift ? ((lift.state_cn || "?") + " " + fixed(lift.pos, 1) + " mm") : "未上报"));
 
   // ---- ① 启动区二维码 ----
+  var qrOn = !!detectCfg.qr;
   var qrRaw = String(v.qr || "");
   var qrTask = (v.qr_task && typeof v.qr_task === "object") ? v.qr_task : null;
   var qrParsed = qrTask || parseQr(qrRaw);
   var qColors = (qrParsed && Array.isArray(qrParsed.colors)) ? qrParsed.colors : [];
   var qRings = (qrParsed && Array.isArray(qrParsed.rings)) ? qrParsed.rings : [];
-  var qrOk = !!(qrRaw && qColors.length === 3 && qRings.length === 3);
+  var qrOk = !!(qrOn && qrRaw && qColors.length === 3 && qRings.length === 3);
   var qrSec = 0;
   if (qrOk) {
     if (T.qr.key !== qrRaw) { T.qr.key = qrRaw; T.qr.sec = 0; }
@@ -2941,14 +3130,16 @@ function render(d, ok, now) {
     ? qColors.map(function (c) { return COLOR_CN[c] || c; }).join(" → ")
     : (qrRaw ? "无法解析" : "—"));
   setText("qr-rings", qRings.length ? qRings.join(" → ") : (qrRaw ? "无法解析" : "—"));
-  setText("qr-timer", Math.min(qrSec, QR_NEED).toFixed(1) + " / 5.0 s");
-  setBar("qr-bar", qrSec / QR_NEED, qrSec >= QR_NEED);
-  if (qrSec >= QR_NEED) setBadge("qr-badge", "✓ 已锁定", "ok");
+  setText("qr-timer", qrOn ? Math.min(qrSec, QR_NEED).toFixed(1) + " / 5.0 s" : "—");
+  setBar("qr-bar", qrOn ? qrSec / QR_NEED : 0, qrOn && qrSec >= QR_NEED);
+  if (!qrOn) setBadge("qr-badge", "未启用", "idle");
+  else if (qrSec >= QR_NEED) setBadge("qr-badge", "✓ 已锁定", "ok");
   else if (qrOk) setBadge("qr-badge", "识别中", "warn");
   else if (qrRaw) setBadge("qr-badge", "格式不对", "bad");
   else setBadge("qr-badge", "等待二维码", "idle");
 
   // ---- ② D 区双边车道线 ----
+  var laneOn = !!detectCfg.lanes;
   var lanes = (v.lanes && typeof v.lanes === "object") ? v.lanes : null;
   var laneReady = v.lanes_ready !== false;
   var lLeft = lanes ? lanes.left : null;
@@ -2959,8 +3150,8 @@ function render(d, ok, now) {
   var single = !!(lanes && !dual && (hasL || hasR));
   // 严格模式未通过过滤时整张卡片按「没有车道线」处理：数值清空、画布也不描，
   // 避免上一帧/异常字段残留成「单边」误导评委。
-  var laneShown = (strictMode && !dual) ? null : lanes;
-  T.lane.sec = dual ? T.lane.sec + dt : 0;
+  var laneShown = (!laneOn || (strictMode && !dual)) ? null : lanes;
+  T.lane.sec = (laneOn && dual) ? T.lane.sec + dt : 0;
   var laneSec = T.lane.sec;
   setText("lane-left", (laneShown && hasL) ? fixed(lLeft, 3) : "—");
   setText("lane-right", (laneShown && hasR) ? fixed(lRight, 3) : "—");
@@ -2969,9 +3160,10 @@ function render(d, ok, now) {
   setText("lane-conf", laneShown ? fixed(laneShown.confidence, 2) : "—");
   setText("lane-rows", (laneShown && laneShown.rows !== null
       && laneShown.rows !== undefined) ? String(laneShown.rows) : "—");
-  setText("lane-timer", Math.min(laneSec, HOLD_NEED).toFixed(1) + " / 1.0 s");
-  setBar("lane-bar", laneSec / HOLD_NEED, laneSec >= HOLD_NEED);
-  if (!laneReady) setBadge("lane-badge", "双边线未就绪", "idle");
+  setText("lane-timer", laneOn ? Math.min(laneSec, HOLD_NEED).toFixed(1) + " / 1.0 s" : "—");
+  setBar("lane-bar", laneOn ? laneSec / HOLD_NEED : 0, laneOn && laneSec >= HOLD_NEED);
+  if (!laneOn) setBadge("lane-badge", "未启用", "idle");
+  else if (!laneReady) setBadge("lane-badge", "双边线未就绪", "idle");
   else if (strictMode) {
     // 严格模式：后端只放行证据够硬的双边线，没放行就是「未检测」，
     // 不再显示容易让人误判的「单边」。宽松模式保留旧的三态显示。
@@ -2992,9 +3184,22 @@ function render(d, ok, now) {
   blocks.forEach(function (b) {
     if (b && byColor[b.color]) byColor[b.color].push(b);
   });
+  var blkOn = !!detectCfg.blocks;
   var nColor = 0;
   COLOR_ORDER.forEach(function (color) {
     var list = byColor[color];
+    if (!blkOn) {
+      // 检测项关着：显示「未启用」，别伪装成「没看到物料」
+      var offChip = document.querySelector('.chip[data-color="' + color + '"]');
+      if (offChip) {
+        offChip.classList.remove("on");
+        var offSt = offChip.querySelector(".cstate");
+        var offInfo = offChip.querySelector(".cnum");
+        if (offSt) offSt.textContent = "未启用";
+        if (offInfo) offInfo.textContent = "数量 — · offset —";
+      }
+      return;
+    }
     if (list.length) nColor += 1;
     var chip = document.querySelector('.chip[data-color="' + color + '"]');
     if (!chip) return;
@@ -3015,19 +3220,21 @@ function render(d, ok, now) {
     }
   });
   var allThree = nColor === 3;
-  T.blocks.sec = allThree ? T.blocks.sec + dt : 0;
+  T.blocks.sec = (blkOn && allThree) ? T.blocks.sec + dt : 0;
   var blkSec = T.blocks.sec;
-  setText("blk-timer", Math.min(blkSec, HOLD_NEED).toFixed(1) + " / 1.0 s");
-  setBar("blk-bar", blkSec / HOLD_NEED, blkSec >= HOLD_NEED);
-  if (allThree && blkSec >= HOLD_NEED) setBadge("blk-badge", "✓ 三色齐全", "ok");
+  setText("blk-timer", blkOn ? Math.min(blkSec, HOLD_NEED).toFixed(1) + " / 1.0 s" : "—");
+  setBar("blk-bar", blkOn ? blkSec / HOLD_NEED : 0, blkOn && blkSec >= HOLD_NEED);
+  if (!blkOn) setBadge("blk-badge", "未启用", "idle");
+  else if (allThree && blkSec >= HOLD_NEED) setBadge("blk-badge", "✓ 三色齐全", "ok");
   else if (allThree) setBadge("blk-badge", "三色齐全 " + blkSec.toFixed(1) + "s", "warn");
   else setBadge("blk-badge", nColor + " / 3 种", "idle");
 
   // ---- ④ C 区数字与圆心 ----
   var rings = Array.isArray(v.rings) ? v.rings : [];
+  var ringOn = !!detectCfg.rings;
   var found = {};
   var extras = [];
-  rings.forEach(function (r) {
+  if (ringOn) rings.forEach(function (r) {
     if (!r) return;
     var n = num(r.number, 0) | 0;
     if (n >= 1 && n <= 3) { if (!found[n]) found[n] = r; }
@@ -3037,6 +3244,11 @@ function render(d, ok, now) {
   var rows = [];
   var haveAll = true;
   [1, 2, 3].forEach(function (n) {
+    if (!ringOn) {
+      rows.push(ringRowNA(n));
+      haveAll = false;
+      return;
+    }
     if (found[n]) nSeen += 1; else haveAll = false;
     rows.push(ringRow(n, found[n]));
   });
@@ -3046,11 +3258,12 @@ function render(d, ok, now) {
   }
   var tbody = $("ring-rows");
   if (tbody) tbody.innerHTML = rows.join("");
-  T.rings.sec = haveAll ? T.rings.sec + dt : 0;
+  T.rings.sec = (ringOn && haveAll) ? T.rings.sec + dt : 0;
   var ringSec = T.rings.sec;
-  setText("ring-timer", Math.min(ringSec, HOLD_NEED).toFixed(1) + " / 1.0 s");
-  setBar("ring-bar", ringSec / HOLD_NEED, ringSec >= HOLD_NEED);
-  if (haveAll && ringSec >= HOLD_NEED) setBadge("ring-badge", "✓ 1/2/3 齐全", "ok");
+  setText("ring-timer", ringOn ? Math.min(ringSec, HOLD_NEED).toFixed(1) + " / 1.0 s" : "—");
+  setBar("ring-bar", ringOn ? ringSec / HOLD_NEED : 0, ringOn && ringSec >= HOLD_NEED);
+  if (!ringOn) setBadge("ring-badge", "未启用", "idle");
+  else if (haveAll && ringSec >= HOLD_NEED) setBadge("ring-badge", "✓ 1/2/3 齐全", "ok");
   else if (haveAll) setBadge("ring-badge", "齐全 " + ringSec.toFixed(1) + "s", "warn");
   else setBadge("ring-badge", nSeen + " / 3", "idle");
 
@@ -3108,6 +3321,10 @@ async function pollOnce() {
   if (good && data && typeof data.strict === "boolean") {
     setStrict(data.strict);
   }
+  // 检测开关同理：后端是权威值，别人切过 / 页面刷新后都能对齐
+  if (good && data && data.detect && typeof data.detect === "object") {
+    setDetect(data.detect);
+  }
   try {
     render(data, good, performance.now());
   } catch (e) {
@@ -3152,6 +3369,17 @@ strictEl = $("strict");
 strictWrap = $("strict-wrap");
 if (strictEl) strictEl.addEventListener("change", onStrictChange);
 setStrict(true);
+
+DET_FEATURES.forEach(function (f) {
+  var el = $("det-" + f);
+  if (el) el.addEventListener("change", function () { onDetectChange(f); });
+});
+(function () {
+  var all = $("det-all");
+  var none = $("det-none");
+  if (all) all.addEventListener("click", function () { onDetectAll(true); });
+  if (none) none.addEventListener("click", function () { onDetectAll(false); });
+})();
 
 render(null, true, performance.now());
 poll();
@@ -3208,6 +3436,18 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(_demo_empty(f"{type(exc).__name__}: {exc}"),
                                   ensure_ascii=False)
             self._send(200, body.encode("utf-8"), "application/json; charset=utf-8")
+        elif self.path.split("?")[0] == "/demo/detect":
+            # 检测项开关：?line=1&tags=0...（只传变化的那几项也行）。
+            # 值认不出来/参数不认识的直接忽略；任何异常都回 JSON，绝不 500。
+            try:
+                detect = _apply_detect_query(urlparse(self.path).query)
+                body = {"ok": True, "detect": detect}
+            except Exception as exc:  # noqa: BLE001 - 回 JSON，别让页面白屏
+                body = {"ok": False, "detect": _detect_snapshot(),
+                        "error": f"{type(exc).__name__}: {exc}"}
+            self._send(200,
+                       json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8")
         elif self.path.split("?")[0] == "/demo/strict":
             # 考核页「严格检测」开关。GET 而不用 POST：手机上直接改 URL 也能切。
             # on 缺省/不认识时只回当前状态，不改任何东西。

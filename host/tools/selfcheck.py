@@ -111,6 +111,15 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         warn("vision 包不可用", repr(exc))
 
+    # 检测开关模块：视觉线程按它决定每帧跑哪几项（默认只开 qr）
+    try:
+        from vision import detect_config
+
+        on = [name for name, value in detect_config.snapshot().items() if value]
+        ok(f"detect_config 默认开 {'/'.join(on) or '无'}")
+    except Exception as exc:  # noqa: BLE001
+        warn("detect_config 不可用（视觉检测开关失效）", repr(exc))
+
     # ---- 汇总 ----
     print()
     if FAILED:

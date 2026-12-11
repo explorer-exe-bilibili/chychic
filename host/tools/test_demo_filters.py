@@ -4,7 +4,8 @@
 覆盖两块改动：
 
   1. teleop._strict_rings / _strict_lanes
-     - 完整 3 环（1/2/3、score/circles 合格）保留，2 个 #? 或低分丢弃；
+     - 逐环放行：1/2/3 且 score>=0.55、编号不重复就保留；
+       #?、非法编号、重复编号、低分丢弃；缺一个环不影响另外两个显示；
      - 图二那种误报双边线（width=0.751）必须返回 None；
      - 合理双边线（width=0.4、conf=0.8、rows=50、各 50 点）保留；
      - dict 和 dataclass（Ring / DualLane）两种载体都要支持。
@@ -102,8 +103,9 @@ def make_lane(left, right, width, confidence=0.8, rows=50,
 
 
 def test_strict_rings() -> None:
-    """严格圆环过滤：数量、编号、score，以及三环里至少一个 circles 证据。"""
-    print("\n[严格圆环]")
+    """严格圆环过滤：逐环放行 1/2/3，缺一个不影响其它圆环显示。"""
+    print()
+    print("[严格圆环]")
     good_dicts = [
         {"number": 1, "score": 0.90, "circles": 4},
         {"number": 2, "score": 0.80, "circles": 6},
@@ -115,29 +117,49 @@ def test_strict_rings() -> None:
     good_rings = [make_ring(1, 0.9, 4), make_ring(2, 0.8, 6), make_ring(3, 0.7, 5)]
     check("Ring 对象同样支持", len(teleop._strict_rings(good_rings)) == 3)
 
+    # 实车 C 区纸板：2 号被物料挡住，只剩 1/3 号也必须显示（不能整组丢）
+    partial = [make_ring(1, 0.82, 0), make_ring(3, 0.72, 0)]
+    kept = teleop._strict_rings(partial)
+    check("#1/#3 可见、#2 缺失 -> 保留 2 个",
+          len(kept) == 2 and [r.number for r in kept] == [1, 3],
+          str([(r.number, r.score) for r in kept]))
+
     # 有的轻量 dict 把编号写成 count，接口也要兼容（任务里的 count/number）
     count_dicts = [{"count": n, "score": 0.8, "circles": 5} for n in (1, 2, 3)]
     check("count 字段兼容", len(teleop._strict_rings(count_dicts)) == 3)
 
     # 白布上真实出现过：两个 number=0、score 很高、circles=4 的假环
     two_unknown = [make_ring(0, 1.0, 4), make_ring(0, 0.97, 5)]
-    check("2 个 #? -> 丢弃", teleop._strict_rings(two_unknown) == [])
+    check("2 个 #? -> 全丢", teleop._strict_rings(two_unknown) == [])
+
+    # 真 #? 混在真环里：只丢 #?，不能把真环一起丢掉
+    mixed_unknown = [make_ring(0, 0.99, 5), make_ring(1, 0.8, 3),
+                     make_ring(3, 0.7, 0)]
+    kept = teleop._strict_rings(mixed_unknown)
+    check("#? 混在真环里只丢 #?", len(kept) == 2
+          and [r.number for r in kept] == [1, 3])
 
     low_score = [make_ring(1, 0.9), make_ring(2, 0.9), make_ring(3, 0.40)]
-    check("任一 score < 0.55 -> 丢弃", teleop._strict_rings(low_score) == [])
+    check("score<0.55 的 #3 单独丢、1/2 保留",
+          [r.number for r in teleop._strict_rings(low_score)] == [1, 2])
 
     few_circles = [make_ring(1, 0.9, 2), make_ring(2, 0.9, 2), make_ring(3, 0.9, 2)]
-    check("三环 circles 都 < 3 -> 丢弃", teleop._strict_rings(few_circles) == [])
+    check("circles 不再当门槛 -> 3 个都保留",
+          len(teleop._strict_rings(few_circles)) == 3)
 
     # 实车 C 区：1/2 号融合后 circles=0，只有 3 号看到 6 道；不能整组丢掉
     real_c = [make_ring(1, 0.82, 0), make_ring(2, 0.75, 0), make_ring(3, 0.72, 6)]
     check("真实 C 区 circles 0/0/6 -> 保留", len(teleop._strict_rings(real_c)) == 3)
 
     bad_numbers = [make_ring(1), make_ring(2), make_ring(4)]
-    check("编号不是 1/2/3 -> 丢弃", teleop._strict_rings(bad_numbers) == [])
+    kept = teleop._strict_rings(bad_numbers)
+    check("编号 4 丢、1/2 保留",
+          [r.number for r in kept] == [1, 2], str([r.number for r in kept]))
 
     dup_numbers = [make_ring(1), make_ring(1), make_ring(3)]
-    check("编号重复缺 2 -> 丢弃", teleop._strict_rings(dup_numbers) == [])
+    kept = teleop._strict_rings(dup_numbers)
+    check("重复编号只留第一个", len(kept) == 2
+          and [r.number for r in kept] == [1, 3])
 
     check("空列表/None 安全", teleop._strict_rings([]) == []
           and teleop._strict_rings(None) == [])
@@ -363,7 +385,8 @@ def test_video_frames() -> None:
                   teleop._strict_lanes(lane) is None,
                   f"raw={lane}")
             check(f"第 {index} 帧严格模式无 #?",
-                  teleop._strict_rings(rings) == [],
+                  all(int(r.number) in (1, 2, 3) and float(r.score) >= 0.55
+                      for r in teleop._strict_rings(rings)),
                   str([(r.number, round(r.score, 2), r.circles) for r in rings]))
     finally:
         cap.release()
