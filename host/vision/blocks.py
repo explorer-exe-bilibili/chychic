@@ -207,6 +207,7 @@ class Block:
     height: int
     area: int  # 轮廓面积
     fill: float  # area / 外接框面积，越接近 1 越像实心色块
+    median_v: float | None = None  # 蓝色物体轮廓内蓝色像素的 V 中位数（分深浅用）
 
     def offset(self, frame_width: int) -> float:
         """相对画面中线的横向偏移，-1 最左、0 正中、+1 最右。"""
@@ -332,14 +333,17 @@ def _recolor_blue(hsv: np.ndarray, block: Block) -> Block:
     """
     if block.color not in ("darkblue", "lightblue"):
         return block
-    median_v = _blue_v_median(hsv, block)
+    median_v = block.median_v
+    if median_v is None:
+        median_v = _blue_v_median(hsv, block)
     if median_v is None:
         return block
     color = "lightblue" if median_v >= _blue_v_split() else "darkblue"
     if color == block.color:
         return block
     return Block(color=color, cx=block.cx, cy=block.cy, width=block.width,
-                 height=block.height, area=block.area, fill=block.fill)
+                 height=block.height, area=block.area, fill=block.fill,
+                 median_v=block.median_v)
 
 
 class BlockDetector:
@@ -437,6 +441,19 @@ class BlockDetector:
                     continue
                 if max(bw, bh) / float(min(bw, bh)) > self.max_aspect:
                     continue
+                median_v = None
+                if color in ("darkblue", "lightblue"):
+                    # 用轮廓内部、不是 bbox：bbox 会把阴影/背景算进去，
+                    # 浅蓝物体常常因此被误判成深蓝。
+                    interior = np.zeros(mask.shape, np.uint8)
+                    cv2.drawContours(interior, [contour], -1, 255, -1)
+                    pixels = hsv[interior > 0]
+                    if pixels.size:
+                        ok_px = (pixels[:, 0] >= 80) & (pixels[:, 0] <= 130) & \
+                                (pixels[:, 1] >= 60) & (pixels[:, 2] >= 20)
+                        vals = pixels[ok_px, 2]
+                        if vals.size:
+                            median_v = float(np.median(vals))
                 found.append(
                     Block(
                         color=color,
@@ -446,6 +463,7 @@ class BlockDetector:
                         height=bh,
                         area=int(area),
                         fill=fill,
+                        median_v=median_v,
                     )
                 )
 
