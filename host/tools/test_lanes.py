@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
-"""双边车道线检测（vision.line.detect_dual_lanes）的无硬件测试。
+"""双边车道边界检测（vision.line.detect_dual_lanes）的无硬件测试。
 
 用合成图验证 D 区中期考核要的几件事：
 
-  1. 白底 + 两条透视斜线：左右都要检出来，center 居中、width 合理，
-     左右点都是原始帧坐标、≥10 个、按 y 有序（供 /demo 的 canvas 画折线）；
+  1. 白底 + 两条透视斜线：左右边界都要检出来，center 居中、width 合理，
+     左右点都是原始帧坐标、≥20 个、按 y 有序（供 /demo 的 canvas 画折线）；
   2. 只画一条线：只给一侧，center/width 为 None，该侧沿线的点照常保留；
-  3. 车道整体偏在画面一侧：按"离哪条拟合线近"重新分组，仍要分出左右；
+  3. 车道整体偏在画面一侧：靠连续跟踪保持左右身份，仍要分出左右；
   4. 正中一根很宽的线：不能把它同时当成左右两条（间距太小只算单边）；
-  5. 纯白、纯黑、纯噪声：不崩、不出 NaN，返回 None 或单边都算通过；
-  6. 其它分辨率 / 非法输入：640x480、320x240、None、ROI 倒置都不崩；
-  7. 绘制函数：返回副本、不改原图、左绿右青、写了 L / R；
-  8. 顺带回归一下 LineDetector，确认原有单线检测没被改坏；
-  9. 1280x720 计时，目标 < 20 ms。
+  5. 合成 S 形双黑带：左右都要跟住，参考行取的是黑色带内侧沿，
+     中心随弯曲变化，每侧 ≥20 个曲线点；
+  6. 合成连续 S（先左后右）：整条车道跨过画面中线时仍不换边、不丢一侧；
+  7. 画面中间叠加白色竖线：不能把旧网页的白色中心线当成车道边界；
+  8. 纯白、纯黑、纯噪声：不崩、不出 NaN，返回 None 或单边都算通过；
+  9. 其它分辨率 / 非法输入：640x480、320x240、None、ROI 倒置都不崩；
+ 10. 绘制函数：返回副本、不改原图、左绿右青、写了 L / R；
+ 11. 顺带回归一下 LineDetector，确认原有单线检测没被改坏；
+ 12. 用户 D 区截图：裁剪摄像头画面做一次真实回归，必须左右都出、
+     width 在 0.15~0.70、每侧 ≥20 点，并且 teleop._strict_lanes 通过；
+     检测器用自适应参考行（0.90H 向上找最靠底部且间距合规的行），不再
+     固定 0.92H，也不把边界外推到画面外；
+ 13. 1280x720 计时，直线和 S 弯都要求最快一次 < 20 ms。
 
     python3 tools/test_lanes.py
 
@@ -28,7 +36,8 @@ from pathlib import Path
 import numpy as np
 
 # tools/ 下的脚本要能 import 到上一层的模块（vision 包在 host/ 下）
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+HOST = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HOST))
 
 from vision.line import (  # noqa: E402
     DualLane,
@@ -53,10 +62,10 @@ def make_scene(
     offset: float = 0.0,
     seed: int = 1,
 ) -> np.ndarray:
-    """画一张"车载相机看车道线"的合成图。
+    """画一张"车载相机看车道线"的合成图（直线、透视张开）。
 
     透视模型：两条线从消失点 (w/2, 0.25h) 向下张开，参考行 0.92h 处
-    各离开画面中心约 0.20w，即归一化 x ≈ ±0.40、width ≈ 0.40。
+    各离开画面中心约 0.20w，即带中心归一化 x ≈ ±0.40、width ≈ 0.40。
     线宽随距离变粗（近处约 25 像素，远处 2~3 像素），和真实透视一致。
 
     参数：
@@ -96,6 +105,100 @@ def make_scene(
         cx = w // 2
         img[int(0.30 * h):, max(0, cx - half_w):min(w, cx + half_w)] = DARK
     return img
+
+
+def make_s_curve_scene(
+    w: int = W,
+    h: int = H,
+    mode: str = "s",
+    amp: float = 0.13,
+    offset: float = 0.0,
+    seed: int = 1,
+    white_line: bool = False,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """画一张左右两条黑色带一起弯曲的合成图，并给出参考行真值。
+
+    透视设计基准与 make_scene 一致：0.92h 处左右带中心各离车道中心
+    0.20w，带本身也随距离变粗；真值则给在检测器的 0.90h 起点，此时
+    half_lane 按同一透视比例缩放。不同 mode 控制整条车道怎么弯：
+
+        "s"  三次 S 形：从 ROI 顶部到画面底部横向单调地由左往右弯，
+             0.90h 处中心偏右（幅度由 amp 决定）；
+        "ss" 连续 S：一个完整正弦周期，先左后右，0.90h 处中心偏左。
+
+    参数：
+        w, h：图像宽高（像素）。
+        mode：弯曲形状，"s"（单 S）或 "ss"（连续 S）。
+        amp：车道中心的横向摆幅，单位是画面宽度。
+        offset：整条车道额外的横向偏移，单位是画面宽度。
+        seed：随机种子，控制地面亮度噪声。
+        white_line：是否在画面正中间叠加一条 2 像素宽的白色竖线，
+                    模拟旧网页 canvas 的中心线。
+    返回：
+        (图, 真值字典)。真值字典的键（单位都是原始像素，y 为行号）：
+        y_ref、left_center、right_center、left_inner、right_inner、
+        width、center；其中 inner 是靠近车道内侧的带沿。真值给在
+        y_ref=0.90h，和检测器的自适应参考行起点一致。
+    """
+    rng = np.random.default_rng(seed)
+    img = np.full((h, w, 3), FLOOR, np.uint8)
+    noise = rng.normal(0.0, 3.0, (h, w, 1)).astype(np.int16)
+    img = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+
+    vp_y = 0.25 * h
+    ref_span = (0.92 - 0.25) * h
+
+    def shift_at(row: float) -> float:
+        """返回某一行的车道中心横向偏移（像素）。
+
+        参数：
+            row：行号（可以不是整数）。
+        返回：
+            相对画面中心线的横向偏移（像素，正 = 向右）。
+        """
+        u = (row - 0.45 * h) / (0.53 * h)
+        u = min(max(u, 0.0), 1.0)
+        if mode == "s":
+            return amp * w * ((2.0 * u - 1.0) ** 3)
+        if mode == "ss":
+            return amp * w * float(np.sin(2.0 * np.pi * u))
+        raise ValueError(f"未知的 mode：{mode!r}")
+
+    for y in range(int(0.28 * h), h):
+        cx = 0.5 * w + offset * w + shift_at(y)
+        half_lane = 0.20 * w * max(0.0, (y - vp_y) / ref_span)
+        band_half = max(1.0, 0.030 * (y - vp_y) * (w / 1280.0))
+        for sign in (-1.0, 1.0):
+            x = cx + sign * half_lane
+            x0 = int(max(0, min(w - 1, round(x - band_half))))
+            x1 = int(max(x0, min(w - 1, round(x + band_half))))
+            img[y, x0:x1 + 1] = DARK
+
+    if white_line:
+        # 旧网页叠加的白色中心竖线：只盖住画面中间 2 像素
+        cx_line = w // 2
+        img[:, max(0, cx_line - 1):min(w, cx_line + 1)] = 255
+
+    # 检测器约定在 0.90H 起步、向上自适应选参考行；合成图在 0.90H 处
+    # 左右都有完整黑带、间距也合格，因此真值给在 0.90H。
+    y_ref = 0.90 * h
+    cx_ref = 0.5 * w + offset * w + shift_at(y_ref)
+    half_lane = 0.20 * w * max(0.0, (y_ref - vp_y) / ref_span)
+    band_half = max(1.0, 0.030 * (y_ref - vp_y) * (w / 1280.0))
+    left_center = cx_ref - half_lane
+    right_center = cx_ref + half_lane
+    left_inner = left_center + band_half
+    right_inner = right_center - band_half
+    truth = {
+        "y_ref": float(y_ref),
+        "left_center": float(left_center),
+        "right_center": float(right_center),
+        "left_inner": float(left_inner),
+        "right_inner": float(right_inner),
+        "width": float((right_inner - left_inner) / w),
+        "center": float(((left_inner + right_inner) * 0.5 - 0.5 * w) / (0.5 * w)),
+    }
+    return img, truth
 
 
 def to_gray(frame: np.ndarray) -> np.ndarray:
@@ -192,7 +295,7 @@ def section_ok(
 ) -> tuple[bool, str]:
     """检查一侧的点能不能直接当折线画。
 
-    要求：至少 10 个点；都是原始帧像素坐标（不是 ROI 内坐标）；按 y 从小到大
+    要求：至少 20 个点；都是原始帧像素坐标（不是 ROI 内坐标）；按 y 从小到大
     排列；覆盖 ROI 的上下两段，远近不同的行都有点。
 
     参数：
@@ -202,8 +305,8 @@ def section_ok(
     返回：
         (是否合格, 说明文字)。
     """
-    if len(pts) < 10:
-        return False, f"n={len(pts)} < 10"
+    if len(pts) < 20:
+        return False, f"n={len(pts)} < 20"
     y0 = round(h * roi_top)
     y1 = round(h * roi_bottom)
     ys = [y for _, y in pts]
@@ -220,6 +323,53 @@ def section_ok(
         f"画面内={in_frame} 有序={ordered}"
     )
     return ok, detail
+
+
+def side_x_at(pts: tuple[tuple[float, float], ...], y: float) -> float | None:
+    """在某一侧曲线点上按 y 线性插值，求该行的 x。
+
+    参数：
+        pts：left_pts 或 right_pts，按 y 升序。
+        y：目标行号。
+    返回：
+        插值横坐标；y 超出点集覆盖范围时返回 None。
+    """
+    if len(pts) < 2:
+        return None
+    ys = np.asarray([p[1] for p in pts], dtype=np.float64)
+    xs = np.asarray([p[0] for p in pts], dtype=np.float64)
+    if y < float(ys.min()) or y > float(ys.max()):
+        return None
+    return float(np.interp(y, ys, xs))
+
+
+def lane_mid_at(lane: DualLane, y: float, w: int) -> float | None:
+    """求某一行的左右边界中点，归一化到 [-1, 1]。
+
+    参数：
+        lane：双边检测结果。
+        y：目标行号。
+        w：画面宽度。
+    返回：
+        中点归一化 x；该行任一边界不可用时返回 None。
+    """
+    left_x = side_x_at(lane.left_pts, y)
+    right_x = side_x_at(lane.right_pts, y)
+    if left_x is None or right_x is None:
+        return None
+    return float(((left_x + right_x) * 0.5 - 0.5 * w) / (0.5 * w))
+
+
+def norm_x(x: float, w: int) -> float:
+    """把画面像素横坐标归一化到 [-1, 1]（0 = 画面中心）。
+
+    参数：
+        x：原始帧像素横坐标。
+        w：画面宽度。
+    返回：
+        归一化横坐标。
+    """
+    return float((x - 0.5 * w) / (0.5 * w))
 
 
 def main() -> int:
@@ -268,7 +418,7 @@ def main() -> int:
         left_ok, left_detail = section_ok(lane.left_pts, W, H)
         right_ok, right_detail = section_ok(lane.right_pts, W, H)
         check(
-            "双边：左右点可直接画折线（原始帧坐标、≥10 点、远近都有）",
+            "双边：左右点可直接画折线（原始帧坐标、≥20 点、远近都有）",
             left_ok and right_ok,
             f"left[{left_detail}] right[{right_detail}]",
         )
@@ -295,7 +445,7 @@ def main() -> int:
     left_pts_ok, left_pts_detail = (
         section_ok(only_left.left_pts, W, H) if only_left is not None else (False, "lane=None")
     )
-    check("单边(左)：保留该侧沿线的点（≥10，原始帧坐标）", left_pts_ok, left_pts_detail)
+    check("单边(左)：保留该侧沿线的点（≥20，原始帧坐标）", left_pts_ok, left_pts_detail)
 
     only_right = detect_dual_lanes(make_scene(left=False, right=True))
     check(
@@ -317,7 +467,7 @@ def main() -> int:
     right_pts_ok, right_pts_detail = (
         section_ok(only_right.right_pts, W, H) if only_right is not None else (False, "lane=None")
     )
-    check("单边(右)：保留该侧沿线的点（≥10，原始帧坐标）", right_pts_ok, right_pts_detail)
+    check("单边(右)：保留该侧沿线的点（≥20，原始帧坐标）", right_pts_ok, right_pts_detail)
 
     # ---- 3. 车道偏在画面一侧：仍要能分出左右 --------------------------
     off = detect_dual_lanes(make_scene(offset=0.10))
@@ -345,13 +495,155 @@ def main() -> int:
     for item in (lane, only_left, only_right, off, wide):
         if item is None:
             continue
-        if item.left is not None and len(item.left_pts) < 10:
+        if item.left is not None and len(item.left_pts) < 20:
             points_invariant = False
-        if item.right is not None and len(item.right_pts) < 10:
+        if item.right is not None and len(item.right_pts) < 20:
             points_invariant = False
-    check("通用：凡给出的一侧都带 ≥10 个沿线点", points_invariant)
+    check("通用：凡给出的一侧都带 ≥20 个沿线点", points_invariant)
 
-    # ---- 5. 空白 / 纯噪声：不崩，None 或单边都算过 ---------------------
+    # ---- 5. 合成 S 形弯：左右同向弯曲的黑色带 -------------------------
+    s_scene, s_truth = make_s_curve_scene(mode="s")
+    s_before = s_scene.copy()
+    s_lane = detect_dual_lanes(s_scene)
+    s_dual = s_lane is not None and s_lane.left is not None and s_lane.right is not None
+    check("S 弯：左右两条边界都跟踪到", s_dual, describe(s_lane))
+    check("S 弯：输入画面没被修改", np.array_equal(s_before, s_scene))
+    if s_dual:
+        check(
+            "S 弯：每侧至少 20 个曲线点",
+            len(s_lane.left_pts) >= 20 and len(s_lane.right_pts) >= 20,
+            f"left_pts={len(s_lane.left_pts)} right_pts={len(s_lane.right_pts)}",
+        )
+        check(
+            "S 弯：参考行宽度 0.15~0.70",
+            s_lane.width is not None and 0.15 <= s_lane.width <= 0.70,
+            f"width={s_lane.width:.3f} 真值={s_truth['width']:.3f}",
+        )
+        check(
+            "S 弯：取的是黑色带内侧沿（比带中心更靠近车道中心）",
+            s_lane.left > norm_x(s_truth["left_center"], W)
+            and s_lane.right < norm_x(s_truth["right_center"], W),
+            f"L={s_lane.left:+.3f}/{norm_x(s_truth['left_center'], W):+.3f} "
+            f"R={s_lane.right:+.3f}/{norm_x(s_truth['right_center'], W):+.3f}",
+        )
+        check(
+            "S 弯：参考行 x 与真实内侧沿误差 <= 0.04",
+            abs(s_lane.left - norm_x(s_truth["left_inner"], W)) <= 0.04
+            and abs(s_lane.right - norm_x(s_truth["right_inner"], W)) <= 0.04,
+            f"L={s_lane.left:+.3f}/{norm_x(s_truth['left_inner'], W):+.3f} "
+            f"R={s_lane.right:+.3f}/{norm_x(s_truth['right_inner'], W):+.3f}",
+        )
+        mid_mid = lane_mid_at(s_lane, 0.65 * H, W)
+        check(
+            "S 弯：中心随弯曲变化（0.65H 与参考行差 >= 0.05）",
+            mid_mid is not None
+            and s_lane.center is not None
+            and abs(mid_mid - s_lane.center) >= 0.05,
+            f"0.65H={mid_mid:+.3f} 参考行={s_lane.center:+.3f}",
+        )
+        s_left_ok, s_left_detail = section_ok(s_lane.left_pts, W, H)
+        s_right_ok, s_right_detail = section_ok(s_lane.right_pts, W, H)
+        check(
+            "S 弯：左右点可直接画折线（原始帧坐标、≥20 点）",
+            s_left_ok and s_right_ok,
+            f"left[{s_left_detail}] right[{s_right_detail}]",
+        )
+    check("S 弯：数值没有 NaN/越界", finite_lane(s_lane))
+
+    # ---- 6. 连续 S（先左后右）：整条车道跨过画面中线 -------------------
+    ss_scene, ss_truth = make_s_curve_scene(mode="ss")
+    ss_lane = detect_dual_lanes(ss_scene)
+    ss_dual = ss_lane is not None and ss_lane.left is not None and ss_lane.right is not None
+    check("连续 S：左右两条边界都跟踪到", ss_dual, describe(ss_lane))
+    if ss_dual:
+        check(
+            "连续 S：每侧至少 20 个曲线点",
+            len(ss_lane.left_pts) >= 20 and len(ss_lane.right_pts) >= 20,
+            f"left_pts={len(ss_lane.left_pts)} right_pts={len(ss_lane.right_pts)}",
+        )
+        check(
+            "连续 S：参考行宽度 0.15~0.70",
+            ss_lane.width is not None and 0.15 <= ss_lane.width <= 0.70,
+            f"width={ss_lane.width:.3f} 真值={ss_truth['width']:.3f}",
+        )
+        check(
+            "连续 S：参考行 x 与真实内侧沿误差 <= 0.04",
+            abs(ss_lane.left - norm_x(ss_truth["left_inner"], W)) <= 0.04
+            and abs(ss_lane.right - norm_x(ss_truth["right_inner"], W)) <= 0.04,
+            f"L={ss_lane.left:+.3f}/{norm_x(ss_truth['left_inner'], W):+.3f} "
+            f"R={ss_lane.right:+.3f}/{norm_x(ss_truth['right_inner'], W):+.3f}",
+        )
+        mid_mid = lane_mid_at(ss_lane, 0.65 * H, W)
+        check(
+            "连续 S：中心随弯曲变化（0.65H 与参考行差 >= 0.15）",
+            mid_mid is not None
+            and ss_lane.center is not None
+            and abs(mid_mid - ss_lane.center) >= 0.15,
+            f"0.65H={mid_mid:+.3f} 参考行={ss_lane.center:+.3f}",
+        )
+        ss_left_ok, ss_left_detail = section_ok(ss_lane.left_pts, W, H)
+        ss_right_ok, ss_right_detail = section_ok(ss_lane.right_pts, W, H)
+        check(
+            "连续 S：左右点可直接画折线（原始帧坐标、≥20 点）",
+            ss_left_ok and ss_right_ok,
+            f"left[{ss_left_detail}] right[{ss_right_detail}]",
+        )
+    check("连续 S：数值没有 NaN/越界", finite_lane(ss_lane))
+
+    # 更强的连续 S：整条车道摆幅 0.20W，左边界内侧沿在画面中线右边时，
+    # 按画面中线硬分左右的算法会把左边界认成右边界；这里必须仍保持左右身份。
+    ss20_scene, ss20_truth = make_s_curve_scene(mode="ss", amp=0.20)
+    ss20_lane = detect_dual_lanes(ss20_scene)
+    ss20_dual = (
+        ss20_lane is not None
+        and ss20_lane.left is not None
+        and ss20_lane.right is not None
+    )
+    check("连续 S 大摆幅：左右两条边界都跟踪到", ss20_dual, describe(ss20_lane))
+    if ss20_dual:
+        y_probe = 0.65 * H
+        left_x = side_x_at(ss20_lane.left_pts, y_probe)
+        check(
+            "连续 S 大摆幅：左边界跨过画面中线时仍保持左侧身份",
+            left_x is not None and left_x > W / 2,
+            f"0.65H 左边界 x={left_x:.1f} 画面中线={W / 2:.1f}",
+        )
+        check(
+            "连续 S 大摆幅：参考行 x 与真实内侧沿误差 <= 0.04",
+            abs(ss20_lane.left - norm_x(ss20_truth["left_inner"], W)) <= 0.04
+            and abs(ss20_lane.right - norm_x(ss20_truth["right_inner"], W)) <= 0.04,
+            f"L={ss20_lane.left:+.3f}/{norm_x(ss20_truth['left_inner'], W):+.3f} "
+            f"R={ss20_lane.right:+.3f}/{norm_x(ss20_truth['right_inner'], W):+.3f}",
+        )
+        check(
+            "连续 S 大摆幅：每侧至少 20 个曲线点",
+            len(ss20_lane.left_pts) >= 20 and len(ss20_lane.right_pts) >= 20,
+            f"left_pts={len(ss20_lane.left_pts)} right_pts={len(ss20_lane.right_pts)}",
+        )
+
+    # ---- 7. 白色中心竖线：旧网页叠加不能干扰检测 -----------------------
+    lined_scene = scene.copy()
+    lined_scene[:, W // 2 - 1:W // 2 + 1] = 255
+    lined_lane = detect_dual_lanes(lined_scene)
+    lined_dual = (
+        lined_lane is not None
+        and lined_lane.left is not None
+        and lined_lane.right is not None
+    )
+    check("白线：叠加白色中心竖线后仍检出双边", lined_dual, describe(lined_lane))
+    if dual and lined_dual:
+        check(
+            "白线：白色中心竖线没有被当成车道边界",
+            abs(lined_lane.left - lane.left) <= 0.02
+            and abs(lined_lane.right - lane.right) <= 0.02
+            and lined_lane.width is not None
+            and lane.width is not None
+            and abs(lined_lane.width - lane.width) <= 0.02,
+            f"无白线 L={lane.left:+.3f} R={lane.right:+.3f} W={lane.width:.3f}；"
+            f"有白线 L={lined_lane.left:+.3f} R={lined_lane.right:+.3f} W={lined_lane.width:.3f}",
+        )
+
+    # ---- 8. 空白 / 纯噪声：不崩，None 或单边都算过 ---------------------
     white = detect_dual_lanes(np.full((H, W, 3), 255, np.uint8))
     black = detect_dual_lanes(np.zeros((H, W, 3), np.uint8))
     check("空白：纯白图返回 None", white is None, describe(white))
@@ -379,7 +671,7 @@ def main() -> int:
         "；".join(noise_detail),
     )
 
-    # ---- 6. 其它分辨率和非法输入 --------------------------------------
+    # ---- 9. 其它分辨率和非法输入 --------------------------------------
     small = detect_dual_lanes(make_scene(w=640, h=480))
     check(
         "640x480：同样能检出双边",
@@ -405,7 +697,7 @@ def main() -> int:
         describe(roi_lane),
     )
 
-    # ---- 7. 绘制：副本、配色、L/R -------------------------------------
+    # ---- 10. 绘制：副本、配色、L/R ------------------------------------
     if dual:
         drawn = draw_dual_lanes(scene, lane)
         check(
@@ -438,7 +730,7 @@ def main() -> int:
         f"shape={gray_drawn.shape}",
     )
 
-    # ---- 8. 原有单线检测不能被改坏 -------------------------------------
+    # ---- 11. 原有单线检测不能被改坏 -----------------------------------
     det = LineDetector().detect(scene)
     check(
         "回归：LineDetector 仍能出结果且数值合法",
@@ -452,7 +744,88 @@ def main() -> int:
         f"offset={det.offset:+.3f} conf={det.confidence:.2f} rows={det.rows}" if det else "None",
     )
 
-    # ---- 9. 计时：1280x720 目标 < 20 ms --------------------------------
+    # ---- 12. 用户 D 区截图：真实画面回归 -------------------------------
+    shot_path = HOST / "logs" / "ring_lab" / "user_d_s.jpg"
+    if shot_path.is_file():
+        try:
+            import cv2
+
+            shot = cv2.imread(str(shot_path))
+        except Exception as exc:                      # 缺 cv2 就跳过
+            shot = None
+            print(f"  SKIP  真实截图读取失败：{exc!r}")
+        if shot is None:
+            print("  SKIP  真实截图读不出来（不影响其它测试）")
+        else:
+            # 页面截图 1080x2400，摄像头画面大约在 x=60..1020、y=380..950；
+            # 画面里的白色中心竖线是旧网页叠加，直接按原样喂给检测器。
+            crop = shot[380:950, 60:1021]
+            real_lane = detect_dual_lanes(crop)
+            real_dual = (
+                real_lane is not None
+                and real_lane.left is not None
+                and real_lane.right is not None
+            )
+            check("真实截图：左右两条边界都输出", real_dual, describe(real_lane))
+            if real_lane is not None:
+                check(
+                    "真实截图：参考行 width 在 0.15~0.70",
+                    real_lane.width is not None and 0.15 <= real_lane.width <= 0.70,
+                    f"width={real_lane.width:.4f}"
+                    if real_lane.width is not None
+                    else "width=--",
+                )
+                check(
+                    "真实截图：left/right 都在 [-0.98, 0.98]",
+                    real_lane.left is not None
+                    and real_lane.right is not None
+                    and -0.98 <= real_lane.left <= 0.98
+                    and -0.98 <= real_lane.right <= 0.98,
+                    f"L={real_lane.left:+.4f} R={real_lane.right:+.4f}"
+                    if real_lane.left is not None and real_lane.right is not None
+                    else describe(real_lane),
+                )
+                check(
+                    "真实截图：每侧至少 20 个曲线点",
+                    len(real_lane.left_pts) >= 20 and len(real_lane.right_pts) >= 20,
+                    f"left_pts={len(real_lane.left_pts)} right_pts={len(real_lane.right_pts)}",
+                )
+                check(
+                    "真实截图：左右曲线点都在画面内且按 y 有序",
+                    points_in_frame(real_lane, crop.shape[1], crop.shape[0])
+                    and all(
+                        real_lane.left_pts[i][1] <= real_lane.left_pts[i + 1][1]
+                        for i in range(len(real_lane.left_pts) - 1)
+                    )
+                    and all(
+                        real_lane.right_pts[i][1] <= real_lane.right_pts[i + 1][1]
+                        for i in range(len(real_lane.right_pts) - 1)
+                    ),
+                    f"left_pts={len(real_lane.left_pts)} right_pts={len(real_lane.right_pts)}",
+                )
+                try:
+                    import teleop
+
+                    strict_ok = teleop._strict_lanes(real_lane) is not None
+                    strict_detail = "通过" if strict_ok else f"拒绝 {describe(real_lane)}"
+                except Exception as exc:              # teleop 不可用也不能漏测
+                    strict_ok = False
+                    strict_detail = f"teleop 导入/调用失败：{exc!r}"
+                check("真实截图：严格模式通过（teleop._strict_lanes）", strict_ok, strict_detail)
+                check("真实截图：数值没有 NaN/越界", finite_lane(real_lane))
+                print(
+                    "  实拍报告："
+                    f"左线={format(real_lane.left, '+.4f') if real_lane.left is not None else '--'}，"
+                    f"右线={format(real_lane.right, '+.4f') if real_lane.right is not None else '--'}，"
+                    f"左/右点数={len(real_lane.left_pts)}/{len(real_lane.right_pts)}，"
+                    f"width={'--' if real_lane.width is None else format(real_lane.width, '.4f')}，"
+                    f"center={'--' if real_lane.center is None else format(real_lane.center, '+.4f')}，"
+                    f"conf={real_lane.confidence:.3f} rows={real_lane.rows}"
+                )
+    else:
+        print(f"  SKIP  没有 {shot_path}（不影响其它测试）")
+
+    # ---- 13. 计时：1280x720 目标 < 20 ms ------------------------------
     times: list[float] = []
     for _ in range(5):                                # 预热，别把首次 import 算进去
         detect_dual_lanes(scene)
@@ -466,10 +839,25 @@ def main() -> int:
     # 判据用"最快一次"：机器上别的进程抢 CPU 时，单次耗时会整体抬高，
     # 最快的一次最接近算法本身的成本；median/mean 一并打出来供参考
     check(
-        "计时：1280x720 最快一次 < 20 ms",
+        "计时：1280x720 直线最快一次 < 20 ms",
         times[0] < 20.0,
         f"min={times[0]:.2f}ms median={median_ms:.2f}ms "
         f"mean={mean_ms:.2f}ms max={times[-1]:.2f}ms",
+    )
+
+    s_times: list[float] = []
+    for _ in range(5):
+        detect_dual_lanes(s_scene)
+    for _ in range(30):
+        start = time.perf_counter()
+        detect_dual_lanes(s_scene)
+        s_times.append((time.perf_counter() - start) * 1000.0)
+    s_times.sort()
+    check(
+        "计时：1280x720 S 弯最快一次 < 20 ms",
+        s_times[0] < 20.0,
+        f"min={s_times[0]:.2f}ms median={s_times[len(s_times) // 2]:.2f}ms "
+        f"mean={float(np.mean(s_times)):.2f}ms max={s_times[-1]:.2f}ms",
     )
 
     print()
