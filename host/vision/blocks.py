@@ -409,12 +409,21 @@ class BlockDetector:
 
     # -- 检测 -----------------------------------------------------------
     def detect(self, frame_bgr: np.ndarray) -> list[Block]:
-        """返回画面里所有像物块的色块，按面积从大到小（近的在前）。"""
+        """返回画面里所有像物块的色块，按面积从大到小（近的在前）。
+
+        深蓝和浅蓝在光照下经常是同一个物体的暗部/亮部：如果分别找轮廓，
+        同一个物料会出两个框（甚至两个颜色各一个）。所以先把两张蓝色掩膜
+        合并成一张 blue 掩膜找轮廓，一个蓝色物体只出一个框；轮廓颜色再按
+        bbox 内蓝色像素的 V 中位数分深蓝/浅蓝。绿/红/黄仍按各色掩膜找。
+        """
         h, w = frame_bgr.shape[:2]
         min_area = max(1, int(w * h * self.min_area_frac))
+        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+        masks = self.masks(frame_bgr)
         found: list[Block] = []
 
-        for color, mask in self.masks(frame_bgr).items():
+        def add_contours(mask: np.ndarray, color: str) -> None:
+            """从一张掩膜提取符合面积/填充率/长宽比的 Block。"""
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for contour in contours:
                 area = cv2.contourArea(contour)
@@ -440,7 +449,19 @@ class BlockDetector:
                     )
                 )
 
-        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+        blue_names = [name for name in ("darkblue", "lightblue") if name in masks]
+        for color, mask in masks.items():
+            if color in ("darkblue", "lightblue"):
+                continue  # 蓝色合并处理，避免同一物体出两个框
+            add_contours(mask, color)
+
+        if blue_names:
+            blue_mask = masks[blue_names[0]].copy()
+            for name in blue_names[1:]:
+                blue_mask = cv2.bitwise_or(blue_mask, masks[name])
+            # 先用 darkblue 作为占位，下面 _recolor_blue 按 V 中位数复核。
+            add_contours(blue_mask, "darkblue")
+
         found = _dedupe_blocks(found)
         found = [_recolor_blue(hsv, block) for block in found]
         found.sort(key=lambda b: b.area, reverse=True)

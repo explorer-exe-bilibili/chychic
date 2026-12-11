@@ -53,6 +53,13 @@ out = draw(blank, [])
 white = np.all(out == 255, axis=2)
 check('draw 不再画白色中心线', int(white.sum()) == 0, f'white_px={int(white.sum())}')
 
+# 5) 同一个蓝色物体：上半亮、下半暗，union 后应该只出一个框
+canvas2 = np.full((480, 640, 3), 255, np.uint8)
+cv2.rectangle(canvas2, (100, 100), (180, 260), hsv_bgr(102, 228, 88), -1)
+cv2.rectangle(canvas2, (100, 100), (180, 170), hsv_bgr(96, 189, 150), -1)
+blocks2 = BlockDetector(colors=('green','darkblue','lightblue')).detect(canvas2)
+check('同一蓝色物料的亮/暗两半只出一个框', len(blocks2) == 1, f'{[(b.color,b.cx,b.cy) for b in blocks2]}')
+
 print()
 if all(checks):
     print(f'全部通过（{len(checks)} 项）')
