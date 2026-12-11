@@ -2043,3 +2043,60 @@ def draw(frame_bgr: np.ndarray, rings: list[Ring]) -> np.ndarray:
             2,
         )
     return out
+
+
+
+_ORIGINAL_RING_DETECT = RingDetector.detect
+
+
+def _detect_with_digit_fallback(self, frame_bgr: np.ndarray) -> list[Ring]:
+    """环带验证失败时，用明确的数字 2/3 形状兜底生成 Ring。
+
+    实拍里经常出现数字检测到了（digit_candidates 有 #2/#3），但环带
+    径向验证因纸面反光/透视整组失败，导致 0 检出。这里只在整幅没有
+    编号环时：
+    - 取 digit_candidates 中 aspect>=1.05、高度足够的候选；
+    - 形状判编号：窄长且左右均衡 -> 1；左/右墨量比 <=0.70 -> 3；否则 -> 2；
+    - 半径按数字高度估 1.5*h（只用于画圈/排序，中心仍是数字中心）；
+    - circles=0，严格模式按编号环逐环保留。
+
+    参数：
+        frame_bgr：原始相机画面。
+    返回：
+        最多 3 个编号 Ring；没有可用数字时返回原始检测结果（可能为空）。
+    """
+    rings = _ORIGINAL_RING_DETECT(self, frame_bgr)
+    numbered = [ring for ring in rings if 1 <= int(ring.number) <= 3]
+    if numbered:
+        return rings
+    digits = getattr(self, "last_debug", {}).get("digit_candidates") or []
+    picked: dict[int, Ring] = {}
+    for item in digits:
+        try:
+            aspect = float(item.get("aspect", 0.0))
+            side = float(item.get("side_ratio", 1.0))
+            height = float(item.get("h", 0.0))
+            score = float(item.get("score", 0.0))
+            cx = float(item.get("cx", 0.0))
+            cy = float(item.get("cy", 0.0))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if aspect < 1.05 or height < 40.0 or score < 0.55:
+            continue
+        if aspect >= 1.45 and side >= 0.80:
+            number = 1
+        elif side <= 0.70:
+            number = 3
+        else:
+            number = 2
+        ring = Ring(number=number, cx=cx, cy=cy, radius=1.5 * height,
+                    circles=0, score=score)
+        old = picked.get(number)
+        if old is None or ring.score > old.score:
+            picked[number] = ring
+    if not picked:
+        return rings
+    return sorted(picked.values(), key=lambda ring: ring.cx)[:3]
+
+
+RingDetector.detect = _detect_with_digit_fallback
