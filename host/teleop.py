@@ -1698,21 +1698,47 @@ let MAXV = MAXV0, MAXW = MAXW0;
 /* ---------------- 指令上报：20Hz ---------------- */
 const CID = Math.random().toString(36).slice(2, 10);
 let v = 0, w = 0, dead = false, lastSendOk = 0, sentCount = 0, hz = 0;
+let cmdInFlight = false, cmdPending = false, cmdIgnored = false;
 
-async function sendCmd() {
+async function fetchWithTimeout(url, opts = {}, ms = 1200) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
+  try {
+    return await fetch(url, { ...opts, signal: ac.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendCmd(force = false) {
+  // 页面在后台时不要持续发空闲包，避免和前台页面抢主控锁或占满浏览器 6 路连接池
+  if (document.hidden && !force) return;
+  if (cmdInFlight) { cmdPending = true; return; }
+  cmdInFlight = true;
   const q = `v=${v.toFixed(3)}&w=${w.toFixed(3)}&dead=${dead ? 1 : 0}&cid=${CID}`;
   try {
-    await fetch('/cmd?' + q, { method: 'POST' });
-    lastSendOk = performance.now(); sentCount++;
-  } catch (e) { /* 断连时不刷屏 */ }
+    const resp = await fetchWithTimeout('/cmd?' + q, { method: 'POST' }, 1000);
+    if (resp.ok) {
+      const data = await resp.json().catch(() => null);
+      cmdIgnored = Boolean(data && data.ignored);
+      lastSendOk = performance.now(); sentCount++;
+    }
+  } catch (e) { /* 断连或超时自动释放，下个周期继续 */ }
+  finally {
+    cmdInFlight = false;
+    if (cmdPending && !document.hidden) {
+      cmdPending = false;
+      queueMicrotask(() => sendCmd());
+    }
+  }
 }
 setInterval(sendCmd, 50);
 setInterval(() => {
   const now = performance.now();
   hz = sentCount; sentCount = 0;
   const ok = now - lastSendOk < 1200;
-  $('hz').textContent = '上报 ' + hz.toFixed(1) + ' Hz';
-  $('hz').className = 'pill ' + (ok ? 'ok' : 'bad');
+  $('hz').textContent = cmdIgnored ? '上报 被另页占用' : ('上报 ' + hz.toFixed(1) + ' Hz');
+  $('hz').className = 'pill ' + ((ok && !cmdIgnored) ? 'ok' : 'bad');
 }, 1000);
 
 /* ---------------- 摇杆 / 滑块 ---------------- */
@@ -1744,8 +1770,9 @@ pad.addEventListener('pointerdown', e => {
   applyPad(...padPos(e));
 });
 pad.addEventListener('pointermove', e => { if (dragging && !dead) applyPad(...padPos(e)); });
-pad.addEventListener('pointerup', () => { dragging = false; center(); });
-pad.addEventListener('pointercancel', () => { dragging = false; center(); });
+pad.addEventListener('pointerup', () => { dragging = false; center(); sendCmd(true); });
+pad.addEventListener('pointercancel', () => { dragging = false; center(); sendCmd(true); });
+pad.addEventListener('lostpointercapture', () => { if (dragging) { dragging = false; center(); sendCmd(true); } });
 
 /* 双滑块模式 */
 const sv = $('sv'), sw = $('sw');
@@ -1756,8 +1783,11 @@ function sliderApply() {
   $('swv').textContent = sw.value;
   $('readout').textContent = `前进 ${v.toFixed(2)} m/s   转向 ${w.toFixed(2)} rad/s`;
 }
-sv.addEventListener('input', () => { sw.value = 0; sliderApply(); });
-sw.addEventListener('input', () => { sv.value = 0; sliderApply(); });
+// 拖动双滑块必须清除 dead 锁存（否则切过标签页或点过急停后双滑块永久失效）
+sv.addEventListener('input', () => { dead = false; sw.value = 0; sliderApply(); sendCmd(true); });
+sw.addEventListener('input', () => { dead = false; sv.value = 0; sliderApply(); sendCmd(true); });
+sv.addEventListener('pointerdown', () => { dead = false; });
+sw.addEventListener('pointerdown', () => { dead = false; });
 function modeKnob() {
   $('sliders').style.display = 'none';
   $('drive-pad').style.display = 'flex';
@@ -1803,9 +1833,10 @@ $('stop').onclick = () => {
   sendCmd();
 };
 
-/* 页面在后台 → 主动停车 */
+/* 页面在后台 → 主动停车并暂停轮询；切回前台时解除后台暂停（急停需等用户推杆解除） */
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { dead = true; v = 0; w = 0; center(); sendCmd(); }
+  if (document.hidden) { dragging = false; dead = true; v = 0; w = 0; center(); sendCmd(true); }
+  else { sendCmd(true); }
 });
 
 /* ---------------- 限幅 ---------------- */
@@ -1930,9 +1961,13 @@ const LF = {
 const lfCv = $('lfchart'), lfCtx = lfCv.getContext('2d');
 const LF_COLORS = ['#4fc3f7', '#8fd18f', '#e0a030', '#c792ea', '#ff8a65'];
 
+let lfInFlight = false;
 async function lfTick() {
+  if (document.hidden || lfInFlight) return;
+  lfInFlight = true;
   try {
-    const d = await (await fetch('/lf')).json();
+    const resp = await fetchWithTimeout('/lf', {}, 1000);
+    const d = await resp.json();
     LF.last = d;
     LF.mask.push(d.mask & 0x1f);
     if (LF.mask.length > LF.N) LF.mask.shift();
@@ -1941,10 +1976,12 @@ async function lfTick() {
     $('lfinfo').textContent = `线 ${bits}  状态 ${d.state}  err ${d.err.toFixed(2)}`;
   } catch (e) {
     LF.ok = false;
+  } finally {
+    lfInFlight = false;
   }
   drawLF();
 }
-setInterval(lfTick, 16);        // 1000/60 ≈ 16.7ms
+setInterval(lfTick, 80);        // 12.5Hz + 在途防重入，避免 62Hz 轮询占满浏览器连接池
 
 function drawLF() {
   const dpr = window.devicePixelRatio || 1;
@@ -2000,9 +2037,13 @@ function drawLF() {
 /* ---------------- 状态轮询 ---------------- */
 const MODE_CN = { 0: '空闲', 1: '循迹', 2: '手动', 3: '急停' };
 
+let stateInFlight = false;
 async function pollState() {
+  if (document.hidden || stateInFlight) return;
+  stateInFlight = true;
   try {
-    const s = await (await fetch('/state')).json();
+    const resp = await fetchWithTimeout('/state', {}, 1500);
+    const s = await resp.json();
     $('link').textContent = s.online ? '在线' : '离线';
     $('link').className = 'pill ' + (s.online ? 'ok' : 'bad');
     $('mode').textContent = '模式 ' + (MODE_CN[s.mode] || s.mode);
@@ -2015,9 +2056,11 @@ async function pollState() {
   } catch (e) {
     $('link').textContent = '断连';
     $('link').className = 'pill bad';
+  } finally {
+    stateInFlight = false;
   }
 }
-setInterval(pollState, 60);
+setInterval(pollState, 120);
 pollState();
 
 function showVision(x) {
@@ -2938,6 +2981,8 @@ var T = {
 var lastTs = performance.now();
 var lastLanes = null;
 var lastLaneReady = true;
+var lastFrameW = 0;
+var lastFrameH = 0;
 
 // 严格检测开关：默认开，初始化/轮询时以 /demo/data 的 strict 字段为准。
 // 只影响本页显示和视频标注，后端的剧本数据不受影响。
@@ -3026,7 +3071,7 @@ function drawLaneNote(ctx, text, color) {
   ctx.fillText(text, 23, 28);
 }
 
-function drawLaneSide(ctx, pts, color, ox, oy, scale) {
+function drawLaneSide(ctx, pts, color, ox, oy, sx, sy) {
   var mapped = [];
   for (var i = 0; i < pts.length; i += 1) {
     var p = pts[i];
@@ -3034,7 +3079,7 @@ function drawLaneSide(ctx, pts, color, ox, oy, scale) {
     var x = Number(p[0]);
     var y = Number(p[1]);
     if (!isFinite(x) || !isFinite(y)) continue;
-    mapped.push([ox + x * scale, oy + y * scale]);
+    mapped.push([ox + x * sx, oy + y * sy]);
   }
   if (!mapped.length) return;
   mapped.sort(function (a, b) { return a[1] - b[1]; });
@@ -3085,12 +3130,20 @@ function drawLanes(lanes, ready) {
         ready === false ? "rgba(138,151,163,0.95)" : "rgba(255,92,82,0.95)");
       return;
     }
-    // object-fit:contain 会把画面居中缩放，留黑边；坐标按这个比例换算
-    var scale = Math.min(ew / nw, eh / nh);
-    var ox = (ew - nw * scale) / 2;
-    var oy = (eh - nh * scale) / 2;
-    drawLaneSide(ctx, left, "#3ddc84", ox, oy, scale);
-    drawLaneSide(ctx, right, "#7dd3fc", ox, oy, scale);
+    // object-fit:contain 会把视频按 naturalWidth/Height 居中缩放；
+    // 但 left_pts/right_pts 是原始检测帧（v.w × v.h，如 1280×720）坐标，
+    // 而 /video 流会缩到 640×360，不能直接用 naturalWidth 当分母，否则整条线会放大 2 倍跑偏。
+    var imgScale = Math.min(ew / nw, eh / nh);
+    var dispW = nw * imgScale;
+    var dispH = nh * imgScale;
+    var ox = (ew - dispW) / 2;
+    var oy = (eh - dispH) / 2;
+    var vw = (lastFrameW > 0) ? lastFrameW : nw;
+    var vh = (lastFrameH > 0) ? lastFrameH : nh;
+    var sx = dispW / vw;
+    var sy = dispH / vh;
+    drawLaneSide(ctx, left, "#3ddc84", ox, oy, sx, sy);
+    drawLaneSide(ctx, right, "#7dd3fc", ox, oy, sx, sy);
   } catch (e) {
     if (window.console && console.error) console.error(e);
   }
@@ -3141,6 +3194,10 @@ function render(d, ok, now) {
   setText("st-err", err || "无");
 
   var w = num(v.w, 0), h = num(v.h, 0);
+  if (w > 0 && h > 0) {
+    lastFrameW = w;
+    lastFrameH = h;
+  }
   var nBlocks = Array.isArray(v.blocks) ? v.blocks.length : 0;
   var nRings = Array.isArray(v.rings) ? v.rings.length : 0;
   setText("vismeta", "画面 " + ((w && h) ? w + " × " + h : "—")
@@ -3906,10 +3963,18 @@ class Handler(BaseHTTPRequestHandler):
 
             now = time.monotonic()
 
-            # 单主控仲裁：避免两个页面同时 20Hz 上报互相覆盖
+            # 单主控仲裁：避免两个页面同时 20Hz 上报互相覆盖。
+            # 但只要当前主控处于空闲/停机（v=w=0 或 estop），另一页一推杆（非零且非 dead）
+            # 必须立刻无缝接管，绝不能被后台空转页永久锁死。
+            active_drive = (not dead) and (abs(v) > 1e-6 or abs(w) > 1e-6)
             with _lock:
+                cur_idle = (
+                    (abs(_state["v"]) < 1e-6 and abs(_state["w"]) < 1e-6)
+                    or bool(_state["estop"])
+                    or (now - _state["t"]) >= CMD_TIMEOUT
+                )
                 if cid and _active["cid"] and cid != _active["cid"]:
-                    if now - _active["t"] < TAKEOVER_S:
+                    if (now - _active["t"] < TAKEOVER_S) and not (active_drive and cur_idle):
                         self._send(
                             200,
                             json.dumps(

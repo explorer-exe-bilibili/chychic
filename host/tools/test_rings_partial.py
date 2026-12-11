@@ -371,6 +371,48 @@ def test_negatives() -> None:
         _check("空白纸面负样本无环", rings == [], _rings_text(rings))
 
 
+def test_real_occluded_and_tilted() -> None:
+    """用例 6：倾斜板 + 彩色圆柱顶孔干扰（pc_c_live_cover13 / pc_c_current / pc_c_unfold）。"""
+    print("\n[6/6] 倾斜板与彩色圆柱遮挡回归（杜绝物料顶孔误报、要求真实环带半径）")
+
+    # 1) 1/3 被浅蓝/绿物料挡住，只剩 #2：必须只出真实 #2（cx≈735、circles>=4），不能把浅蓝孔当 #2
+    p_cover13 = RING_LAB / "pc_c_live_cover13.jpg"
+    f_cover13 = _imread(p_cover13)
+    if f_cover13 is not None:
+        rings, ms = _detect_timed(f_cover13, repeats=3)
+        by_num = {int(r.number): r for r in rings}
+        detail = f"{len(rings)} 个: {_rings_text(rings)}；中位 {ms:.1f}ms"
+        _check("cover13 只检出 #2", sorted(by_num) == [2] and len(rings) == 1, detail)
+        if 2 in by_num:
+            r2 = by_num[2]
+            _check("cover13 #2 在中间真圆心 (cx≈735)", abs(r2.cx - 735.0) <= 50.0, f"cx={r2.cx:.1f}")
+            _check("cover13 #2 有真实环带 (circles>=4)", r2.circles >= 4 and 70.0 <= r2.radius <= 125.0, detail)
+        _check("cover13 中位耗时 <40ms", ms < 40.0, f"{ms:.1f}ms")
+
+    # 2) 1 号被绿物料挡住，2/3 可见且纸板斜放：必须出 #2 和 #3、真实环带、无绿孔误报
+    p_cur = RING_LAB / "pc_c_current.jpg"
+    f_cur = _imread(p_cur)
+    if f_cur is not None:
+        rings, ms = _detect_timed(f_cur, repeats=3)
+        by_num = {int(r.number): r for r in rings}
+        detail = f"{len(rings)} 个: {_rings_text(rings)}；中位 {ms:.1f}ms"
+        _check("pc_c_current 检出 #2/#3", sorted(by_num) == [2, 3] and len(rings) == 2, detail)
+        if 2 in by_num and 3 in by_num:
+            _check("pc_c_current #2/#3 均有真实环带", by_num[2].circles >= 4 and by_num[3].circles >= 4, detail)
+            _check("pc_c_current #3 在 #2 右边", by_num[3].cx > by_num[2].cx, detail)
+        _check("pc_c_current 中位耗时 <40ms", ms < 40.0, f"{ms:.1f}ms")
+
+    # 3) 展开无遮挡三环：1/2/3 齐全且均有真实环带
+    p_unfold = RING_LAB / "pc_c_unfold.jpg"
+    f_unfold = _imread(p_unfold)
+    if f_unfold is not None:
+        rings, ms = _detect_timed(f_unfold, repeats=3)
+        by_num = {int(r.number): r for r in rings}
+        detail = f"{len(rings)} 个: {_rings_text(rings)}；中位 {ms:.1f}ms"
+        _check("pc_c_unfold 三环齐全且有真实环带",
+               sorted(by_num) == [1, 2, 3] and all(r.circles >= 4 for r in rings), detail)
+
+
 def _count_pc_triples(directory: str) -> tuple[int, int, int, float, list[str]]:
     """跑一个 pc_* 目录的所有抽帧，返回 (三环帧数, 总帧数, 有#?帧数, 平均ms, 失败说明)。
 
@@ -438,6 +480,7 @@ def main() -> int:
     test_clear_triples()
     test_negatives()
     test_pc_regression()
+    test_real_occluded_and_tilted()
 
     elapsed = time.perf_counter() - started
     print("\n" + "=" * 66)

@@ -10,9 +10,11 @@
     偏紫或偏橙的那半边。所以 red 是两段，掩膜要合起来。
 
 深蓝 vs 浅蓝
-    这两个色相几乎一样，差在**明度和饱和度**上：深蓝 S 高 V 低，
-    浅蓝 S 低 V 高。场地灯会把 V 整体抬上去，所以这一对必须拿实物在
-    场地灯下用 tools/color_tune.py 现调，下面给的范围只是起点。
+    实拍表明两者本质差在**色相 H**（浅蓝偏青绿 H≈93~97，深蓝偏宝蓝
+    H≈101~104）。S 和 V 会随光照、曝光、相机型号大幅波动（强光下浅蓝
+    S 可到 250，暗光下浅蓝 V 可掉到 95），唯独 H 对乘性照度与加性白光
+    反光均不敏感；因此以轮廓内部蓝色像素的 H 中位数作为深/浅蓝主判据，
+    S/V 只作边界微调。
 
 输出的坐标
     cx 是像素中心，用 offset() 换成 -1（最左）~ +1（最右）的相对偏移，
@@ -35,15 +37,13 @@ COLOR_RANGES: dict[str, tuple] = {
     "red": (((0, 90, 60), (10, 255, 255)), ((170, 90, 60), (180, 255, 255))),
     "yellow": (((20, 80, 80), (35, 255, 255)),),
     # B/C 区物料：绿、深蓝、浅蓝
-    "green": (((45, 70, 50), (85, 255, 255)),),
+    "green": (((36, 55, 30), (85, 255, 255)),),
 
-    # 2026-12-10 实拍：深蓝 H≈102 S≈228 V≈88；浅蓝 H≈96 S≈189 V≈150。
-    # 两者 H 接近，靠 V 分开（<=129 深蓝，>=130 浅蓝）；换场地灯后重调。
-    "darkblue": (((90, 120, 20), (125, 255, 129)),),
-    # 浅蓝实物的 V 常在 120~150；130 的下限太靠上，遇到正常光照会掉进深蓝。
-    # 下限放到 100，V 分界约 (129+100)/2=114.5：深蓝 V≈88 仍是深蓝，
-    # 浅蓝 V≈120+ 能稳定判浅蓝；标定页采过范围时以标定值为准。
-    "lightblue": (((85, 70, 100), (118, 255, 255)),),
+    # 实拍色相稳定分离：浅蓝偏青 H≈93~97（暗光 V 可低至 ~90），深蓝偏宝蓝 H≈101~104。
+    # 合并蓝色掩膜后按轮廓内部 H 中位数分深/浅（分界约 98.5）；标定页采过范围时自动跟进分界。
+    # S 下限保持深蓝 120 / 浅蓝 70，避免暗灰阴影和低饱和背景混入蓝色掩膜。
+    "darkblue": (((99, 120, 20), (125, 255, 255)),),
+    "lightblue": (((85, 70, 45), (99, 255, 255)),),
 }
 
 COLOR_CN = {
@@ -210,7 +210,9 @@ class Block:
     height: int
     area: int  # 轮廓面积
     fill: float  # area / 外接框面积，越接近 1 越像实心色块
-    median_v: float | None = None  # 蓝色物体轮廓内蓝色像素的 V 中位数（分深浅用）
+    median_v: float | None = None  # 蓝色物体轮廓内蓝色像素的 V 中位数
+    median_h: float | None = None  # 蓝色物体轮廓内蓝色像素的 H 中位数（深/浅蓝主判据）
+    median_s: float | None = None  # 蓝色物体轮廓内蓝色像素的 S 中位数
 
     def offset(self, frame_width: int) -> float:
         """相对画面中线的横向偏移，-1 最左、0 正中、+1 最右。"""
@@ -239,23 +241,75 @@ def _bbox_intersection(a: Block, b: Block) -> float:
     return iw * ih
 
 
+def _same_color_family(c1: str, c2: str) -> bool:
+    """同色或同属蓝色系才可能来自同一个物料；不同色（如红方块上立着绿物料）互不去重。"""
+    if c1 == c2:
+        return True
+    return c1 in ("darkblue", "lightblue") and c2 in ("darkblue", "lightblue")
+
+
+def _merge_vertical_parts(found: list[Block], max_aspect: float = 3.0) -> list[Block]:
+    """合并同一哑铃物料因顶檐阴影/反光被拦腰截断成的上下两段同色框。"""
+    items = list(found)
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        for i in range(len(items)):
+            a = items[i]
+            ax0, ax1 = a.cx - a.width * 0.5, a.cx + a.width * 0.5
+            ay0, ay1 = a.cy - a.height * 0.5, a.cy + a.height * 0.5
+            for j in range(i + 1, len(items)):
+                b = items[j]
+                if not _same_color_family(a.color, b.color):
+                    continue
+                bx0, bx1 = b.cx - b.width * 0.5, b.cx + b.width * 0.5
+                by0, by1 = b.cy - b.height * 0.5, b.cy + b.height * 0.5
+                ov_x = min(ax1, bx1) - max(ax0, bx0)
+                min_w = max(1.0, min(float(a.width), float(b.width)))
+                if ov_x / min_w < 0.45:
+                    continue
+                gap_y = max(by0 - ay1, ay0 - by1)
+                if gap_y > 0.35 * max(float(a.width), float(b.width)):
+                    continue
+                nx0, nx1 = min(ax0, bx0), max(ax1, bx1)
+                ny0, ny1 = min(ay0, by0), max(ay1, by1)
+                nw = max(1, int(round(nx1 - nx0)))
+                nh = max(1, int(round(ny1 - ny0)))
+                if max(nw, nh) / float(min(nw, nh)) > max_aspect:
+                    continue
+                major = a if a.area >= b.area else b
+                new_area = a.area + b.area
+                new_fill = min(1.0, new_area / float(nw * nh))
+                combined = Block(
+                    color=major.color,
+                    cx=0.5 * (nx0 + nx1),
+                    cy=0.5 * (ny0 + ny1),
+                    width=nw,
+                    height=nh,
+                    area=new_area,
+                    fill=new_fill,
+                    median_v=major.median_v,
+                    median_h=major.median_h,
+                    median_s=major.median_s,
+                )
+                items[i] = combined
+                items.pop(j)
+                merged_any = True
+                break
+            if merged_any:
+                break
+    return items
+
+
 def _dedupe_blocks(found: list[Block]) -> list[Block]:
-    """合并同一物体的多个颜色/多个轮廓候选。
-
-    同一物料常会同时被 darkblue 和 lightblue 命中：深色阴影一块、亮面一块。
-    这里按“交集占较小框 >45% 或 IoU>30%”视为同一物体；如果两个框几乎不
-    重叠但中心离得很近（小于较大框的 30%），也合并。保留面积最大的候选，
-    大框通常是物体主体，小框多是阴影/反光。
-
-    参数：
-        found：未排序的 Block 列表。
-    返回：
-        去重后的列表，按 area 从大到小。
-    """
+    """合并同一物体的同色系重叠候选（不跨色误删，如红方块上立着绿物料两者都保留）。"""
+    found = _merge_vertical_parts(found)
     kept: list[Block] = []
     for block in sorted(found, key=lambda item: item.area, reverse=True):
         duplicate = False
         for other in kept:
+            if not _same_color_family(block.color, other.color):
+                continue
             inter = _bbox_intersection(block, other)
             min_area = min(float(block.width * block.height),
                            float(other.width * other.height))
@@ -277,19 +331,10 @@ def _dedupe_blocks(found: list[Block]) -> list[Block]:
     return kept
 
 
-def _blue_v_median(hsv: np.ndarray, block: Block) -> float | None:
-    """取 Block 外接框内“蓝色系且足够饱和”像素的 V 中位数。
-
-    不用颜色掩膜本身统计：darkblue 掩膜只含 V<=129 的像素，统计出来永远
-    是深蓝。这里在 bbox 里按 H 80~130、S>=60 重新取像素，才能看到物体
-    亮面的真实明度。
-
-    参数：
-        hsv：整帧 HSV 图。
-        block：待复核的蓝/浅蓝 Block。
-    返回：
-        V 中位数；框内没有足够蓝色像素时返回 None。
-    """
+def _blue_hsv_medians_bbox(
+    hsv: np.ndarray, block: Block
+) -> tuple[float, float, float] | None:
+    """取 Block 外接框内“蓝色系且足够饱和”像素的 (H, S, V) 中位数。"""
     h, w = hsv.shape[:2]
     x0 = max(0, int(round(block.cx - block.width * 0.5)))
     x1 = min(w, int(round(block.cx + block.width * 0.5)))
@@ -302,107 +347,156 @@ def _blue_v_median(hsv: np.ndarray, block: Block) -> float | None:
     sat = patch[:, :, 1]
     val = patch[:, :, 2]
     mask = (hue >= 80) & (hue <= 130) & (sat >= 60) & (val >= 20)
-    values = val[mask]
-    if values.size < 20:
+    if int(np.count_nonzero(mask)) < 20:
         return None
-    return float(np.median(values))
+    return (
+        float(np.median(hue[mask])),
+        float(np.median(sat[mask])),
+        float(np.median(val[mask])),
+    )
+
+
+def _blue_v_median(hsv: np.ndarray, block: Block) -> float | None:
+    """取 Block 外接框内蓝色像素的 V 中位数（兼容旧调用）。"""
+    stats = _blue_hsv_medians_bbox(hsv, block)
+    return None if stats is None else stats[2]
 
 
 def _blue_s_median(hsv: np.ndarray, block: Block) -> float | None:
-    """取 Block 外接框内蓝色系像素的 S 中位数。
+    """取 Block 外接框内蓝色像素的 S 中位数（兼容旧调用）。"""
+    stats = _blue_hsv_medians_bbox(hsv, block)
+    return None if stats is None else stats[1]
 
-    深蓝 S≈228、浅蓝 S≈189；S 比 V 更抗打光/阴影，作为深/浅主判据。
-    框内没有足够蓝色像素时返回 None。
+
+def _blue_h_split() -> float:
+    """返回 darkblue / lightblue 的色相 H 分界。
+
+    默认实拍分界 98.5（浅蓝 H≈93~97，深蓝 H≈101~104）。若标定页采过
+    darkblue 和/或 lightblue（与出厂范围不同），用两段 H 中心的中点，
+    让现场标定直接生效于深/浅蓝分界。
     """
-    h, w = hsv.shape[:2]
-    x0 = max(0, int(round(block.cx - block.width * 0.5)))
-    x1 = min(w, int(round(block.cx + block.width * 0.5)))
-    y0 = max(0, int(round(block.cy - block.height * 0.5)))
-    y1 = min(h, int(round(block.cy + block.height * 0.5)))
-    patch = hsv[y0:y1, x0:x1]
-    if patch.size == 0:
-        return None
-    hue = patch[:, :, 0]
-    sat = patch[:, :, 1]
-    val = patch[:, :, 2]
-    mask = (hue >= 80) & (hue <= 130) & (sat >= 60) & (val >= 20)
-    values = sat[mask]
-    if values.size < 20:
-        return None
-    return float(np.median(values))
+    default_split = 98.5
+    db_ranges = COLOR_RANGES.get("darkblue")
+    lb_ranges = COLOR_RANGES.get("lightblue")
+    if (
+        not db_ranges
+        or not lb_ranges
+        or (
+            db_ranges == DEFAULT_COLOR_RANGES["darkblue"]
+            and lb_ranges == DEFAULT_COLOR_RANGES["lightblue"]
+        )
+    ):
+        return default_split
+    try:
+        db_center = 0.5 * (float(db_ranges[0][0][0]) + float(db_ranges[0][1][0]))
+        lb_center = 0.5 * (float(lb_ranges[0][0][0]) + float(lb_ranges[0][1][0]))
+    except (IndexError, TypeError, ValueError):
+        return default_split
+    # 若只标了其中一种颜色，另一种用实拍典型中心（深蓝 102 / 浅蓝 94.5）
+    if db_ranges == DEFAULT_COLOR_RANGES["darkblue"]:
+        db_center = 102.0
+    if lb_ranges == DEFAULT_COLOR_RANGES["lightblue"]:
+        lb_center = 94.5
+    if db_center - lb_center >= 3.0:
+        return 0.5 * (db_center + lb_center)
+    return default_split
 
 
 def _blue_v_split() -> float:
-    """返回 darkblue/lightblue 的 V 分界（默认范围是 129/130 -> 129.5）。
-
-    标定页改过范围时用标定后的上/下界中点，避免仍按旧的 130 分。
-    """
-    # 标定页会把 V 上限写成 255，深蓝范围会覆盖浅蓝，拿“深蓝上限+浅蓝下限”
-    # 算分界会得到 187，明显不对。分界固定 114.5：深蓝 V≈88 仍深，
-    # 浅蓝 V≈120~150 判浅；标定范围只决定掩膜，不参与分界。
+    """兼容旧接口：V 兜底分界。"""
     return 114.5
 
 
-def _recolor_blue(hsv: np.ndarray, block: Block) -> Block:
-    """按 bbox 内蓝色像素 V 中位数复核 darkblue/lightblue。
+def _block_blue_stats(hsv: np.ndarray, block: Block) -> tuple[float | None, float | None, float | None]:
+    """优先使用轮廓内部统计的 (H, S, V) 中位数；缺失时退回 bbox 统计。"""
+    if block.median_h is not None and block.median_s is not None and block.median_v is not None:
+        return block.median_h, block.median_s, block.median_v
+    stats = _blue_hsv_medians_bbox(hsv, block)
+    if stats is None:
+        return block.median_h, block.median_s, block.median_v
+    return (
+        block.median_h if block.median_h is not None else stats[0],
+        block.median_s if block.median_s is not None else stats[1],
+        block.median_v if block.median_v is not None else stats[2],
+    )
 
-    参数：
-        hsv：整帧 HSV 图。
-        block：候选 Block（可能颜色标错）。
-    返回：
-        颜色复核后的 Block；非蓝色或像素不足时原样返回。
-    """
-    if block.color not in ("darkblue", "lightblue"):
-        return block
-    # 深蓝 S≈228、浅蓝 S≈189；S 比 V 抗打光/阴影，作为主判据。
-    median_s = _blue_s_median(hsv, block)
-    if median_s is not None:
-        color = "darkblue" if median_s >= 208.0 else "lightblue"
-    else:
-        median_v = block.median_v
-        if median_v is None:
-            median_v = _blue_v_median(hsv, block)
-        if median_v is None:
-            return block
-        color = "lightblue" if median_v >= _blue_v_split() else "darkblue"
+
+def _with_color(block: Block, color: str) -> Block:
     if color == block.color:
         return block
-    return Block(color=color, cx=block.cx, cy=block.cy, width=block.width,
-                 height=block.height, area=block.area, fill=block.fill,
-                 median_v=block.median_v)
+    return Block(
+        color=color,
+        cx=block.cx,
+        cy=block.cy,
+        width=block.width,
+        height=block.height,
+        area=block.area,
+        fill=block.fill,
+        median_v=block.median_v,
+        median_h=block.median_h,
+        median_s=block.median_s,
+    )
 
+
+def _recolor_blue(hsv: np.ndarray, block: Block) -> Block:
+    """按轮廓内蓝色像素的色相 H 中位数（抗光照/阴影）复核 darkblue/lightblue。"""
+    if block.color not in ("darkblue", "lightblue"):
+        return block
+    median_h, median_s, median_v = _block_blue_stats(hsv, block)
+    if median_h is not None:
+        split = _blue_h_split()
+        if median_h <= split - 0.5:
+            color = "lightblue"
+        elif median_h >= split + 0.5:
+            color = "darkblue"
+        elif median_s is not None and median_v is not None:
+            # 极窄过渡带（split ±0.5）内结合 S 和 V 决策
+            color = "darkblue" if (median_s >= 205.0 and median_v < 120.0) else "lightblue"
+        else:
+            color = "darkblue" if median_h >= split else "lightblue"
+    elif median_s is not None:
+        color = "darkblue" if median_s >= 208.0 else "lightblue"
+    elif median_v is not None:
+        color = "lightblue" if median_v >= _blue_v_split() else "darkblue"
+    else:
+        return block
+    return _with_color(block, color)
 
 
 def _classify_blue_blocks(blocks: list[Block], hsv: np.ndarray) -> list[Block]:
-    """两个蓝色物料时按相对 S 排序分深/浅。
+    """多个蓝色物料同屏时按相对色相 H 分深/浅，抵消整帧白平衡漂移。
 
-    B 区固定是一深蓝一浅蓝。深蓝 S≈228、浅蓝 S≈189，S 比 V
-    更抗打光/阴影；两个蓝框里 S 中位数较高的判 darkblue，
-    另一个判 lightblue。只有一个蓝物体时仍走绝对 S 阈值。
-
-    参数：
-        blocks：已完成 _recolor_blue 的 Block 列表。
-        hsv：整帧 HSV 图，用于取 bbox 内 S 中位数。
-    返回：
-        重新分色后的列表；非蓝物体的顺序/内容不变。
+    - 当两个蓝色物料色相差 >= 3.0（实拍深蓝 102 vs 浅蓝 94，差约 6~9）：
+      H 更高者必为 darkblue，更低者必为 lightblue；
+    - 当色相几乎相同（差 < 3.0，如合成测试或极端色偏）且 S 差距明显（>=25）：
+      高 S 判 darkblue、低 S 判 lightblue；
+    - 若两者 H/S 都接近（例如场上实际摆了两个浅蓝），保留各自单块判定，
+      不强行把其中一个掰成深蓝。
     """
     blue = [block for block in blocks if block.color in ("darkblue", "lightblue")]
     if len(blue) < 2:
         return blocks
-    def score(block: Block) -> float:
-        value = _blue_s_median(hsv, block)
-        return value if value is not None else -1.0
 
-    ranked = sorted(blue, key=score, reverse=True)
-    recolored: list[Block] = []
-    for index, block in enumerate(ranked):
-        color = "darkblue" if index == 0 else "lightblue"
-        if color == block.color:
-            recolored.append(block)
-        else:
-            recolored.append(Block(color=color, cx=block.cx, cy=block.cy, width=block.width,
-                                   height=block.height, area=block.area, fill=block.fill,
-                                   median_v=block.median_v))
+    scored = [(block, _block_blue_stats(hsv, block)) for block in blue]
+    hs = [st[0] for _, st in scored if st[0] is not None]
+    ss = [st[1] for _, st in scored if st[1] is not None]
+
+    recolored: list[Block] | None = None
+    if len(hs) == len(blue) and (max(hs) - min(hs)) >= 3.0:
+        ranked = sorted(scored, key=lambda item: float(item[1][0]), reverse=True)
+        recolored = [
+            _with_color(block, "darkblue" if idx == 0 else "lightblue")
+            for idx, (block, _) in enumerate(ranked)
+        ]
+    elif len(ss) == len(blue) and (max(ss) - min(ss)) >= 25.0:
+        ranked = sorted(scored, key=lambda item: float(item[1][1]), reverse=True)
+        recolored = [
+            _with_color(block, "darkblue" if idx == 0 else "lightblue")
+            for idx, (block, _) in enumerate(ranked)
+        ]
+
+    if recolored is None:
+        return blocks
     others = [block for block in blocks if block.color not in ("darkblue", "lightblue")]
     return others + recolored
 
@@ -458,10 +552,8 @@ class BlockDetector:
             mask = part if mask is None else cv2.bitwise_or(mask, part)
         return mask
 
-    def masks(self, frame_bgr: np.ndarray) -> dict[str, np.ndarray]:
-        """返回 {颜色: 掩膜}，已做开闭运算。调试时直接显示它。"""
-        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-        h = frame_bgr.shape[0]
+    def _masks_from_hsv(self, hsv: np.ndarray) -> dict[str, np.ndarray]:
+        h = hsv.shape[0]
         out: dict[str, np.ndarray] = {}
         for name in self.colors:
             mask = self._mask(hsv, COLOR_RANGES[name])
@@ -472,19 +564,23 @@ class BlockDetector:
             out[name] = mask
         return out
 
+    def masks(self, frame_bgr: np.ndarray) -> dict[str, np.ndarray]:
+        """返回 {颜色: 掩膜}，已做开闭运算。调试时直接显示它。"""
+        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+        return self._masks_from_hsv(hsv)
+
     # -- 检测 -----------------------------------------------------------
     def detect(self, frame_bgr: np.ndarray) -> list[Block]:
         """返回画面里所有像物块的色块，按面积从大到小（近的在前）。
 
-        深蓝和浅蓝在光照下经常是同一个物体的暗部/亮部：如果分别找轮廓，
-        同一个物料会出两个框（甚至两个颜色各一个）。所以先把两张蓝色掩膜
-        合并成一张 blue 掩膜找轮廓，一个蓝色物体只出一个框；轮廓颜色再按
-        bbox 内蓝色像素的 V 中位数分深蓝/浅蓝。绿/红/黄仍按各色掩膜找。
+        深蓝和浅蓝在光照下经常是同一个物体的暗部/亮部：先把两张蓝色掩膜
+        合并成一张 blue 掩膜找轮廓，一个蓝色物体只出一个框；再按轮廓内部
+        蓝色像素的色相 H 中位数分深蓝/浅蓝（H 抗光照/阴影/曝光波动）。
         """
         h, w = frame_bgr.shape[:2]
         min_area = max(1, int(w * h * self.min_area_frac))
         hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-        masks = self.masks(frame_bgr)
+        masks = self._masks_from_hsv(hsv)
         found: list[Block] = []
 
         def add_contours(mask: np.ndarray, color: str) -> None:
@@ -506,19 +602,28 @@ class BlockDetector:
                 # 右边缘那个 cx≈1222 的绿色假框就是这种情况。
                 if x <= 2 or y <= 2 or x + bw >= w - 2 or y + bh >= h - 2:
                     continue
+                median_h = None
+                median_s = None
                 median_v = None
                 if color in ("darkblue", "lightblue"):
-                    # 用轮廓内部、不是 bbox：bbox 会把阴影/背景算进去，
-                    # 浅蓝物体常常因此被误判成深蓝。
-                    interior = np.zeros(mask.shape, np.uint8)
-                    cv2.drawContours(interior, [contour], -1, 255, -1)
-                    pixels = hsv[interior > 0]
+                    # 只在紧裁 ROI 内画轮廓掩膜，既省内存又排除背景/阴影/顶孔干扰
+                    roi_mask = np.zeros((bh, bw), np.uint8)
+                    shifted = contour - np.array([[[x, y]]], dtype=contour.dtype)
+                    cv2.drawContours(roi_mask, [shifted], -1, 255, -1)
+                    roi_hsv = hsv[y : y + bh, x : x + bw]
+                    pixels = roi_hsv[roi_mask > 0]
                     if pixels.size:
-                        ok_px = (pixels[:, 0] >= 80) & (pixels[:, 0] <= 130) & \
-                                (pixels[:, 1] >= 60) & (pixels[:, 2] >= 20)
-                        vals = pixels[ok_px, 2]
-                        if vals.size:
-                            median_v = float(np.median(vals))
+                        ok_px = (
+                            (pixels[:, 0] >= 80)
+                            & (pixels[:, 0] <= 130)
+                            & (pixels[:, 1] >= 60)
+                            & (pixels[:, 2] >= 20)
+                        )
+                        valid = pixels[ok_px]
+                        if valid.size:
+                            median_h = float(np.median(valid[:, 0]))
+                            median_s = float(np.median(valid[:, 1]))
+                            median_v = float(np.median(valid[:, 2]))
                 found.append(
                     Block(
                         color=color,
@@ -529,6 +634,8 @@ class BlockDetector:
                         area=int(area),
                         fill=fill,
                         median_v=median_v,
+                        median_h=median_h,
+                        median_s=median_s,
                     )
                 )
 

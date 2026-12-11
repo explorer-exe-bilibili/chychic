@@ -825,6 +825,40 @@ def main() -> int:
     else:
         print(f"  SKIP  没有 {shot_path}（不影响其它测试）")
 
+    # ---- 12b. 实拍带底部车体保险杠遮挡的 D 区画面回归 ------------------
+    bumper_path = HOST / "logs" / "ring_lab" / "pc_d_live_bumper.jpg"
+    if bumper_path.is_file():
+        try:
+            import cv2
+            import teleop
+
+            bumper_img = cv2.imread(str(bumper_path))
+        except Exception:
+            bumper_img = None
+        if bumper_img is not None:
+            bumper_1280 = cv2.resize(bumper_img, (1280, 720), interpolation=cv2.INTER_LINEAR)
+            b_lane = detect_dual_lanes(bumper_1280)
+            b_dual = (
+                b_lane is not None
+                and b_lane.left is not None
+                and b_lane.right is not None
+            )
+            check("实拍车体遮挡D区：左右两条边界都输出", b_dual, describe(b_lane))
+            if b_lane is not None:
+                check(
+                    "实拍车体遮挡D区：严格模式通过（teleop._strict_lanes）",
+                    teleop._strict_lanes(b_lane) is not None,
+                    describe(b_lane),
+                )
+                check(
+                    "实拍车体遮挡D区：左右点均 >=20 且在车体上方",
+                    len(b_lane.left_pts) >= 20
+                    and len(b_lane.right_pts) >= 20
+                    and b_lane.left_pts[-1][1] < 0.85 * 720
+                    and b_lane.right_pts[-1][1] < 0.85 * 720,
+                    f"lpts={len(b_lane.left_pts)} rpts={len(b_lane.right_pts)}",
+                )
+
     # ---- 13. 计时：1280x720 目标 < 20 ms ------------------------------
     times: list[float] = []
     for _ in range(5):                                # 预热，别把首次 import 算进去

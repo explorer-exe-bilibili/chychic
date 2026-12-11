@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import math
 import sys
 import time
 from pathlib import Path
@@ -147,6 +148,233 @@ def main() -> int:
         "material", near=0.5, visible_all=False, center_tol=0.03, timeout=0.6
     )
     check("B 区单物料应到位", bool(res), f"reason={res.reason}")
+
+    # 5. _three_features 去重 + 前景尺度过滤 + 编号环优先
+    dup_snap = {
+        "w": 1280,
+        "h": 720,
+        "blocks": [
+            {**block("green", -0.4), "width": 160.0, "height": 120.0},
+            {**block("green", -0.3), "width": 140.0, "height": 110.0},
+            {**block("darkblue", 0.0), "width": 130.0, "height": 110.0},
+            {**block("lightblue", 0.4), "width": 120.0, "height": 100.0},
+            {**block("lightblue", 0.8), "width": 30.0, "height": 30.0},
+        ],
+        "rings": [
+            ring(0, -0.8, radius=145.0),
+            ring(1, -0.4, radius=120.0),
+            ring(2, 0.0, radius=120.0),
+            ring(3, 0.4, radius=120.0),
+        ],
+    }
+    mat_feats = api._three_features(
+        dup_snap, "material", ["green", "darkblue", "lightblue"], None
+    )
+    check(
+        "物料三特征按颜色去重不漏第三色",
+        [f["color"] for f in mat_feats] == ["green", "darkblue", "lightblue"],
+        f"colors={[f['color'] for f in mat_feats]}",
+    )
+    ring_feats = api._three_features(dup_snap, "ring", None, None)
+    check(
+        "圆环三特征优先 1/2/3 编号环而非 #?",
+        [f["number"] for f in ring_feats] == [1, 2, 3],
+        f"nums={[f['number'] for f in ring_feats]}",
+    )
+
+    # 6. visible_all=True 远距缺左环 #1 应向左找（w > 0），缺右环 #3 应向右找（w < 0）
+    ctl_miss1 = FakeCtl([ring(2, -0.3, radius=60.0, dist=400.0), ring(3, 0.2, radius=60.0, dist=400.0)])
+    api.bind(ctl_miss1)
+    api.align_three("ring", near_mm=250.0, near=0.13, visible_all=True, timeout=0.06)
+    check(
+        "缺 #1 时原地左转找回左环",
+        any(abs(v) < 1e-9 and w > 0.1 for v, w in ctl_miss1.calls),
+        f"calls={ctl_miss1.calls[:3]}",
+    )
+    ctl_miss3 = FakeCtl([ring(1, -0.2, radius=60.0, dist=400.0), ring(2, 0.3, radius=60.0, dist=400.0)])
+    api.bind(ctl_miss3)
+    api.align_three("ring", near_mm=250.0, near=0.13, visible_all=True, timeout=0.06)
+    check(
+        "缺 #3 时原地右转找回右环",
+        any(abs(v) < 1e-9 and w < -0.1 for v, w in ctl_miss3.calls),
+        f"calls={ctl_miss3.calls[:3]}",
+    )
+    # 实拍视频 f_0000：车大右歪把 #3 顶出画面上边（#1/-0.50, #2/-0.13 贴顶且偏左），应左转而非右转
+    ctl_top3 = FakeCtl([
+        {**ring(1, -0.50, radius=75.0, dist=300.0), "cy": 252.0},
+        {**ring(2, -0.13, radius=65.0, dist=370.0), "cy": 122.0},
+    ])
+    api.bind(ctl_top3)
+    api.align_three("ring", near_mm=200.0, near=0.13, visible_all=True, timeout=0.06)
+    check(
+        "右歪把 #3 顶出上边时应左转回正",
+        any(abs(v) < 1e-9 and w > 0.1 for v, w in ctl_top3.calls),
+        f"calls={ctl_top3.calls[:3]}",
+    )
+    # 实拍图一：中环居中但三环连线明显倾斜（~6°），不应误判到位
+    ctl_tilt = FakeCtl([
+        {**ring(1, -0.50, radius=130.0, dist=195.0), "cy": 270.0},
+        {**ring(2, 0.00, radius=130.0, dist=195.0), "cy": 300.0},
+        {**ring(3, 0.50, radius=130.0, dist=195.0), "cy": 330.0},
+    ])
+    api.bind(ctl_tilt)
+    res_tilt = api.align_three(
+        "ring", near_mm=200.0, near=0.13, visible_all=True, center_tol=0.03, timeout=0.08
+    )
+    check(
+        "三环倾斜约 6° 时不应判到位",
+        not bool(res_tilt),
+        f"reason={res_tilt.reason}",
+    )
+
+    # 7. 3D 斜装相机闭环运动学收敛回归（含 C 区圆环 + B 区物料 + 缺失恢复）
+    class Sim3DCtl:
+        def __init__(self, x_mm: float, y_mm: float, phi_deg: float, kind: str = "ring"):
+            self.x = float(x_mm)
+            self.y = float(y_mm)
+            self.phi = math.radians(phi_deg)
+            self.kind = kind
+            self.enc_l = 0.0
+            self.enc_r = 0.0
+            self.dt = 0.02
+            self.history: list[tuple[float, float, float, float, float]] = []
+            self.fx = 1280.0 * 0.5 * api._norm_focal(1280)
+            self.fy = self.fx
+            self.pitch = math.radians(38.0)
+            self.h_cam = 180.0
+
+        def running(self) -> bool:
+            return True
+
+        def halt(self) -> None:
+            pass
+
+        def set_note(self, text: str) -> None:
+            pass
+
+        def enc(self) -> tuple[int, int]:
+            return (int(self.enc_l), int(self.enc_r))
+
+        def yaw(self) -> tuple[float, float]:
+            return (math.degrees(-self.phi), 0.01)
+
+        def go(self, v: float, w: float) -> None:
+            v_mm = float(v) * 1000.0
+            self.x += v_mm * math.sin(self.phi) * self.dt
+            self.y += v_mm * math.cos(self.phi) * self.dt
+            self.phi -= float(w) * self.dt
+            ds = v_mm * self.dt
+            self.enc_l += ds * 7.3579
+            self.enc_r += ds * 7.3579
+            self.history.append((self.x, self.y, math.degrees(self.phi), float(v), float(w)))
+
+        def snapshot(self) -> dict:
+            cp, sp = math.cos(self.phi), math.sin(self.phi)
+            ct, st = math.cos(self.pitch), math.sin(self.pitch)
+            w_img, h_img = 1280.0, 720.0
+            rings_out, blocks_out = [], []
+            colors = ("green", "darkblue", "lightblue")
+            for idx, tx in enumerate((-150.0, 0.0, 150.0), start=1):
+                dx = tx - self.x
+                dy = -self.y
+                xr = dx * cp - dy * sp
+                yr = dx * sp + dy * cp
+                zr = -self.h_cam
+                xc = xr
+                yc = -yr * st - zr * ct
+                zc = yr * ct - zr * st
+                if zc < 60.0 or yr < 60.0:
+                    continue
+                cx = w_img * 0.5 + self.fx * xc / zc
+                cy = h_img * 0.5 + self.fy * yc / zc
+                u = (cx - w_img * 0.5) / (w_img * 0.5)
+                if abs(u) > 0.96 or cy < 10.0 or cy > h_img - 10.0:
+                    continue
+                if self.kind == "ring":
+                    rings_out.append({
+                        "number": idx, "cx": cx, "cy": cy,
+                        "radius": 47.5 * self.fx / zc, "circles": 6,
+                        "score": 0.9, "offset": u, "dist": max(50.0, yr - 47.5),
+                    })
+                else:
+                    w_px = 55.0 * self.fx / zc
+                    h_px = 95.0 * self.fy / zc
+                    blocks_out.append({
+                        "color": colors[idx - 1], "cx": cx, "cy": cy - h_px * 0.5,
+                        "width": w_px, "height": h_px, "area": w_px * h_px,
+                        "fill": 0.8, "offset": u, "bottom": cy,
+                    })
+            if self.kind == "material" and blocks_out:
+                blocks_out.append({
+                    "color": "green", "cx": 1200.0, "cy": 200.0, "width": 40.0,
+                    "height": 55.0, "area": 2200.0, "fill": 0.7,
+                    "offset": 0.875, "bottom": 227.5,
+                })
+            return {"w": 1280, "h": 720, "rings": rings_out, "blocks": blocks_out, "tags": []}
+
+    orig_sleep = api.time.sleep
+    orig_mono = api.time.monotonic
+    sim_clk = [0.0]
+    try:
+        api.time.sleep = lambda dt: sim_clk.__setitem__(0, sim_clk[0] + dt)
+        api.time.monotonic = lambda: sim_clk[0]
+        scenarios = [
+            ("闭环 C 区左偏 80mm", -80.0, -500.0, 0.0, "ring"),
+            ("闭环 C 区右偏 120mm 斜对 #2", 120.0, -450.0, -15.0, "ring"),
+            ("闭环 C 区开局缺 #1 找回收敛", -40.0, -420.0, 26.0, "ring"),
+            ("闭环 C 区大偏角实拍姿态不死锁", -125.0, -315.0, 37.0, "ring"),
+            ("闭环 B 区右偏 90mm 锁中不漂移", 90.0, -450.0, -12.0, "material"),
+        ]
+        for label, x0, y0, phi0, kind in scenarios:
+            sim_clk[0] = 0.0
+            sctl = Sim3DCtl(x0, y0, phi0, kind=kind)
+            api.bind(sctl)
+            if kind == "ring":
+                sres = api.align_three(
+                    "ring", near_mm=250.0, near=0.13, k_skew=0.7,
+                    visible_all=True, timeout=30.0,
+                )
+            else:
+                sres = api.align_three(
+                    "material", colors=["green", "darkblue", "lightblue"],
+                    near=0.62, speed=0.05, timeout=40.0,
+                )
+            ws = [h[4] for h in sctl.history if h[3] > 0.01]
+            flips = sum(1 for i in range(1, len(ws)) if ws[i] * ws[i - 1] < -1e-4)
+            end_x, end_phi = sctl.x, math.degrees(sctl.phi)
+            check(
+                label,
+                bool(sres) and abs(end_x) <= 18.0 and abs(end_phi) <= 3.5 and flips <= 3,
+                f"ok={bool(sres)} reason={sres.reason} x={end_x:+.1f}mm phi={end_phi:+.1f}deg flips={flips}",
+            )
+
+        # 8. go_mm 直行航向保持（模拟右轮比左轮快 20%，直走 205mm 航向漂移应 < 1.5°）
+        class AsymCtl:
+            def __init__(self):
+                self.el = 0.0
+                self.er = 0.0
+                self.dt = 0.02
+            def running(self): return True
+            def halt(self): pass
+            def set_note(self, s): pass
+            def enc(self): return (int(self.el), int(self.er))
+            def yaw(self): return (0.0, 1e9)
+            def go(self, v, w):
+                vl = float(v) - float(w) * 0.237 * 0.5
+                vr = float(v) + float(w) * 0.237 * 0.5
+                # 右轮偏快 20%
+                self.el += vl * self.dt * 7357.9
+                self.er += vr * 1.20 * self.dt * 7357.9
+        sim_clk[0] = 0.0
+        actl = AsymCtl()
+        api.bind(actl)
+        enc0 = api.enc()
+        api.go_mm(205.0, v=0.05)
+        drift = abs(api.turned_deg(enc0))
+        check("go_mm 右轮偏快 20% 仍保持直行(<1.5°)", drift < 1.5, f"drift={drift:.2f}deg")
+    finally:
+        api.time.sleep = orig_sleep
+        api.time.monotonic = orig_mono
 
     print()
     if failures:

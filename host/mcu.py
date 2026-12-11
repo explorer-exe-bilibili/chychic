@@ -41,6 +41,7 @@ class MCU:
         self.mode = p.MODE_IDLE
         self._last_ping = 0.0
         self._last_rx = 0.0
+        self._last_mode_tx = 0.0
 
     # -- 收发 ---------------------------------------------------------
     def poll(self) -> list[p.State]:
@@ -63,9 +64,18 @@ class MCU:
 
     # -- 模式 ---------------------------------------------------------
     def set_mode(self, mode: int) -> None:
-        if mode != self.mode:
+        now = time.monotonic()
+        # 除本地缓存外，还要核对下位机遥测实际模式：BLE 重连/看门狗跳闸/丢包后
+        # 下位机可能退回 IDLE/ESTOP，而本地 self.mode 仍缓存着 MANUAL，必须自动补发。
+        actual = self.state.mode if self.state is not None else None
+        need_resend = (
+            mode != self.mode
+            or (actual is not None and actual != mode and (now - self._last_mode_tx) >= 0.25)
+        )
+        if need_resend:
             self.link.send_mode(mode)
             self.mode = mode
+            self._last_mode_tx = now
 
     def start_line_follow(self) -> None:
         """把控制权交给 MCU 的循迹模块。"""

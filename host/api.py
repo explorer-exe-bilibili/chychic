@@ -287,7 +287,13 @@ def go_mm(mm: float, v: float = 0.15, w: float = 0.0,
             break
         # 最后一段减速，但留一档不低于死区；快到时最多给 40%
         factor = max(0.4, min(1.0, remain / 60.0))
-        _c().go(sign * speed * factor, w)
+        w_cmd = float(w)
+        if abs(w_cmd) < 1e-6:
+            # 编码器航向保持：左右轮速不均（如右轮偏快导致直行左偏）时自动纠偏
+            drift_deg = turned_deg(enc0)
+            if abs(drift_deg) > 0.3:
+                w_cmd = max(-0.35, min(0.35, -2.5 * math.radians(drift_deg)))
+        _c().go(sign * speed * factor, w_cmd)
         time.sleep(0.02)
 
     _c().go(0.0, 0.0)
@@ -688,6 +694,15 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
     def elapsed() -> float:
         return time.monotonic() - t0
 
+    def spin_w(w: float, floor: float = 0.28) -> float:
+        """原地转向时跨过底盘静摩擦死区，避免给 0.05 rad/s 轮子纹丝不动。"""
+        if abs(w) < 1e-4:
+            return 0.0
+        lo = min(float(floor), float(w_max))
+        if abs(w) < lo:
+            return lo if w > 0.0 else -lo
+        return w
+
     def turn_in_place(w: float, seconds: float) -> None:
         """原地转一小段；用于横向偏差的三点掉头。"""
         until = time.monotonic() + max(0.0, float(seconds))
@@ -709,17 +724,23 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                 _c().go(0.0, 0.0)
                 note(f"{name}：目标丢了")
                 return AlignResult(False, "lost", last_err, retries, elapsed())
-            _c().go(0.0, search_w)      # 原地慢慢扫，像回充时找底座
+            sw = -abs(search_w) if last_err > 0.05 else abs(search_w)
+            _c().go(0.0, sw)            # 原地慢慢扫，优先朝目标消失的那一侧找
         else:
             lost_at = None
             err = float(target["offset"])
-            last_err = err
+            aim_err = float(target.get("aim_err", err))
+            last_err = aim_err
             try:
                 close = bool(done(target))
             except Exception:  # noqa: BLE001
                 close = False
 
-            if close and bool(target.get("aligned", True)) and abs(err) <= center_tol:
+            is_aligned = (
+                bool(target["aligned"]) if "aligned" in target
+                else abs(err) <= center_tol
+            )
+            if close and is_aligned:
                 ok += 1
                 rotating_since = None
                 _c().go(0.0, 0.0)       # 等连续帧数达标时先停住，别再往前蹭
@@ -728,13 +749,40 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                     return AlignResult(True, "ok", err, retries, elapsed())
             elif close:
                 # 距离到了但没对正：**一步都不能往前**。
-                # 偏得少 → 原地转正（纯航向误差，转一下就回来）；
-                # 偏得多 → 转正没用（横向挪不过去），必须**退开一段**，
-                # 退的时候反打方向盘，退完再让正常接近段带方向挪过去。
+                # 纯航向误差（三点都在视野里且横向已对齐）→ 轻转回正（朝画面中线转，
+                # 不会把靶标转出视野）；否则存在真实横向偏差 → 直接三点掉头退开重来。
                 ok = 0
-                # 贴脸距离不要原地转：实测转 1.2s 会把剩下的靶标转出视野，
-                # 反而丢目标。先退开，退的这段时间视野会变宽，再修正/接近。
+                pure_yaw = bool(target.get("pure_yaw", False))
+                now_ts = time.monotonic()
+                if pure_yaw:
+                    if rotating_since is None:
+                        rotating_since = now_ts
+                        note(f"{name}：距离已到，纯航向微偏（{aim_err:+.2f}），点动转正")
+                    if now_ts - rotating_since < max(rotate_time, 2.4):
+                        # 视觉约 5~6Hz（170~200ms/帧），连续转会直接跨过 0° 窗口。
+                        # 改为“小脉冲点动（0.07~0.16s）+ 停稳 0.24s 等清晰帧”闭环微调。
+                        yaw_now = float(target.get("yaw_err", 0.0))
+                        # u2 已居中但仍有残余倾斜时，按 -yaw_now 方向微调把三环拉平
+                        rot_err = aim_err if abs(aim_err) >= 0.025 else -yaw_now
+                        if abs(rot_err) >= 0.012:
+                            w_step = spin_w(_steer(rot_err, w_gain, min(w_max, 0.36)), floor=0.28)
+                            pulse_s = min(0.16, max(0.07, abs(rot_err) * 0.65))
+                            turn_in_place(w_step, pulse_s)
+                        # 停稳等一帧无模糊新画面
+                        wait_until = time.monotonic() + 0.24
+                        while time.monotonic() < wait_until:
+                            alive()
+                            _c().go(0.0, 0.0)
+                            if elapsed() > timeout:
+                                note(f"{name}：超时")
+                                return AlignResult(False, "timeout", last_err, retries, elapsed())
+                            time.sleep(0.02)
+                        continue
                 rotating_since = None
+                if elapsed() > timeout:
+                    _c().go(0.0, 0.0)
+                    note(f"{name}：超时")
+                    return AlignResult(False, "timeout", last_err, retries, elapsed())
                 if not backoff or retries >= backoff_max:
                     _c().go(0.0, 0.0)
                     note(f"{name}：太近了还没对准（off={err:+.2f}），停")
@@ -744,36 +792,60 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                 note(f"{name}：贴太近没对正（off={err:+.2f}），退 {backoff_mm:.0f}mm 重来"
                      f"（{retries}/{backoff_max}）")
                 # 横向偏差时：先原地反打一个可见的小角度，再**直着**倒车。
-                # 直退时车尾会沿着反打后的航向横向移动；原地转本身不改横向，
-                # 但它是直退前必须的“掉头”一步，幅度约 0.5~1.2s * 0.4 ≈ 16~27°。
-                basis = float(target.get("skew", 0.0))
+                # 直退时车尾会沿着反打后的航向横向移动；退完再反向转回，形成三点掉头。
+                if "lat_basis" in target:
+                    basis = float(target["lat_basis"])
+                else:
+                    basis = float(target.get("skew", 0.0))
                 if abs(basis) < 1e-6 and int(target.get("count", 3)) < 3:
-                    # 只看到 1~2 个时 skew 恒为 0，用可见目标的真实 offset 当反打方向。
-                    basis = err
+                    # 只看到 1~2 个时无三点横向估计，用可见目标的真实 offset 当反打方向。
+                    basis = aim_err
                 lateral_backoff = abs(basis) > max(center_tol * 1.5, 0.04)
+                yaw_now = float(target.get("yaw_err", 0.0))
                 if lateral_backoff:
-                    # 角度随横向误差放大：0.08 约 0.9s*0.4≈20°，170mm 直退
-                    # 能横移约 58mm；退完再反打回原航向，形成三点掉头。
-                    turn_w = 0.40 if basis > 0 else -0.40
-                    turn_time = min(1.20, max(0.70, 0.50 + 5.0 * abs(basis)))
+                    turn_w = 0.45 if basis > 0 else -0.45
+                    # 若当前航向与反打方向相反（如车偏左却朝右斜），必须先把当前歪角
+                    # 转回 0 再多打一个侧移角，否则直退会越退越偏；退完只转回侧移角即可对正。
+                    unwind = abs(yaw_now) if (basis * yaw_now > 0.0) else 0.0
+                    extra = min(0.38, max(0.10, 0.90 * abs(basis)))
+                    turn_time = min(2.00, (unwind + extra) / abs(turn_w))
+                    back_time = min(0.95, extra / abs(turn_w))
                     note(f"{name}：横向偏 {basis:+.2f}，先反打 {turn_time:.2f}s 再倒车")
                     turn_in_place(turn_w, turn_time)
                 go_mm(-abs(backoff_mm), v=abs(backoff_v), w=0.0,
                       timeout=abs(backoff_mm) / 1000.0 / abs(backoff_v) * 3.0 + 2.0)
                 if lateral_backoff:
-                    note(f"{name}：退完转回航向再接近")
-                    turn_in_place(-turn_w, turn_time)
+                    # 退完先停稳看一帧：若退后本身已经基本拉平（|yaw|<=0.04），别盲目转回又转歪
+                    settle_until = time.monotonic() + 0.20
+                    while time.monotonic() < settle_until:
+                        alive()
+                        _c().go(0.0, 0.0)
+                        time.sleep(0.02)
+                    after = get()
+                    already_flat = (
+                        after is not None
+                        and int(after.get("count", 0)) >= 3
+                        and abs(float(after.get("yaw_err", 1.0))) <= 0.04
+                    )
+                    if not already_flat:
+                        note(f"{name}：退完转回航向再接近")
+                        turn_in_place(-turn_w, back_time)
                 continue
             else:
                 ok = 0
                 rotating_since = None
-                if abs(err) > aim_first:
-                    # 偏这么多还往前开，叉子会擦着物料过去：先原地把目标转进
-                    # 视野中间（横移修不了，但至少不会一边前进一边蹭）
-                    _c().go(0.0, _steer(err, w_gain, w_max))
+                if bool(target.get("hold_still", False)):
+                    # 寻环暂停窗：停稳 0.2s 消除运动模糊，让视觉抓一帧清晰图像
+                    _c().go(0.0, 0.0)
+                elif abs(aim_err) > aim_first:
+                    # 偏这么多还往前开容易把目标甩出视野或蹭倒：原地按 aim_err 把
+                    # 目标转回视野内（不能用 err，否则对接律 err≈0 会和 v=0 死锁）。
+                    w_lim = float(target.get("spin_max", w_max))
+                    _c().go(0.0, spin_w(_steer(aim_err, w_gain, w_lim)))
                 else:
-                    # 偏得多就少给前进速度，先把车头摆正
-                    v = speed * (1.0 - 0.75 * min(1.0, abs(err) / 0.5))
+                    # 偏得多就减速，但保留底盘最小起步速度，避免卡在死区里不动
+                    v = speed * (1.0 - 0.70 * min(1.0, abs(err) / 0.55))
+                    v = max(min(speed, 0.05), v)
                     _c().go(v, _steer(err, w_gain, w_max))
 
         if elapsed() > timeout:
@@ -914,24 +986,67 @@ def align_ring(number: int | None = None, radius_frac: float = 0.18,
 def _three_features(snap: dict, kind: str, colors, numbers):
     """挑出最多三个特征，按画面横坐标从左到右排好。
 
-    物料取最宽（最近）的三个，环取半径最大的三个；取完再按 cx 排序，
-    所以返回顺序是「左、中、右」。返回长度 1~3，看不见就是空列表。
+    物料优先按颜色去重（每种颜色取最宽的那个，避免同色误检挤掉第三种颜色）；
+    圆环优先取已编号的环（每个环号取半径最大/置信度最高的那个，避免 #? 挤掉
+    1/2/3 号环）。取完再按 cx 排序，返回顺序是「左、中、右」，长度 0~3。
     """
     if kind == "material":
         cand = [b for b in snap["blocks"] if colors is None or b["color"] in colors]
-        cand.sort(key=lambda f: f["width"], reverse=True)
-    else:
-        cand = [r for r in snap["rings"] if numbers is None or r["number"] in numbers]
-        cand.sort(key=lambda f: f["radius"], reverse=True)
-    return sorted(cand[:3], key=lambda f: f["cx"])
+        if not cand:
+            return []
+        cand.sort(key=lambda f: float(f["width"]), reverse=True)
+        best_sz = max(float(cand[0]["width"]), float(cand[0].get("height", 0.0)))
+        cand = [
+            b for b in cand
+            if max(float(b["width"]), float(b.get("height", 0.0))) >= 0.45 * best_sz
+        ]
+        chosen = []
+        seen_colors: set[str] = set()
+        leftovers = []
+        for b in cand:
+            c = str(b.get("color", ""))
+            if c and c not in seen_colors:
+                seen_colors.add(c)
+                chosen.append(b)
+            else:
+                leftovers.append(b)
+        if len(chosen) < 3 and (colors is None or len(colors) <= 1):
+            chosen.extend(leftovers[: 3 - len(chosen)])
+        return sorted(chosen[:3], key=lambda f: float(f["cx"]))
+
+    cand = [r for r in snap["rings"] if numbers is None or r["number"] in numbers]
+    if not cand:
+        return []
+    cand.sort(
+        key=lambda f: (float(f["radius"]), float(f.get("score", 0.0))),
+        reverse=True,
+    )
+    best_r = float(cand[0]["radius"])
+    cand = [r for r in cand if float(r["radius"]) >= 0.45 * best_r]
+    numbered = []
+    unnumbered = []
+    seen_nums: set[int] = set()
+    for r in cand:
+        num = int(r.get("number") or 0)
+        if num > 0:
+            if num not in seen_nums:
+                seen_nums.add(num)
+                numbered.append(r)
+        else:
+            unnumbered.append(r)
+    chosen = numbered[:3]
+    if len(chosen) < 3:
+        chosen.extend(unnumbered[: 3 - len(chosen)])
+    return sorted(chosen[:3], key=lambda f: float(f["cx"]))
 
 
 def _mean_skew(feats) -> tuple[float, float]:
-    """三个特征 → ``(整体偏移, 横向偏差)``；不足三个时退化处理。
+    """三个特征 → ``(整体偏移, 透视不对称 skew)``；不足三个时退化处理。
 
-    推导见本文件的 ``_mean_skew()``（就是下面这段）：旋转（航向）误差对三个点是同一个值，所以
-    ``中 − (左+右)/2`` 把它减掉了，只剩横向平移；``(左+中+右)/3`` 则是
-    横向和平移的混合。
+    透视几何下，三个等距共线目标的画面坐标 ``(u1, u2, u3)`` 满足：
+    ``skew = u2 − (u1 + u3)/2 ≈ (s² / f_n) · cos(pitch) · tan(phi)``，
+    反映车身相对目标连线的**航向角 phi**（车头偏右时左近右远、skew > 0）；
+    而纯横向平移（phi = 0）时三点等深，skew = 0，只有 ``u2 ≈ -f_n · x / Z``。
     """
     offs = [float(f["offset"]) for f in feats]
     if len(offs) >= 3:
@@ -942,6 +1057,21 @@ def _mean_skew(feats) -> tuple[float, float]:
     return 0.0, 0.0
 
 
+def _norm_focal(frame_w: int) -> float:
+    """归一化焦距 ``fx / (W/2)``，用于把像素偏移换算成角度（弧度）。"""
+    try:
+        from vision import distance as _distance
+
+        calib = _distance.load()
+        if calib is not None and frame_w > 0:
+            fx = calib.for_width(frame_w)
+            if fx > 0:
+                return max(0.5, min(3.0, fx / (frame_w / 2.0)))
+    except Exception:  # noqa: BLE001
+        pass
+    return 1.20
+
+
 def align_three(kind: str = "material", colors=None, numbers=None,
                 near: float | None = None, near_mm: float | None = None,
                 target: float = 0.0, visible_all: bool = False,
@@ -949,24 +1079,22 @@ def align_three(kind: str = "material", colors=None, numbers=None,
                 k_mean: float = 0.5, k_skew: float = 1.0) -> AlignResult:
     """**三个特征一起对准**：B 区三个物料 ↔ 叉子三个凹槽，C 区三个环 ↔ 三个内圈。
 
-    为什么不能只对中间那个：车歪着的时候中间那个照样可能落在画面正中，
-    但左右两边已经偏了，进叉时中间进得去、两边蹭倒。三个点能把两种误差
-    分开（推导在本文件 ``_mean_skew()`` 的文档字符串里）：
+    为什么不能只对中间那个：车在左侧斜对着中间目标时 ``u2 ≈ 0``，但车身相对
+    三个目标的连线有航向角 ``phi``，直着往前开只会斜插进去。
 
-    =========================== ====================================
-    量                          含义
-    =========================== ====================================
-    ``mean = (左+中+右)/3``      横向偏移 + 航向偏差的混合
-    ``skew = 中 − (左+右)/2``    只剩横向偏移（航向那项被减掉了）
-    heading = mean - skew     航向偏差
-    =========================== ====================================
+    三点共线在斜装相机下同时给出两个互补的航向线索：
 
-    转向量按主导项取：|heading| >= |skew| 时用 k_mean*heading，
-    否则用 k_skew*skew。不能把两项加权成一个标量再判到位：正横向
-    +负航向会互相抵消，车明明歪着也会落进 center_tol。停车要求
-    |skew| <= center_tol 且 |heading| <= center_tol。
-    只看到两个时退化成一条线（skew 记 0），只看到一个就等同于单目标对准，
-    所以部分被挡住也能继续。
+    * 水平透视不对称：``f_n · skew / s² ≈ cos(pitch) · tan(phi)``
+    * 画面连线倾角：``tilt = -(y3 − y1) / (x3 − x1) ≈ sin(pitch) · tan(phi)``
+
+    两者平方和开方得到与相机俯角无关的航向角估计 ``yaw_est ≈ tan(phi)``，再
+    结合中心目标视角 ``u2 / f_n ≈ -x/Z - phi`` 分离出归一化横向偏差
+    ``lat_est = -(u2/f_n + yaw_est) ≈ x/Z``。
+
+    接近段采用平滑非完整对接律 ``err = k_a · (u2/f_n) + k_p · yaw_est``
+    （保证 ``0 < k_p < k_a``），无分段跳变、不左右打摆，前进时横向误差按
+    ``(Z/Z0)^α (α > 1)`` 自然收敛到 0；到位判据要求 ``|u2|``、``|skew|``、
+    ``|yaw_est|`` 同时落进容差，避免横向与航向互相抵消。
 
     参数
     ----
@@ -977,14 +1105,14 @@ def align_three(kind: str = "material", colors=None, numbers=None,
               圆环是**中间那个的半径/画面高**（默认 0.18）
     near_mm : 圆环专用：有地面标定时直接按**真实距离**（毫米）停，比半径比例直
               观。给了它就用距离，没标定自动退回 ``near``
-    k_skew  : 横向偏差增益（最敏感，先调这个）
-    k_mean  : 航向偏差增益（heading 主导时用）
+    k_skew  : 航向矫正权重（内部限幅在稳定区间 ``< 0.7·k_a`` 内）
+    k_mean  : 中心对准权重
     visible_all : True = 必须三个都看见才继续（C 区三个环用）；
                   False（默认）= 只看见 1~2 个也继续（B 区物料被挡时用）。
 
     返回
     ----
-    :class:`AlignResult`；够近了还没对正会**先退后重对**，不会往前顶。
+    :class:`AlignResult`；够近了还没对正会**先原地微调或退后重对**，不会往前顶。
 
     用法（B 区，一次铲三个）：
         res = align_three("material", colors=order, near=0.62)
@@ -993,6 +1121,33 @@ def align_three(kind: str = "material", colors=None, numbers=None,
     """
     is_mat = kind == "material"
     near = (0.62 if is_mat else 0.18) if near is None else float(near)
+    # 稳定对接律增益：保证 0 <= k_p <= 0.70 * k_a，前进段必然横向+航向双收敛
+    k_a = max(1.0, min(2.4, 3.2 * float(k_mean)))
+    k_p = max(0.0, min(0.70 * k_a, 0.95 * float(k_skew)))
+    yaw_tol = max(float(center_tol) * 1.6, 0.050)
+    tilt_tol = 0.028
+
+    f_n_cache: list[float | None] = [None]
+    yaw_filt: list[float | None] = [None]
+    last_get_ts: list[float] = [0.0]
+    mid_key: list = [None]
+    # 寻环防糊状态：[上一次满三环时刻, 本轮缺环起始时刻, 是否刚从满三环掉出来]
+    seen3_ts: list[float] = [-1e9]
+    miss_start_ts: list[float | None] = [None]
+    miss_pause_first: list[bool] = [False]
+
+    def feat_key(f):
+        if is_mat:
+            return f.get("color") or None
+        num = int(f.get("number") or 0)
+        return num if num > 0 else None
+
+    def pick_ref(feats):
+        if mid_key[0] is not None:
+            for f in feats:
+                if feat_key(f) == mid_key[0]:
+                    return f
+        return min(feats, key=lambda f: abs(float(f["offset"]) - target))
 
     def size_of(f) -> float:
         if is_mat:
@@ -1000,56 +1155,224 @@ def align_three(kind: str = "material", colors=None, numbers=None,
         return float(f["radius"]) / float(_frame_h())
 
     def get():
+        now = time.monotonic()
+        if now - last_get_ts[0] > 0.25:
+            yaw_filt[0] = None
+            miss_start_ts[0] = None
+        last_get_ts[0] = now
+
         snap = snapshot()
+        fh = float(snap.get("h") or _frame_h())
+        if f_n_cache[0] is None:
+            f_n_cache[0] = _norm_focal(int(snap.get("w") or _frame_w()))
+        f_n = float(f_n_cache[0])
+
         feats = _three_features(snap, "material" if is_mat else "ring", colors, numbers)
         if not feats:
+            yaw_filt[0] = None
+            miss_start_ts[0] = None
             return None
+
         if visible_all and len(feats) < 3:
-            # 远/中距只看到 1~2 个：多半是车偏出去了，先当「很偏」触发退后重对。
-            # 但近距离铲子会先挡住最下面的靶标，这时不能再退/转——挑离参考位置
-            # 最近的那个，用它的真实 offset 继续 settle，让 close 分支把车停住。
-            ref = min(feats, key=lambda f: abs(float(f["offset"]) - target))
+            yaw_filt[0] = None
+            # 近距离铲子可能会遮住边上的环：此时用离参考位置最近的那个 settle 停住。
+            ref = pick_ref(feats)
             size = size_of(ref)
             dist = _ring_dist(ref) if not is_mat else None
-            close = (dist is not None and near_mm is not None
-                     and float(dist) <= float(near_mm) * 0.85) or size >= near * 1.05
-            if close:
-                err = float(ref["offset"]) - target
-                return {"offset": err, "size": size, "count": len(feats),
-                        "dist": dist, "mean": err, "skew": 0.0, "heading": 0.0,
-                        "aligned": abs(err) <= center_tol}
-            return {"offset": 0.6, "size": size_of(ref), "count": len(feats),
-                    "dist": _ring_dist(ref) if not is_mat else None,
-                    "mean": 0.6, "skew": 0.0, "heading": 0.0, "aligned": False}
-        heading = 0.0
-        if len(feats) >= 3:
-            mean, skew = _mean_skew(feats)
-            ref = feats[len(feats) // 2]
-            # mean 是「横向+航向」的混合，skew 只剩横向；两者相减得到航向。
-            # 不能把两个误差加权成一个标量就判到位：正横向+负航向会互相抵消，
-            # 车明明歪着却正好落在 center_tol 里。转向取主导项，停车要求两者都小。
-            heading = (mean - target) - skew
-            if abs(heading) >= abs(skew):
-                err = k_mean * heading
+            if near_mm is not None and dist is not None:
+                close = float(dist) <= float(near_mm) * 0.90
             else:
-                err = k_skew * skew
-            aligned = (abs(skew) <= center_tol and abs(heading) <= center_tol)
-        else:
-            # 只看到 1~2 个：挑离参考位置最近的那个当基准，**不能平均**
-            #（两个一左一右平均后误差正好抵消，车以为自己对上了）
-            ref = min(feats, key=lambda f: abs(float(f["offset"]) - target))
-            err = float(ref["offset"]) - target
-            mean, skew = err, 0.0
-            aligned = abs(err) <= center_tol
+                close = size >= near * 1.05
+            if close:
+                miss_start_ts[0] = None
+                err = float(ref["offset"]) - target
+                tilt_ok = True
+                if len(feats) == 2:
+                    dx2 = float(feats[1]["cx"]) - float(feats[0]["cx"])
+                    if dx2 > 40.0:
+                        y0 = float(feats[0]["bottom"]) if is_mat else float(feats[0]["cy"])
+                        y1 = float(feats[1]["bottom"]) if is_mat else float(feats[1]["cy"])
+                        tilt_ok = abs(-(y1 - y0) / dx2) <= tilt_tol
+                return {
+                    "offset": err, "aim_err": err, "size": size,
+                    "count": len(feats), "dist": dist, "mean": err,
+                    "skew": 0.0, "heading": err,
+                    "aligned": (abs(err) <= center_tol and tilt_ok),
+                }
+
+            # 脉冲寻环：如果刚从 3 环掉帧（多半是转动模糊），先停稳 0.22s 抓清晰帧；
+            # 否则“轻转 0.28s + 停稳 0.20s 抓清晰帧”循环，防止高速连转把环糊没。
+            if miss_start_ts[0] is None:
+                miss_start_ts[0] = now
+                miss_pause_first[0] = (now - seen3_ts[0]) < 1.0
+            dt_miss = max(0.0, now - miss_start_ts[0])
+            hold_still = False
+            if miss_pause_first[0]:
+                if dt_miss < 0.22:
+                    hold_still = True
+                else:
+                    phase = (dt_miss - 0.22) % 0.48
+                    hold_still = phase >= 0.28
+            else:
+                phase = dt_miss % 0.48
+                hold_still = phase >= 0.28
+
+            # 判断缺失环在左还是在右（特别处理斜歪时环从“画面顶边”出界的情况！）
+            avg_off = sum(float(f["offset"]) - target for f in feats) / len(feats)
+            search_err = 0.0
+            if not is_mat:
+                nums = {int(f.get("number") or 0) for f in feats}
+                left_off = float(feats[0]["offset"]) - target
+                right_off = float(feats[-1]["offset"]) - target
+                top_left = float(feats[0]["cy"]) / max(1.0, fh) < 0.26
+                top_right = float(feats[-1]["cy"]) / max(1.0, fh) < 0.26
+                tilt2 = 0.0
+                if len(feats) == 2:
+                    dx2 = float(feats[1]["cx"]) - float(feats[0]["cx"])
+                    if dx2 > 40.0:
+                        tilt2 = -(float(feats[1]["cy"]) - float(feats[0]["cy"])) / dx2
+
+                if 1 not in nums and (2 in nums or 3 in nums):
+                    # 若 #2/#3 整体偏右且左边贴顶（车左歪太大把 #1 顶出上边），应右转把 #1 拉下来
+                    if top_left and tilt2 < -0.18 and left_off > -0.15:
+                        search_err = +0.45
+                    else:
+                        search_err = -0.45   # 正常缺左环 #1 → 往左转（w > 0）
+                elif 3 not in nums and (1 in nums or 2 in nums):
+                    # 若 #1/#2 整体偏左且右边贴顶（车右歪太大把 #3 顶出上边，如实拍视频），
+                    # 此时再右转只会把 #1/#2 也甩出左边，必须左转回正把 #3 拉回画面！
+                    if (top_right and tilt2 > 0.18 and right_off < 0.15) or avg_off < -0.25:
+                        search_err = -0.45
+                    else:
+                        search_err = +0.45   # 正常缺右环 #3 → 往右转（w < 0）
+            if abs(search_err) < 1e-6:
+                if abs(avg_off) >= 0.45:
+                    search_err = avg_off
+                else:
+                    search_err = 0.45 if avg_off >= 0.0 else -0.45
+            # 缺左环（search_err < 0）需左转（w > 0），反打基准取 -search_err
+            return {
+                "offset": search_err, "aim_err": search_err,
+                "lat_basis": -search_err, "hold_still": hold_still,
+                "spin_max": 0.40, "size": size,
+                "count": len(feats), "dist": dist, "mean": search_err,
+                "skew": 0.0, "heading": search_err, "aligned": False,
+            }
+
+        if len(feats) >= 3:
+            seen3_ts[0] = now
+            miss_start_ts[0] = None
+            mean, skew = _mean_skew(feats)
+            left, ref, right = feats[0], feats[len(feats) // 2], feats[-1]
+            mk = feat_key(ref)
+            if mk is not None:
+                mid_key[0] = mk
+            u1 = float(left["offset"]) - target
+            u2 = float(ref["offset"]) - target
+            u3 = float(right["offset"]) - target
+            half_span = max(0.05, 0.5 * (u3 - u1))
+            yaw_skew = f_n * skew / max(half_span * half_span, 0.06)
+
+            dx_px = float(right["cx"]) - float(left["cx"])
+            y_l = float(left["bottom"]) if is_mat else float(left["cy"])
+            y_r = float(right["bottom"]) if is_mat else float(right["cy"])
+            tilt = -(y_r - y_l) / dx_px if dx_px > 40.0 else 0.0
+
+            if abs(tilt) > 1e-3:
+                if yaw_skew * tilt >= 0.0:
+                    sig = tilt if abs(tilt) >= 0.5 * abs(yaw_skew) else yaw_skew
+                    sgn = 1.0 if sig >= 0.0 else -1.0
+                    yaw_raw = sgn * math.hypot(yaw_skew, tilt)
+                else:
+                    # 边缘畸变导致 skew 与 tilt 反号时，tilt ≈ sin(pitch)·tan(phi) 更稳
+                    yaw_raw = 1.5 * tilt
+            else:
+                yaw_raw = yaw_skew
+            yaw_raw = max(-0.7, min(0.7, yaw_raw))
+
+            if yaw_filt[0] is None:
+                yaw_est = yaw_raw
+            else:
+                yaw_est = 0.45 * yaw_raw + 0.55 * yaw_filt[0]
+            yaw_filt[0] = yaw_est
+
+            u2_rad = u2 / f_n
+            # lat_est ≈ x/Z：负值=车偏左、正值=车偏右
+            lat_est = -(u2_rad + yaw_est)
+            # 限制航向提前量，避免大歪角（>25°）时继续往歪的一侧硬转把边环甩出视野
+            yaw_term = max(-0.26, min(0.26, k_p * yaw_est))
+            err = k_a * u2_rad + yaw_term
+            # 平滑视野护栏：边环接近 ±0.68~0.82 时线性衰减朝边上甩的转向，既防丢环又不打摆
+            if u1 < -0.68 and err > 0.0:
+                err *= max(0.0, (0.82 + u1) / 0.14)
+            elif u3 > 0.68 and err < 0.0:
+                err *= max(0.0, (0.82 - u3) / 0.14)
+            aligned = (
+                abs(u2) <= center_tol
+                and abs(skew) <= center_tol
+                and abs(yaw_est) <= yaw_tol
+                and abs(tilt) <= tilt_tol
+            )
+            return {
+                "offset": err,
+                "aim_err": u2,
+                "lat_basis": -lat_est,
+                "yaw_err": yaw_est,
+                "pure_yaw": (abs(lat_est) <= 0.075 and abs(u2) <= 0.42),
+                "size": size_of(ref),
+                "dist": _ring_dist(ref) if not is_mat else None,
+                "count": len(feats),
+                "mean": mean - target,
+                "skew": skew,
+                "heading": u2,
+                "aligned": bool(aligned),
+            }
+
+        # 只看到 1~2 个（visible_all=False）：优先锁住已记住的中间目标，防止切到边上那个
+        ref = pick_ref(feats)
+        u_ref = float(ref["offset"]) - target
+        if len(feats) == 2:
+            left, right = feats[0], feats[1]
+            dx_px = float(right["cx"]) - float(left["cx"])
+            y_l = float(left["bottom"]) if is_mat else float(left["cy"])
+            y_r = float(right["bottom"]) if is_mat else float(right["cy"])
+            tilt = -(y_r - y_l) / dx_px if dx_px > 40.0 else 0.0
+            if abs(tilt) > 1e-3:
+                # 斜装相机下两点的画面连线倾角 tilt ≈ sin(pitch)·tan(phi)
+                yaw_raw = max(-0.7, min(0.7, 1.6 * tilt))
+                yaw_est = yaw_raw if yaw_filt[0] is None else (0.45 * yaw_raw + 0.55 * yaw_filt[0])
+                yaw_filt[0] = yaw_est
+                u_ref_rad = u_ref / f_n
+                lat_est = -(u_ref_rad + yaw_est)
+                err = k_a * u_ref_rad + k_p * yaw_est
+                aligned = abs(u_ref) <= center_tol and abs(yaw_est) <= yaw_tol
+                return {
+                    "offset": err,
+                    "aim_err": u_ref,
+                    "lat_basis": -lat_est,
+                    "yaw_err": yaw_est,
+                    "pure_yaw": (abs(lat_est) <= 0.07 and abs(u_ref) <= 0.42),
+                    "size": size_of(ref),
+                    "dist": _ring_dist(ref) if not is_mat else None,
+                    "count": 2,
+                    "mean": u_ref,
+                    "skew": 0.0,
+                    "heading": u_ref,
+                    "aligned": bool(aligned),
+                }
+        yaw_filt[0] = None
         return {
-            "offset": err,
+            "offset": u_ref,
+            "aim_err": u_ref,
+            "lat_basis": 0.0,
+            "pure_yaw": (abs(u_ref) <= 0.35),
             "size": size_of(ref),
             "dist": _ring_dist(ref) if not is_mat else None,
             "count": len(feats),
-            "mean": mean,
-            "skew": skew,
-            "heading": heading,
-            "aligned": bool(aligned),
+            "mean": u_ref,
+            "skew": 0.0,
+            "heading": u_ref,
+            "aligned": abs(u_ref) <= center_tol,
         }
 
     def done(t):
@@ -1061,7 +1384,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
         return t["size"] >= near
 
     return _servo(get, done, speed=speed, center_tol=center_tol,
-                  timeout=timeout, name=f"三点对准({kind})")
+                  timeout=timeout, w_max=0.55, aim_first=0.42, name=f"三点对准({kind})")
 
 
 # ---- 升降 ------------------------------------------------------------

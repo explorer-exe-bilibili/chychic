@@ -17,6 +17,9 @@
 
 from __future__ import annotations
 
+# 视觉检测开关：默认只开 qr；下面几个函数是手动入口，start_* 里不自动切。
+from vision import detect_config
+
 from api import *  # noqa: F401,F403  原语都在 api.py 里
 
 
@@ -73,6 +76,69 @@ from api import *  # noqa: F401,F403  原语都在 api.py 里
 
 
 # ==========================================================================
+#  视觉检测开关（手动）
+# ==========================================================================
+#
+# 手机 CPU/电有限：视觉线程每帧只跑「开着」的那几项检测。默认只开 qr，
+# WebUI /demo 的「检测开关」卡片也能手动切；剧本里想改就调下面几个函数。
+# 注意：start_a/b/c/d 里**不自动切**，按用户要求全部交给手动控制。
+
+
+def set_detection(*features: str) -> dict:
+    """只开给定的视觉检测项，其余全关。
+
+    参数：
+        features：要打开的检测项，可用 line / tags / qr / blocks / rings / lanes。
+    返回：
+        dict[str, bool]：切换后的完整开关状态。
+    """
+    return detect_config.enable_only(*features)
+
+
+def enable_detection(*features: str) -> dict:
+    """打开指定视觉检测项，其它项保持不动。
+
+    参数：
+        features：要打开的检测项名字，可一次给多个。
+    返回：
+        dict[str, bool]：切换后的完整开关状态。
+    异常：
+        ValueError：有名字不认识；此时一项都不改。
+    """
+    for feature in features:      # 先整体校验，别改到一半抛异常
+        detect_config.enabled(feature)
+    for feature in features:
+        detect_config.set_enabled(feature, True)
+    return detect_config.snapshot()
+
+
+def disable_detection(*features: str) -> dict:
+    """关闭指定视觉检测项，其它项保持不动。
+
+    参数：
+        features：要关闭的检测项名字，可一次给多个。
+    返回：
+        dict[str, bool]：切换后的完整开关状态。
+    异常：
+        ValueError：有名字不认识；此时一项都不改。
+    """
+    for feature in features:      # 先整体校验，别改到一半抛异常
+        detect_config.enabled(feature)
+    for feature in features:
+        detect_config.set_enabled(feature, False)
+    return detect_config.snapshot()
+
+
+def detection_state() -> dict:
+    """读当前视觉检测开关。
+
+    返回：
+        dict[str, bool]：{line, tags, qr, blocks, rings, lanes} 当前开关。
+    """
+    return detect_config.snapshot()
+
+
+# ==========================================================================
 #  整个任务
 # ==========================================================================
 
@@ -84,12 +150,16 @@ def start_all() -> None:
     每个区自己负责把车停稳再返回。
     """
     note("整个任务开始")
+    yaw_ready()     # 等陀螺稳定
+    reset_yaw(0.0)  # 先把航向归零，方便后面 turn_left/right
+    wait(0.5)       # 等陀螺稳定
     # 正式比赛：先在启动区等二维码，拿到颜色顺序和环号再动
-    #   task = wait_qr(timeout=60)
-    #   if task is None: note("没扫到二维码"); return
-    #   log("任务码", task["raw"], task["colors"], task["rings"])
+    task = wait_qr(timeout=60)
+    if task is None:
+        raise Aborted("没扫到二维码")
+    log("任务码", task["raw"], task["colors"], task["rings"])
     start_a()
-    start_b()
+    start_b(task.get("colors"))
     start_c()
     start_d()
     note("整个任务结束")
@@ -110,11 +180,14 @@ def start_all() -> None:
 
 
 def start_a() -> None:
+    go_mm(30,v=0.15)  # 先往前开点，避免找不到线
     stop()
     track()                      # 交给下位机循迹，先沿黑线开
 
     alive()
     block = wait_block("yellow", min_width=0.10, seen=3, timeout=25)
+    if block is None:
+        raise Aborted("没看到黄色方块")
     color=block["color"] if block else "none"
     note(f"A 区：看到 yellow ，接近")
     sign = -1.0
@@ -130,6 +203,8 @@ def start_a() -> None:
 
     alive()
     block = wait_block("red", min_width=0.10, seen=3, timeout=25)
+    if block is None:
+        raise Aborted("没看到红色方块")
     color=block["color"] if block else "none"
     note(f"A 区：看到 red ，接近")
     sign = +1.0
@@ -186,8 +261,10 @@ def start_a() -> None:
 #  常用原语：wait_material / align_material / find_block / turn_left / lift_to
 
 
-def start_b() -> None:
-    targets=["green", "darkblue", "lightblue"]
+
+def start_b(targets=None) -> None:
+    if targets is None:
+        targets=["green", "darkblue", "lightblue"]
     target=targets[0]
     track()
     b=wait_material(target, within_mm=340, min_width=0.02, seen=5, timeout=30)
@@ -200,11 +277,19 @@ def start_b() -> None:
     turn_left(90)
     go(0.1,0.0)
     wait_material(target, within_mm=400, min_width=0.02, seen=5, timeout=30)
-    res=align_three("material", colors=targets, near=0.48, target=0, speed=0.05,timeout=100, visible_all=False)
-    go_mm(10,0.03,0.0)
+    res=align_three("material", colors=targets, near_mm=20, target=0, speed=0.05,timeout=100, visible_all=False)
+    go_mm(180,0.03,0.0)
     stop()
     lift_to(50)
-    lift_wait(4.0)
+    lift_wait(10.0)
+    note("B 区：抓完物料，准备去 C 区")
+    arc_back_until_line(min_deg=20.0, max_deg=120.0, sign=-1.0, v=-0.03, w=-0.15, bits=(1,))
+    wait(0.5)
+    stop()
+    track(speed_mm_s=0.1)
+    wait(5)
+    stop()
+
 
 # ==========================================================================
 #  直角转弯（B 区 → C 区之间）
@@ -255,16 +340,24 @@ def start_c() -> None:
     note("开始C区任务")
     while len(rings()) < 2:          # 沿黑线开到看见环
         alive(); track(speed_mm_s=5); wait(0.05)
-    d=rings()[1]["dist"]+250
+    d=rings()[1]["dist"]+125
     note("C 区：看到环，前进后左转 90°")
     go_mm(d, v=0.05)               # 前进一点，避免对准时撞到环
     turn_left(85)                    # 正对三个环
     go_mm(-200,v=0.05)
     note("C 区：对准环")
-    res = align_three("ring", near_mm=100,k_skew=0.7, visible_all=True)   # 三个环一起对（不是只对中间）
+    # 环近边停在 250mm：地面标定有效（>=150mm），且铲子还没挡住靶标。
+    STOP_NEAR_MM = 250.0
+    # 放置点：环近边 100mm。两段差值就是盲走距离（平地近似一比一）。
+    DROP_NEAR_MM = 55
+    PUSH_MM = STOP_NEAR_MM+DROP_NEAR_MM
+    res = align_three("ring", near_mm=STOP_NEAR_MM, near=0.13, k_skew=0.7, visible_all=True)
     if not res:                      # close_misaligned / lost / timeout
         note(f"C 区：没对上：{res.reason}"); return
     note("C 区：对上了，降到低位")
+    note(f"C 区：盲走 {PUSH_MM:.0f}mm 到放置点")
+    go_mm(PUSH_MM, v=0.05)
+    stop()
     # lift_to(0); wait(0.3)            # 降到低位
     # note("C 区：倒车把物料留在环里")
     # go(-0.10, 0.0); wait(1.0);
@@ -286,6 +379,15 @@ def start_c() -> None:
 
 def start_d() -> None:
     note("D 区：临时动作（对齐物料后直行一段）")
-    targets=["green", "darkblue", "lightblue"]
-    res=align_three("material", colors=targets, near=0.48, target=0, speed=0.05,timeout=100, visible_all=False)
+    enable_detection("rings")  # 开环检测，别关掉
+    wait(0.5)
+    res = align_three("ring", near=0.13, k_skew=0.7, visible_all=True)
+
+    if not res:
+        note(f"D 测试：没对上：{res.reason}")
+        stop()
+        return
+    disable_detection("rings")
+    note("D 区：对上了")
+    wait(15)
     stop()

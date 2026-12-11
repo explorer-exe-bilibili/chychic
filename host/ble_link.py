@@ -92,11 +92,18 @@ class BleLink:
         self._connected = threading.Event()
         self._closing = threading.Event()
         self._last_error = ""
+        # 串行写队列：最新速度帧覆盖旧速度帧（避免积压延迟），模式/急停/升降保序发送
+        self._tx_lock = threading.Lock()
+        self._tx_vel: bytes | None = None
+        self._tx_ctrl: list[bytes] = []
+        self._tx_wakeup: asyncio.Event | None = None
+        self._tx_fail_streak = 0
 
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, name="ble", daemon=True)
         self._thread.start()
         self._submit(self._supervise())
+        self._submit(self._tx_worker())
 
         # 等第一次连上再返回，连不上就把原因说清楚。
         # 时间是「扫描 + 连接」两段之和，留点余量。
@@ -188,19 +195,73 @@ class BleLink:
         self._seq = (self._seq + 1) & 0xFF
         return self._seq
 
-    def _write(self, builder) -> None:
-        """投递一帧就返回，不等 BLE 写完，避免拖慢控制回路。"""
+    def _signal_tx(self) -> None:
+        ev = self._tx_wakeup
+        if ev is not None and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(ev.set)
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _tx_worker(self) -> None:
+        """单协程串行写 GATT：避免并发堆积把 WinRT BLE 写通道打死。"""
+        self._tx_wakeup = asyncio.Event()
+        while not self._closing.is_set():
+            frame: bytes | None = None
+            with self._tx_lock:
+                if self._tx_ctrl:
+                    frame = self._tx_ctrl.pop(0)
+                elif self._tx_vel is not None:
+                    frame = self._tx_vel
+                    self._tx_vel = None
+            if frame is None:
+                self._tx_wakeup.clear()
+                try:
+                    await asyncio.wait_for(self._tx_wakeup.wait(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            client = self._client
+            if client is None or not self._connected.is_set():
+                self._dropped += 1
+                continue
+            try:
+                await asyncio.wait_for(
+                    client.write_gatt_char(self.char_uuid, frame, response=False),
+                    timeout=1.0,
+                )
+                self._sent += 1
+                self._tx_fail_streak = 0
+            except Exception as exc:  # noqa: BLE001
+                self._dropped += 1
+                self._tx_fail_streak += 1
+                self._last_error = f"BLE写入失败: {type(exc).__name__}: {exc}"
+                if self._tx_fail_streak >= 8:
+                    # 连续写死说明 WinRT GATT 通道僵死，主动触发重连恢复
+                    self._tx_fail_streak = 0
+                    self._connected.clear()
+                    try:
+                        await asyncio.wait_for(client.disconnect(), timeout=2.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    def _write(self, builder, *, coalesce_vel: bool = False) -> None:
+        """把一帧放进串行发送队列并立刻返回，绝不阻塞控制回路。"""
         client = self._client
         if client is None or not self._connected.is_set():
             self._dropped += 1
             return
         with self._write_lock:
             frame = builder(self._next_seq())
-        try:
-            self._submit(client.write_gatt_char(self.char_uuid, frame, response=False))
-            self._sent += 1
-        except Exception:  # noqa: BLE001
-            self._dropped += 1
+        with self._tx_lock:
+            if coalesce_vel:
+                self._tx_vel = frame
+            else:
+                if len(self._tx_ctrl) >= 32:
+                    self._tx_ctrl.pop(0)
+                    self._dropped += 1
+                self._tx_ctrl.append(frame)
+        self._signal_tx()
 
     def send_vel(self, v: float, w: float) -> None:
         now = time.monotonic()
@@ -208,7 +269,7 @@ class BleLink:
             self._throttled += 1
             return
         self._last_vel = now
-        self._write(lambda s: p.encode_vel_mm(v * 1000.0, w, s))
+        self._write(lambda s: p.encode_vel_mm(v * 1000.0, w, s), coalesce_vel=True)
 
     def send_mode(self, mode: int) -> None:
         self._write(lambda s: p.encode_mode(mode, s))

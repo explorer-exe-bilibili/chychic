@@ -124,11 +124,10 @@ class LineDetector:
 
 # 参考行搜索的起点：从这个高度开始向上（行号变小）找
 _REF_SEARCH_TOP_RATIO = 0.90
-# 参考行搜索的下界（画面高度比例）。用户建议约 0.60H，但真实 D 区截图在
-# 0.60H 处左右内侧沿间距约 0.71W，略超 0.70 上限；要满足严格模式必须再
-# 向上退到约 0.56H，这里留到 0.55H 兜底。搜索顺序仍是从 0.90H 往上，
-# 所以 0.65~0.90H 的行天然优先。
-_REF_SEARCH_BOTTOM_RATIO = 0.55
+# 参考行搜索的下界（画面高度比例）。从 0.90H 向上搜索，允许退到 ROI 顶沿，
+# 覆盖实车近处黑边间距略超 0.70W、需要在 0.45~0.55H 处取参考行的场景；
+# 0.65~0.90H 的行仍天然优先。
+_REF_SEARCH_BOTTOM_RATIO = 0.15
 # 候选参考行附近必须有跟踪内点（画面高度比例），证明这一行不是纯外推
 _REF_ROW_TOL_RATIO = 0.02
 # 参考行 left/right 的归一化范围，严格模式要求落在 [-0.98, 0.98]
@@ -152,11 +151,12 @@ _BAND_MIN_RATIO = 0.004
 _BAND_MAX_RATIO = 0.16
 # 从参考行播种时，左右两条边界的间距范围（画面宽度比例）
 _SEED_GAP_MIN_RATIO = 0.12
-_SEED_GAP_MAX_RATIO = 0.78
-# 播种时只接受宽度不超过这个比例的单独黑带，避免把近处车体当成边界
+_SEED_GAP_MAX_RATIO = 0.84
+# 播种时只接受宽度不超过这个比例的黑带，避免把底部车体保险杠宽黑块当成车道边界
+_SEED_BAND_MAX_RATIO = 0.095
 _SEED_SINGLE_MAX_RATIO = 0.09
-# 参考行附近搜索播种行的窗口（画面高度比例）
-_SEED_WINDOW_RATIO = 0.02
+# 整行暗像素占比超过这个值通常是底部车体黑块，不作为播种行
+_BUMPER_DARK_FRAC = 0.42
 # 跟踪时允许的左右间距范围：透视会让近处间距明显变大，比参考行宽松
 _TRACK_GAP_MIN_RATIO = 0.06
 _TRACK_GAP_MAX_RATIO = 0.94
@@ -165,8 +165,8 @@ _WIDTH_MIN_RATIO = 0.15
 _WIDTH_MAX_RATIO = 0.70
 # 逐行匹配容差占画面宽度的比例；S 弯越急，靠斜率预测补足
 _TOL_RATIO = 0.026
-# 跟踪速度的物理上限（x 像素 / y 像素）和平滑系数
-_VEL_CLIP = 0.6
+# 跟踪速度的物理上限（x 像素 / y 像素）和平滑系数（实车弯道斜率可达 0.7~1.0）
+_VEL_CLIP = 1.2
 _VEL_SMOOTH = 0.35
 # 左右间距变化速度的平滑系数
 _GAP_SMOOTH = 0.4
@@ -624,27 +624,22 @@ def _row_bands(
 def _pick_seed_pair(
     bands: list[tuple[float, float, float]], w: int
 ) -> tuple[int, int, float, float, float] | None:
-    """在参考行附近挑一对能组成车道的黑色带。
-
-    左带取右沿、右带取左沿得到车道的左右边界，要求间距落在播种范围里；
-    多组候选时优先接近 0.40W 间距、并且中心靠近画面中心的一对。
-
-    参数：
-        bands：该行的黑色带列表。
-        w：画面宽度（像素）。
-    返回：
-        (左带下标, 右带下标, 左边界 x, 右边界 x, 间距) 或 None。
-    """
+    """在候选行挑一对能组成车道的黑色带（过滤保险杠宽黑块）。"""
+    max_band_w = _SEED_BAND_MAX_RATIO * w
     best: tuple[float, int, int, float, float, float] | None = None
     for i in range(len(bands)):
+        if bands[i][1] - bands[i][0] > max_band_w:
+            continue
         x_l = bands[i][1]
         for j in range(i + 1, len(bands)):
+            if bands[j][1] - bands[j][0] > max_band_w:
+                continue
             x_r = bands[j][0]
             gap = x_r - x_l
             if gap < _SEED_GAP_MIN_RATIO * w or gap > _SEED_GAP_MAX_RATIO * w:
                 continue
             mid = 0.5 * (x_l + x_r)
-            cost = abs(gap - 0.40 * w) / w + 0.35 * abs(mid - 0.5 * w) / w
+            cost = abs(gap - 0.45 * w) / w + 0.35 * abs(mid - 0.5 * w) / w
             if best is None or cost < best[0]:
                 best = (cost, i, j, x_l, x_r, gap)
     return None if best is None else best[1:]
@@ -712,40 +707,90 @@ def _search_other_side(
     return None if best is None else (best[1], best[2])
 
 
+def _pair_supported_above(
+    bands_by: list[list[tuple[float, float, float]]],
+    idx: int,
+    x_l: float,
+    x_r: float,
+    w: int,
+) -> bool:
+    """校验候选双边种子在紧邻上方 3 行里至少有 2 行延续，避免在车体边缘或噪点上播种。"""
+    tol = 0.045 * w
+    max_bw = _SEED_BAND_MAX_RATIO * w
+    hits = 0
+    for k in range(max(0, idx - 3), idx):
+        row = bands_by[k]
+        has_l = any(
+            (b[1] - b[0] <= max_bw) and abs(b[1] - x_l) <= tol for b in row
+        )
+        has_r = any(
+            (b[1] - b[0] <= max_bw) and abs(b[0] - x_r) <= tol for b in row
+        )
+        if has_l and has_r:
+            hits += 1
+            if hits >= 2:
+                return True
+    return False
+
+
+def _single_supported_above(
+    bands_by: list[list[tuple[float, float, float]]],
+    idx: int,
+    center: float,
+    w: int,
+) -> bool:
+    """校验候选单边种子在紧邻上方 3 行里至少有 2 行延续。"""
+    tol = 0.045 * w
+    max_bw = _SEED_SINGLE_MAX_RATIO * w
+    hits = 0
+    for k in range(max(0, idx - 3), idx):
+        if any(
+            (b[1] - b[0] <= max_bw) and abs(0.5 * (b[0] + b[1]) - center) <= tol
+            for b in bands_by[k]
+        ):
+            hits += 1
+            if hits >= 2:
+                return True
+    return False
+
+
 def _find_seed(
     ys: list[int],
     bands_by: list[list[tuple[float, float, float]]],
+    bumper_rows: list[bool],
     y_ref: int,
     w: int,
     h: int,
     step: int,
 ) -> tuple[str, int, tuple] | None:
-    """在参考行附近找跟踪起点。
+    """从 y_ref（约 0.90H）向上自适应搜索跟踪起点。
 
-    优先找一对能组成车道的黑色带；找不到再找一条单独的黑色带。候选行
-    按离参考行的距离从近到远搜索，窗口只取参考行上下约 2% 画面高度，
-    避免把底部车体算进来。
-
-    参数：
-        ys：采样行号列表，升序。
-        bands_by：每个采样行对应的黑色带列表。
-        y_ref：参考行号。
-        w：画面宽度（像素）。
-        h：画面高度（像素）。
-        step：采样步长（行）。
-    返回：
-        ("pair", 行下标, (左下标, 右下标, 左 x, 右 x, 间距)) 或
-        ("single", 行下标, (黑带下标, 黑带中心 x))；找不到返回 None。
+    实车画面底部 0.82H~1.00H 常被黑色车头保险杠遮挡，旧逻辑只看 0.90H±0.02H
+    会直接丢线。这里从 y_ref 向上扫遍整个 ROI：
+      1. 跳过暗像素占比过高的车体行（bumper_rows）；
+      2. 优先找带宽度正常、间距合理且上方连续 2/3 行均有支撑的双边对；
+      3. 找不到双边时再找上方有连续支撑的单边带。
     """
-    order = sorted(range(len(ys)), key=lambda i: abs(ys[i] - y_ref))
-    window = max(2, int(_SEED_WINDOW_RATIO * h / step))
-    for i in order[:window]:
+    n = len(ys)
+    if n < 3:
+        return None
+    # 找到最接近 y_ref 的行下标，优先向下极小范围（兼容 0.90H 附近），再一路向上扫
+    start_idx = min(range(n), key=lambda i: abs(ys[i] - y_ref))
+    near_below = [i for i in range(start_idx + 1, min(n, start_idx + 3))]
+    scan_order = list(range(start_idx, 1, -1)) + near_below
+
+    for i in scan_order:
+        if bumper_rows[i]:
+            continue
         pair = _pick_seed_pair(bands_by[i], w)
-        if pair is not None:
+        if pair is not None and _pair_supported_above(bands_by, i, pair[2], pair[3], w):
             return "pair", i, pair
-    for i in order[:window]:
+
+    for i in scan_order:
+        if bumper_rows[i]:
+            continue
         single = _pick_seed_single(bands_by[i], w)
-        if single is not None:
+        if single is not None and _single_supported_above(bands_by, i, single[1], w):
             return "single", i, single
     return None
 
@@ -1117,46 +1162,16 @@ def _find_single_reference(
     return None
 
 
-def detect_dual_lanes(
-    frame_bgr: np.ndarray,
-    roi_top: float = 0.45,
-    roi_bottom: float = 0.98,
-    threshold: int = 90,
+def _detect_dual_lanes_in_roi(
+    gray: np.ndarray,
+    roi_top: float,
+    roi_bottom: float,
+    threshold: int,
 ) -> DualLane | None:
-    """检测画面中的左右两条黑色车道边界（D 区中期考核用）。
-
-    做法：取 ROI（默认 0.45H~0.98H，避开顶部背景和底部车体）→ 灰度、
-    高斯、自适应 Canny → 逐行把相邻 Canny 边缘配对成"中间暗、两侧亮"的
-    黑色带 → 从 0.90H 附近播种，向远近逐行跟踪左右两条边界，左带取右沿、
-    右带取左沿（靠近车道内侧的那条沿）→ 每侧做二次/三次鲁棒曲线拟合
-    → 跟踪结束后在 0.90H~0.55H 内从下往上自适应选参考行（左右都有跟踪
-    内点、left/right 在 [-0.98,0.98]、间距 0.15~0.70W），用该行的拟合 x
-    直接给 left/right/center/width，不外推到画面外；同时沿整条可见曲线
-    采样 left_pts/right_pts。
-
-    参数：
-        frame_bgr：输入画面，BGR 或灰度图都可以，uint8 最常见。
-        roi_top：ROI 上边界，占画面高度的比例，0~1，默认 0.45。
-        roi_bottom：ROI 下边界，占画面高度的比例，0~1，默认 0.98。
-        threshold：黑色带内部灰度上限，默认 90；实际判断时再和"两侧
-                   亮度的 45%"取更严的一侧，用来压掉浅阴影和地面纹理。
-    返回：
-        DualLane；两侧都没找到返回 None。只找到一侧时，那一侧有值，
-        另一侧和 center/width 为 None（页面显示"单边"）。
-        不管双边还是单边，left_pts/right_pts 都给原始帧像素坐标、按 y
-        有序、每侧至少 20 个点，覆盖曲线可见范围，可以直接当折线画。
-        S 弯里左右边界的横向位置会随 y 明显变化，不能用单一直线外推。
-    """
+    """在指定 ROI 内跑一遍双边车道线检测（由 detect_dual_lanes 调用）。"""
     import cv2
 
-    gray = _as_gray(frame_bgr)
-    if gray is None:
-        return None
     h, w = int(gray.shape[0]), int(gray.shape[1])
-    if h < 16 or w < 16:
-        return None
-
-    # ROI：比例夹到 0~1，再换算成行号
     top = min(max(float(roi_top), 0.0), 1.0)
     bottom = min(max(float(roi_bottom), 0.0), 1.0)
     y0 = int(min(max(round(h * top), 0), h - 1))
@@ -1177,15 +1192,21 @@ def detect_dual_lanes(
         return None
     min_band_w = max(2, int(round(w * _BAND_MIN_RATIO)))
     max_band_w = max(8, int(round(w * _BAND_MAX_RATIO)))
-    bands_by = [
-        _row_bands(edges[y - y0] > 0, roi[y - y0], w, min_band_w, max_band_w, threshold)
-        for y in ys
+    rel_ys = [y - y0 for y in ys]
+    # 一次性向量化判断哪些行属于底部车体黑块（暗像素占比过高），比逐行 count_nonzero 快约一倍
+    bumper_rows = (
+        (roi[rel_ys] < threshold).sum(axis=1) > (_BUMPER_DARK_FRAC * w)
+    ).tolist()
+    bands_by: list[list[tuple[float, float, float]]] = [
+        []
+        if is_bumper
+        else _row_bands(edges[ry] > 0, roi[ry], w, min_band_w, max_band_w, threshold)
+        for ry, is_bumper in zip(rel_ys, bumper_rows)
     ]
 
-    # 播种锚点取 0.90H：向远近跟踪后，再由 _find_dual_reference 自适应选
-    # 最终参考行；播种高度本身不再作为输出参考行
+    # 播种锚点取 0.90H：若底部被车头遮挡，_find_seed 会自动向上跳过车体行寻找起点
     y_anchor = int(min(max(round(h * _REF_SEARCH_TOP_RATIO), y0), y1 - 1))
-    seed = _find_seed(ys, bands_by, y_anchor, w, h, step)
+    seed = _find_seed(ys, bands_by, bumper_rows, y_anchor, w, h, step)
     if seed is None:
         return None
 
@@ -1342,6 +1363,38 @@ def detect_dual_lanes(
         left_pts=() if left is None else left.pts,
         right_pts=() if right is None else right.pts,
     )
+
+
+def detect_dual_lanes(
+    frame_bgr: np.ndarray,
+    roi_top: float = 0.45,
+    roi_bottom: float = 0.98,
+    threshold: int = 90,
+) -> DualLane | None:
+    """检测画面中的左右两条黑色车道边界（D 区中期考核用）。
+
+    先在默认 ROI（0.45H~0.98H）内自适应跳过底部车体保险杠播种、跟踪左右
+    黑色带内侧沿并从 0.90H 向上寻找满足宽度的参考行；若调用方使用默认
+    roi_top=0.45 且近处弯道过宽导致下半幅拿不到双边，再自动上扩到
+    0.15H~0.98H 复查一次，保证近距大弯也能稳定出双边。
+    """
+    gray = _as_gray(frame_bgr)
+    if gray is None:
+        return None
+    h, w = int(gray.shape[0]), int(gray.shape[1])
+    if h < 16 or w < 16:
+        return None
+
+    primary = _detect_dual_lanes_in_roi(gray, roi_top, roi_bottom, threshold)
+    if primary is not None and primary.left is not None and primary.right is not None:
+        return primary
+
+    # 仅在默认 roi_top=0.45 且下半幅未出双边时，上扩到 0.15H 找远处合拢段
+    if abs(float(roi_top) - 0.45) < 1e-6 and float(roi_bottom) > 0.50:
+        upper = _detect_dual_lanes_in_roi(gray, 0.15, roi_bottom, threshold)
+        if upper is not None and upper.left is not None and upper.right is not None:
+            return upper
+    return primary
 
 
 def draw_dual_lanes(frame_bgr: np.ndarray, lane: DualLane | None) -> np.ndarray:

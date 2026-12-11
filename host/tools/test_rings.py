@@ -540,10 +540,10 @@ def _synthetic_cases() -> list[dict]:
             "name": "中间数字被黑布挡住",
             "seed": 13,
             "params": {"plate_px": 800, "persp": 0.70, "hide_digit": 1},
-            "expect_count": None,  # 只要求 <=2 且都不编号
+            "expect_count": None,  # 最多 2 个；2 号被挡不能报 #2，可未编号或认出 #1/#3
             "expect_numbered": False,
             "max_count": 2,
-            "no_numbers": True,
+            "allowed_numbers": {0, 1, 3},
         }
     )
     cases.append(
@@ -597,6 +597,7 @@ def _case_rings_ok(
     max_count = case.get("max_count")
     expect_numbered = bool(case.get("expect_numbered"))
     no_numbers = bool(case.get("no_numbers"))
+    allowed_numbers = case.get("allowed_numbers")
 
     if expect_count is not None and count != expect_count:
         return False, f"检出 {count} 个，期望 {expect_count} 个", 0.0
@@ -605,6 +606,9 @@ def _case_rings_ok(
     if no_numbers and any(ring.number != 0 for ring in rings):
         numbers = [ring.number for ring in rings]
         return False, f"数字被挡住了还在编号 {numbers}", 0.0
+    if allowed_numbers is not None and any(ring.number not in allowed_numbers for ring in rings):
+        numbers = [ring.number for ring in rings]
+        return False, f"被挡编号混入结果 {numbers}", 0.0
     if expect_numbered:
         numbers = [ring.number for ring in rings]
         if numbers != list(RING_NUMBERS):
@@ -762,9 +766,9 @@ def _run_temporal_check() -> tuple[bool, str]:
         return False, f"数字被挡的那一帧没有保持上一帧 triple（{len(held)} 个）"
     time.sleep(0.32)  # 超过默认 hold_seconds=0.25
     expired = detector.detect(hidden)
-    if len(expired) > 2 or any(ring.number != 0 for ring in expired):
-        return False, f"hold 过期后还在返回 {len(expired)} 个编号目标"
-    return True, f"保持 3 个 -> 过期后 {len(expired)} 个未编号"
+    if len(expired) > 2 or any(ring.number == 2 for ring in expired):
+        return False, f"hold 过期后还在返回被挡的 3 环/2 号（{[r.number for r in expired]}）"
+    return True, f"保持 3 个 -> 过期后 {len(expired)} 个（{[r.number for r in expired]}）"
 
 
 def run_synthetic() -> int:
