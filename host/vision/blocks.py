@@ -40,7 +40,10 @@ COLOR_RANGES: dict[str, tuple] = {
     # 2026-12-10 实拍：深蓝 H≈102 S≈228 V≈88；浅蓝 H≈96 S≈189 V≈150。
     # 两者 H 接近，靠 V 分开（<=129 深蓝，>=130 浅蓝）；换场地灯后重调。
     "darkblue": (((90, 120, 20), (125, 255, 129)),),
-    "lightblue": (((85, 70, 130), (118, 255, 255)),),
+    # 浅蓝实物的 V 常在 120~150；130 的下限太靠上，遇到正常光照会掉进深蓝。
+    # 下限放到 100，V 分界约 (129+100)/2=114.5：深蓝 V≈88 仍是深蓝，
+    # 浅蓝 V≈120+ 能稳定判浅蓝；标定页采过范围时以标定值为准。
+    "lightblue": (((85, 70, 100), (118, 255, 255)),),
 }
 
 COLOR_CN = {
@@ -315,8 +318,9 @@ def _blue_v_split() -> float:
         light = COLOR_RANGES.get("lightblue")
         dark_hi = float(dark[0][1][2])
         light_lo = float(light[0][0][2])
-        if light_lo >= dark_hi:
-            return (dark_hi + light_lo) * 0.5
+        # 默认/标定后两段可能重叠（浅蓝下限 100、深蓝上限 129），
+        # 仍然取两者中点 114.5；不要因为重叠退回旧的 129.5。
+        return (dark_hi + light_lo) * 0.5
     except (IndexError, TypeError, ValueError):
         pass
     return 129.5
@@ -344,6 +348,38 @@ def _recolor_blue(hsv: np.ndarray, block: Block) -> Block:
     return Block(color=color, cx=block.cx, cy=block.cy, width=block.width,
                  height=block.height, area=block.area, fill=block.fill,
                  median_v=block.median_v)
+
+
+
+def _classify_blue_blocks(blocks: list[Block]) -> list[Block]:
+    """两个蓝色物料时按相对 V 排序分深/浅。
+
+    B 区固定是一深蓝一浅蓝。场地灯会把两个物体的 V 一起抬高/压低，
+    绝对阈值 114.5 可能把两个都判深蓝；相对排序只看“谁更亮”，
+    V 中位数较高的判 lightblue，另一个 darkblue。只有一个蓝物体时
+    仍走绝对阈值（_recolor_blue 已处理）。
+
+    参数：
+        blocks：已完成 _recolor_blue 的 Block 列表。
+    返回：
+        重新分色后的列表；非蓝物体的顺序/内容不变。
+    """
+    blue = [block for block in blocks if block.color in ("darkblue", "lightblue")]
+    if len(blue) < 2:
+        return blocks
+    ranked = sorted(blue, key=lambda block: block.median_v if block.median_v is not None else -1.0,
+                    reverse=True)
+    recolored: list[Block] = []
+    for index, block in enumerate(ranked):
+        color = "lightblue" if index == 0 else "darkblue"
+        if color == block.color:
+            recolored.append(block)
+        else:
+            recolored.append(Block(color=color, cx=block.cx, cy=block.cy, width=block.width,
+                                   height=block.height, area=block.area, fill=block.fill,
+                                   median_v=block.median_v))
+    others = [block for block in blocks if block.color not in ("darkblue", "lightblue")]
+    return others + recolored
 
 
 class BlockDetector:
@@ -441,6 +477,10 @@ class BlockDetector:
                     continue
                 if max(bw, bh) / float(min(bw, bh)) > self.max_aspect:
                     continue
+                # 贴画面边缘的框多半是椅子/桌子/背景，不是摆在场上的物料；
+                # 右边缘那个 cx≈1222 的绿色假框就是这种情况。
+                if x <= 2 or y <= 2 or x + bw >= w - 2 or y + bh >= h - 2:
+                    continue
                 median_v = None
                 if color in ("darkblue", "lightblue"):
                     # 用轮廓内部、不是 bbox：bbox 会把阴影/背景算进去，
@@ -482,6 +522,7 @@ class BlockDetector:
 
         found = _dedupe_blocks(found)
         found = [_recolor_blue(hsv, block) for block in found]
+        found = _classify_blue_blocks(found)
         found.sort(key=lambda b: b.area, reverse=True)
         return found
 
