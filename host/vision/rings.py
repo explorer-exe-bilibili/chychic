@@ -35,21 +35,26 @@
 环组回退
     万一数字被挡住/太模糊，才退回老思路：低分辨率梯度投票找圆心候选，
     映射回原图后做多方向暗谷精修，再用“三个成组”的几何约束筛选。这条
-    路径只在数字路径失败时跑，所以不会拖慢正常帧。
+    路径只在数字路径失败时跑，所以不会拖慢正常帧；另外加了纸面占比、
+    暗谷深度、半径上限和“弱单环丢弃”几道过滤，白布褶/黑铲子/盘边不再
+    冒 #?。
 
-三点几何（编号只认它）
-    三个靶标的中心在一条直线上、等间距（150mm）、外圈等大（半径 47.5mm），
-    所以 spacing / (2*radius) 约等于 1.58。图像透视会把三个间距都按各自
-    的深度缩放，但等比关系不变，可以用“共线 + 间距比 + 半径比”来验证。
-    只有真的凑齐三个、几何也成立时才编号 1/2/3（从左到右）；只看到一两个
-    时一律 number=0，最多返回两个——多返回假目标会让 align_three 误以为
-    “三个都看见了”而开始瞎对。
+三点几何与数字形状编号
+    完整三环：三个靶标的中心在一条直线上、等间距（150mm）、外圈等大
+    （半径 47.5mm），spacing / (2*radius) 约 1.58。图像透视会把三个间距都
+    按各自深度缩放，但等比关系不变，用“共线 + 间距比 + 半径比”验证，
+    成立才编号 1/2/3（从左到右）。
+    部分可见：只剩两个数字锚点时，用“间距 / 环半径”判断是相邻对（gap≈1）
+    还是中间少一个（gap≈2）；数字形状（高/宽、左右墨量）认出左右各是几号。
+    只剩一个数字锚点时，也允许按数字形状直接编号（2/3 被物料挡住、只有
+    1 号完全可见的场景必须报 #1，不能报 #?）。形状不明确/分数太低时仍然
+    保持 number=0，最多返回两个，避免让 align_three 误以为“三个都看见了”。
 
 时序平滑
     完整 triple 做 EMA（cx/cy/radius），压掉帧间抖动。某一帧只看到一两个
     时，上一帧的 triple 最多再撑 hold_seconds（默认 0.25s），给视觉线程
-    一点容错；超时就只报当前的部分目标（number=0）。跳变太大（比如车已经
-    开走）不做平滑，直接重置。
+    一点容错；超时就只报当前的部分目标（能认号就带编号，认不出仍是 0）。
+    跳变太大（比如车已经开走）不做平滑，直接重置。
 
 参数（都给了默认值，旧构造参数名一个没改）
     target_short        : 回退投票的工作短边像素数（210；数字路径不用它）
@@ -82,7 +87,7 @@
     fallback_candidates : 回退投票保留多少个峰值候选（默认 16）
     smooth_alpha        : 完整 triple 的 EMA 系数（0.35~0.5，越大跟得越快）
     hold_seconds        : 上一帧 triple 最多保留多久（秒，默认 0.25）
-    max_partial         : 没凑成 triple 时最多返回几个未编号目标（默认 2）
+    max_partial         : 没凑成 triple 时最多返回几个部分目标（默认 2）
     no_digits           : True = 关掉数字主路径、强制走环组回退（调参/对照用）
 
 调试
@@ -145,6 +150,44 @@ _DIGIT_PAPER_MIN: float = 110.0
 #: 的竖长候选开特例放过（环网通常 aspect<1 且 fill 低，不会走特例）。
 _DIGIT_CENTER_FILL_MIN: float = 0.05
 
+#: 数字 1/3 的识别阈值（都是数字外接框内的形状量，与距离无关）：
+#: - 1 号是窄笔画，实测 aspect（高/宽）1.68~2.24；
+#: - 2 号左右两侧的墨量基本相等（left/right≈1.0）；
+#: - 3 号的墨偏右（left/right≈0.52），用它和 2 号分开。
+#: 阈值取在两组实测值中间，留足透视抖动余量。
+_DIGIT_ONE_ASPECT_MIN: float = 1.45
+_DIGIT_THREE_SIDE_RATIO_MAX: float = 0.75
+_DIGIT_TWO_SIDE_RATIO_MIN: float = 0.85
+
+#: 数字锚点允许的“环外半径 / 数字高度”。规则靶标约 1.48；实测 1.28~1.87，
+#: 斜视压扁数字时可到 2.0 出头。超过 2.75 的“环”通常是把布褶/地面当环。
+_DIGIT_RADIUS_PER_HEIGHT: tuple[float, float] = (0.90, 2.75)
+#: 数字路径径向采样最远取几倍数字高度。取 3.4 是因为远端/斜视下数字框小，
+#: 固定按 0.35*短边采样会把画面边缘的杂物也扫进来，导致整条证据作废。
+_DIGIT_RMAX_PER_HEIGHT: float = 3.40
+
+#: 只凭数字锚点确认的 partial 环带必须够“像印在白纸上的环”：
+#: 暗谷深度的中位数（灰度差）和剖面中位数/85 分位比（纸面占比）。
+#: 实测真靶标深度 52~93、纸面比 0.52~0.99（阴影里会低）；白布/铲子上的
+#: 假数字深度 16~36、纸面比 0.13~0.93。阈值取在真靶标下沿之下，再靠半径/
+#: 数字高度比一起挡。
+_PARTIAL_MIN_DEPTH: float = 20.0
+_PARTIAL_MIN_PAPER_RATIO: float = 0.50
+
+#: 回退路径（没有数字锚点时的环组投票）的额外验证：
+#: - 半径超过短边 18% 的通常是布褶/盘边/地面大圆弧；真实 C 区靶标在
+#:   1280x720 下外径约 9%~16% 短边；
+#: - 暗谷深度和纸面比按实测真靶标（深度 26~34、纸面比 0.75~0.96）放宽设置；
+#:   白布/黑布的假环纸面比通常 <0.3，靠 0.50 仍能分开。
+_FALLBACK_MAX_RADIUS_FRAC: float = 0.18
+_FALLBACK_MIN_DEPTH: float = 18.0
+_FALLBACK_MIN_PAPER_RATIO: float = 0.50
+
+#: 数字路径第二遍（放大）扫描的工作短边：第一遍只找到 0~1 个数字时再跑一遍，
+#: 用于远距离/低对比度导致小数字漏检的情况。上限压在 1080，避免 1280 帧上
+#: 第二遍扫描把单帧耗时推到 40ms 以上。
+_DIGIT_SECOND_SHORT_CAP: int = 1080
+
 
 @dataclass(frozen=True)
 class Ring:
@@ -152,7 +195,7 @@ class Ring:
 
     字段
     ----
-    number : 环内印的编号；0 = 还没确认（没凑齐三个，不硬编号）
+    number : 环内印的编号；0 = 还没确认（形状不明确/证据不足，不硬编号）
     cx, cy : 靶标中心（数字中心）在原始画面的像素坐标
     radius : 外圈半径（像素）
     circles: 径向剖面上测到的环线条数（暗谷数）
@@ -185,11 +228,13 @@ class _Digit:
 
     字段
     ----
-    cx, cy   : 数字连通域外框的中心（像素）
-    w, h     : 外框宽、高（像素）
-    area     : 连通域面积（像素）
-    contrast : 外围纸面亮度中位数 - 数字内部亮度中位数（越大越像黑字）
-    score    : 0~1 置信度（对比度、实心度、填充率加权）
+    cx, cy    : 数字连通域外框的中心（像素）
+    w, h      : 外框宽、高（像素）
+    area      : 连通域面积（像素）
+    contrast  : 外围纸面亮度中位数 - 数字内部亮度中位数（越大越像黑字）
+    score     : 0~1 置信度（对比度、实心度、填充率加权）
+    aspect    : 外接框高/宽，用来认 1 号（窄长）和 2/3 号（宽扁）
+    side_ratio: 左半框墨量 / 右半框墨量，3 号偏右（≈0.5），2 号左右均匀（≈1）
     """
 
     cx: float
@@ -199,6 +244,8 @@ class _Digit:
     area: int
     contrast: float
     score: float
+    aspect: float = 1.0
+    side_ratio: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -207,11 +254,14 @@ class _Evidence:
 
     字段
     ----
-    good_dirs : 暗谷数达到 ring_min_valleys 的方向个数
-    valleys   : 这些方向暗谷数的中位数
-    radius    : 这些方向“最外一条暗谷”半径的中位数（像素）
-    strength  : 所有方向暗谷深度的总和（打分用）
-    contrast  : 有效方向剖面的灰度标准差中位数（太平的剖面很小）
+    good_dirs    : 暗谷数达到 ring_min_valleys 的方向个数
+    valleys      : 这些方向暗谷数的中位数
+    radius       : 这些方向“最外一条暗谷”半径的中位数（像素）
+    strength     : 所有方向暗谷深度的总和（打分用）
+    contrast     : 有效方向剖面的灰度标准差中位数（太平的剖面很小）
+    depth_median : 强暗谷深度的中位数（灰度差）；布褶/阴影比印刷环线浅
+    paper_ratio  : 剖面中位数 / 85 分位。真靶标大部分采样点是亮纸面（≈0.9），
+                   白布/黑布/地面的大片暗区会把中位数拉低（<0.7）
     """
 
     good_dirs: int
@@ -219,6 +269,8 @@ class _Evidence:
     radius: float
     strength: float
     contrast: float
+    depth_median: float = 0.0
+    paper_ratio: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -232,6 +284,8 @@ class _RingCand:
     circles   : 暗谷数中位数（大致几道环）
     score     : 0~1 的证据得分（方向数、对比度、投票票数加权）
     good_dirs : 看到环的方向个数
+    depth_median: 暗谷深度中位数（用来区分印刷环线和浅布褶）
+    paper_ratio : 剖面中位数/85 分位（纸面占比）
     """
 
     cx: float
@@ -240,6 +294,8 @@ class _RingCand:
     circles: int
     score: float
     good_dirs: int
+    depth_median: float = 0.0
+    paper_ratio: float = 1.0
 
 
 class RingDetector:
@@ -253,11 +309,11 @@ class RingDetector:
         target_short: int = 210,
         downscale: float | None = None,
         edge_percentile: float = 92.0,
-        vote_step: int = 3,
+        vote_step: int = 4,
         peak_ratio: float = 0.30,
         min_alternations: int = 4,
         min_contrast: float = 6.0,
-        max_candidates: int = 6,
+        max_candidates: int = 4,
         interval: int = 1,
         max_radius_frac: float = 0.45,
         digit_short_min: int = 480,
@@ -380,7 +436,8 @@ class RingDetector:
         ----
         最多 3 个 Ring，按画面横坐标从左到右：
         - 三个都找到且三点几何成立：number 为 1/2/3（左到右）；
-        - 只确认了一部分（被挡住/太远/环证据不足）：number 为 0，最多 2 个。
+        - 只确认了一部分（被挡住/太远/环证据不足）：最多 2 个；数字形状
+          能认出编号时带 #1/#2/#3，认不出时 number 为 0。
         """
         if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
             return []
@@ -491,42 +548,99 @@ class RingDetector:
             self._last_triple = []
             self._ema = {}
 
-        # ---- 3. 数字部分目标（必须通过环带验证，最多 2 个，未编号） ----
+        # ---- 3. 数字部分目标（必须通过环带验证，最多 2 个） ----
+        # 2 号被物料挡住时这里只剩 1、3 号；数字形状能认出左右分别是几号，
+        # 再结合“间距 / 半径”确认中间少了一个（gap≈2）还是相邻（gap≈1）。
         t2 = time.monotonic()
-        partials: list[Ring] = []
+        partials: list[tuple[Ring, _Digit]] = []
         for digit in digits:
             if len(partials) >= self.max_partial:
                 break
             ring = self._digit_ring(gray, digit, 0, None, self.ring_search_frac * short)
             if ring is not None:
-                partials.append(ring)
+                partials.append((ring, digit))
                 debug["digit_rings"].append(_digit_ring_dict(ring, digit))
         debug["timings"]["verify"] = (time.monotonic() - t2) * 1000.0
+
         if len(partials) >= 2 and not self._pair_consistent(
-            partials[0], partials[1], 3.40
+            partials[0][0], partials[1][0], 4.00
         ):
             # 两个 partial 的间距/半径对不上（同一靶标拆出的碎片、随机暗块），
-            # 只留得分最高的那个；3.40 的上限允许“只看见 1、3 号、中间被挡”
+            # 只留得分最高的那个；4.00 的上限允许“只看见 1、3 号、中间被挡”
+            # （理论 3.16，放大/模糊会让半径估小，实测到过 3.6）。
             partials = [partials[0]]
-        if partials:
-            partials.sort(key=lambda ring: ring.cx)
-            debug["mode"] = "digit_partial"
-            debug["grouping"] = {"source": "digit_partial", "count": len(partials)}
-            return partials
 
-        # ---- 4. 环组回退（只在数字路径失败时跑） ----
+        if len(partials) >= 2:
+            rings, numbered = self._number_digit_pair(
+                partials[0][0], partials[0][1], partials[1][0], partials[1][1],
+                debug,
+            )
+            if numbered:
+                # 已经能确定是 1/2 或 1/3 或 2/3：直接输出，不再跑昂贵的环组回退，
+                # 也就不会把画面边缘的假环 (#?) 混进来。
+                rings.sort(key=lambda ring: ring.cx)
+                debug["mode"] = "digit_pair"
+                debug["grouping"] = {
+                    "source": "digit_pair",
+                    "numbers": [int(ring.number) for ring in rings],
+                    "count": len(rings),
+                }
+                return rings
+            # 认不出编号：让环组回退试一次（可能凑出完整三环），失败再退回这两个
+            # 数字锚点目标（未编号），保证“看见环但认不出号”时仍然有输出。
+            fallback = self._fallback_rings(gray, debug)
+            if fallback:
+                return fallback
+            rings.sort(key=lambda ring: ring.cx)
+            debug["mode"] = "digit_partial"
+            debug["grouping"] = {"source": "digit_partial", "count": len(rings)}
+            return rings
+
+        # 只确认了一个数字目标：数字形状能直接认出 #1/#2/#3 时优先返回。
+        # 新场景（2/3 被物料挡住、只有 1 号完全可见）走这里；省掉昂贵的环组
+        # 回退，也避免回退把 1 号外圈和画面边缘各报成一个 #?。
+        if partials:
+            ring = self._number_single_digit(partials[0][0], partials[0][1])
+            if ring.number:
+                debug["timings"]["fallback"] = 0.0
+                debug["mode"] = "digit_single"
+                debug["grouping"] = {
+                    "source": "digit_single",
+                    "count": 1,
+                    "number": int(ring.number),
+                }
+                return [ring]
+
+        # 认不出号：让环组回退尝试凑完整三环（远景下数字漏检时还有机会），
+        # 回退失败再退回这个未编号的单目标。
         t3 = time.monotonic()
-        rings = self._fallback_rings(gray, debug)
+        fallback = self._fallback_rings(gray, debug)
         debug["timings"]["fallback"] = (time.monotonic() - t3) * 1000.0
-        return rings
+        fallback_triple = (
+            len(fallback) == 3
+            and sorted(int(ring.number) for ring in fallback) == list(RING_NUMBERS)
+        )
+        if fallback_triple:
+            return fallback
+        if fallback:
+            return fallback
+        if partials:
+            ring = partials[0][0]
+            debug["mode"] = "digit_partial"
+            debug["grouping"] = {"source": "digit_partial", "count": 1}
+            return [ring]
+        return []
 
     # ---------------------------------------------------------------- 数字路径
-    def _digit_work_image(self, gray: np.ndarray) -> tuple[np.ndarray, float]:
+    def _digit_work_image(
+        self, gray: np.ndarray, target_short: int | None = None
+    ) -> tuple[np.ndarray, float]:
         """把灰度图缩放到数字路径的工作分辨率。
 
         参数
         ----
-        gray : 原始灰度图
+        gray         : 原始灰度图
+        target_short : 目标短边；None = 按 digit_short_min/max 自动选
 
         返回
         ----
@@ -535,11 +649,15 @@ class RingDetector:
         short = float(min(gray.shape[:2]))
         if short <= 1.0:
             return gray, 1.0
-        scale = 1.0
-        if short < self.digit_short_min:
-            scale = self.digit_short_min / short
-        elif short > self.digit_short_max:
-            scale = self.digit_short_max / short
+        if target_short is None:
+            target = short
+            if short < self.digit_short_min:
+                target = self.digit_short_min
+            elif short > self.digit_short_max:
+                target = self.digit_short_max
+        else:
+            target = max(80, int(target_short))
+        scale = float(target) / short
         if abs(scale - 1.0) < 1e-3:
             return gray, 1.0
         interp = cv2.INTER_LINEAR if scale > 1.0 else cv2.INTER_AREA
@@ -553,7 +671,12 @@ class RingDetector:
         return block | 1
 
     def _find_digits(self, gray: np.ndarray, debug: dict) -> list[_Digit]:
-        """找“白纸上的黑数字”候选，坐标换回原始分辨率。
+        """多尺度找“白纸上的黑数字”候选，坐标换回原始分辨率。
+
+        第一遍按 digit_short_min/max 选工作短边；只找到 0~1 个数字时，再用
+        更大的工作短边（最多 _DIGIT_SECOND_SHORT_CAP）扫一遍：远距离/模糊
+        时数字在低分辨率工作图上可能只剩十几像素，放大一层更容易保留笔画。
+        两遍结果按中心距去重，分高的留下。
 
         做法：CLAHE 提对比度 -> 自适应阈值反相 -> 十字核闭运算 -> 连通域，
         再用面积/尺寸/长宽比/填充率/实心度/外围亮度等条件过滤。
@@ -561,7 +684,7 @@ class RingDetector:
         参数
         ----
         gray  : 原始分辨率灰度图
-        debug : self.last_debug，写入 digit_candidates 和耗时
+        debug : self.last_debug，写入 digit_candidates / digit_scales / 耗时
 
         返回
         ----
@@ -569,11 +692,60 @@ class RingDetector:
         """
         t0 = time.monotonic()
         work, scale = self._digit_work_image(gray)
+        digits = self._scan_digits(work, scale)
+        primary_short = int(min(work.shape[:2]))
+        scanned = [primary_short]
+        short_side = float(min(gray.shape[:2]))
+        # 只在“已经找到 1 个数字、想找回旁边那个”或“小画面一个都没找到”时
+        # 再放大扫一遍。720p 的第一遍已经是原分辨率，再放大既慢又容易把
+        # 布褶/铲子边上的暗块放大成假数字；远景漏数字交给环组回退。
+        want_second = len(digits) == 1 and primary_short <= 720
+        if not want_second and len(digits) == 0 and short_side < 480.0:
+            want_second = True
+        if want_second:
+            second_short = min(
+                _DIGIT_SECOND_SHORT_CAP,
+                max(primary_short + 80, int(round(primary_short * 1.5))),
+            )
+            if second_short >= primary_short * 1.15:
+                work2, scale2 = self._digit_work_image(gray, second_short)
+                if work2 is not gray:
+                    more = self._scan_digits(work2, scale2)
+                    if more:
+                        digits = self._merge_digits(digits + more)
+                    scanned.append(int(min(work2.shape[:2])))
+        debug["digit_scales"] = scanned
+        debug["digit_candidates"] = [
+            {
+                "cx": float(digit.cx),
+                "cy": float(digit.cy),
+                "w": float(digit.w),
+                "h": float(digit.h),
+                "contrast": float(digit.contrast),
+                "score": float(digit.score),
+                "aspect": float(digit.aspect),
+                "side_ratio": float(digit.side_ratio),
+            }
+            for digit in digits[:20]
+        ]
+        debug["timings"]["digit_scan"] = (time.monotonic() - t0) * 1000.0
+        return digits
+
+    def _scan_digits(self, work: np.ndarray, scale: float) -> list[_Digit]:
+        """在给定工作图上跑一遍数字候选检测，坐标换回原始分辨率。
+
+        参数
+        ----
+        work  : 工作分辨率灰度图
+        scale : 工作图坐标 / 原图坐标
+
+        返回
+        ----
+        list[_Digit]，后续由 _find_digits() 做多尺度合并。
+        """
         height, width = work.shape[:2]
         if min(height, width) < 80:
-            debug["timings"]["digit_scan"] = (time.monotonic() - t0) * 1000.0
             return []
-
         enhanced = self._clahe.apply(work)
         blur = cv2.GaussianBlur(enhanced, (3, 3), 0)
         block = self._digit_block_size(height, width)
@@ -616,8 +788,14 @@ class RingDetector:
             fill = area / float(max(bw * bh, 1))
             if not _in_range(fill, _DIGIT_FILL):
                 continue
-            # 贴边的不要：靶标不会贴着画面边缘，贴边多半是车体/黑布/UI
+            # 贴边的不要：靶标不会贴着画面边缘，贴边多半是车体/黑布/UI。
+            # 除了一像素硬边，再按中心位置留 3%/4% 的余量：黑铲子/支架经常在
+            # 画面最边上形成窄长暗块，被当成数字 1。
             if x0 <= 1 or y0 <= 1 or x0 + bw >= width - 1 or y0 + bh >= height - 1:
+                continue
+            cx_frac = (x0 + bw * 0.5) / float(width)
+            cy_frac = (y0 + bh * 0.5) / float(height)
+            if not (0.03 <= cx_frac <= 0.97 and 0.04 <= cy_frac <= 0.94):
                 continue
 
             mask = (labels[y0:y0 + bh, x0:x0 + bw] == label).astype(np.uint8)
@@ -657,6 +835,13 @@ class RingDetector:
             if contrast < self.digit_min_contrast:
                 continue
 
+            # 数字形状特征（与缩放无关）：高/宽比、左右墨量比。
+            # 1 号窄长、3 号墨偏右、2 号左右均匀，用来在 partial 时认编号。
+            half = bw // 2
+            left_ink = float(mask[:, :half].mean()) if half > 0 else 0.0
+            right_ink = float(mask[:, half:].mean()) if bw - half > 0 else 0.0
+            side_ratio = left_ink / max(right_ink, 1e-3)
+
             solid_score = float(np.clip((solidity - 0.5) / 0.4, 0.0, 1.0))
             fill_score = float(np.clip(1.0 - abs(fill - 0.45) / 0.35, 0.0, 1.0))
             contrast_score = float(np.clip(contrast / 75.0, 0.0, 1.0))
@@ -670,23 +855,39 @@ class RingDetector:
                     area=int(round(area / (scale * scale))),
                     contrast=contrast,
                     score=score,
+                    aspect=float(aspect),
+                    side_ratio=float(side_ratio),
                 )
             )
 
         digits.sort(key=lambda digit: -digit.score)
-        debug["digit_candidates"] = [
-            {
-                "cx": float(digit.cx),
-                "cy": float(digit.cy),
-                "w": float(digit.w),
-                "h": float(digit.h),
-                "contrast": float(digit.contrast),
-                "score": float(digit.score),
-            }
-            for digit in digits[:20]
-        ]
-        debug["timings"]["digit_scan"] = (time.monotonic() - t0) * 1000.0
         return digits
+
+    @staticmethod
+    def _merge_digits(digits: list[_Digit]) -> list[_Digit]:
+        """合并多尺度扫描结果：中心几乎重合的数字只留分数高的那个。
+
+        参数
+        ----
+        digits : 两遍扫描的候选合并列表
+
+        返回
+        ----
+        list[_Digit]，按 score 从高到低。
+        """
+        ordered = sorted(digits, key=lambda digit: -digit.score)
+        kept: list[_Digit] = []
+        for digit in ordered:
+            duplicate = False
+            for other in kept:
+                limit = 0.55 * max(4.0, min(float(digit.h), float(other.h)))
+                if float(np.hypot(digit.cx - other.cx, digit.cy - other.cy)) <= limit:
+                    duplicate = True
+                    break
+            if not duplicate:
+                kept.append(digit)
+        kept.sort(key=lambda digit: -digit.score)
+        return kept
 
     def _pick_digit_triple(
         self, digits: list[_Digit]
@@ -767,6 +968,153 @@ class RingDetector:
         ) / 3.0
         return 0.40 * collinear + 0.25 * balance + 0.15 * uniform + 0.20 * contrast
 
+    @staticmethod
+    def _classify_digit(digit: _Digit) -> int:
+        """认数字框里印的是 1、2 还是 3。
+
+        只用与距离/缩放无关的形状量：
+        - 1 号是窄长笔画（高/宽 >= 1.45）；
+        - 3 号墨量偏右（左/右 <= 0.75）；
+        - 2 号左右均匀（左/右 >= 0.85）。
+        实测 1 号 aspect 1.68~2.24、2 号左右比 0.93~1.08、3 号左右比 0.46~0.57，
+        阈值都落在两组实测值中间。
+
+        参数
+        ----
+        digit : 数字候选（aspect/side_ratio 在检测时算好）
+
+        返回
+        ----
+        1/2/3；形状不明确时返回 0。
+        """
+        if digit.aspect >= _DIGIT_ONE_ASPECT_MIN:
+            return 1
+        if digit.side_ratio <= _DIGIT_THREE_SIDE_RATIO_MAX:
+            return 3
+        if digit.side_ratio >= _DIGIT_TWO_SIDE_RATIO_MIN:
+            return 2
+        return 0
+
+    def _number_digit_pair(
+        self,
+        first_ring: Ring,
+        first_digit: _Digit,
+        second_ring: Ring,
+        second_digit: _Digit,
+        debug: dict,
+    ) -> tuple[list[Ring], bool]:
+        """两个数字锚点目标 -> 带编号的 Ring（能确定编号时）。
+
+        判据分两层：
+        1) 间距 / 环半径看出这两个是相邻（gap≈1）还是中间隔了一个（gap≈2）；
+        2) 数字形状认出左/右分别是几号，用来给相邻对定位（1、2 还是 2、3），
+           也用来验证 gap≈2 的对确实是 1 号和 3 号。
+
+        参数
+        ----
+        first_ring, second_ring   : 按 cx 从左到右的两个 partial Ring
+        first_digit, second_digit : 对应的数字候选
+        debug                     : self.last_debug（写 grouping 诊断）
+
+        返回
+        ----
+        (两个 Ring, 是否已编号)。未编号时返回原 Ring（number=0）。
+        """
+        spacing = float(
+            np.hypot(second_ring.cx - first_ring.cx, second_ring.cy - first_ring.cy)
+        )
+        mean_radius = 0.5 * (float(first_ring.radius) + float(second_ring.radius))
+        if mean_radius <= 1e-6:
+            return [first_ring, second_ring], False
+        # 相邻两个靶标的理论间距 = radius / RING_RADIUS_PER_SPACING ≈ 3.16R；
+        # 1、3 号中间少一个，实测 gap≈2.0，相邻对 gap≈1.0。
+        expected_spacing = mean_radius / RING_RADIUS_PER_SPACING
+        gap = spacing / max(expected_spacing, 1e-6)
+        left_number = self._classify_digit(first_digit)
+        right_number = self._classify_digit(second_digit)
+        debug["grouping"] = {
+            "source": "digit_pair_raw",
+            "gap": float(gap),
+            "classes": [int(left_number), int(right_number)],
+        }
+
+        numbers: tuple[int, int]
+        if gap >= 1.55:
+            # 中间隔了一个：只可能是 1 号和 3 号。要求至少一侧数字形状对上，
+            # 避免把“同一靶标拆出的两个碎块”排成 1、3 号。
+            if (
+                left_number in (0, 1)
+                and right_number in (0, 3)
+                and (left_number == 1 or right_number == 3)
+            ):
+                numbers = (1, 3)
+            else:
+                return [first_ring, second_ring], False
+        else:
+            # 相邻对：左边只可能是 1 或 2；右边必须比左边大 1（或形状未知）。
+            if left_number == 1:
+                left = 1
+            elif left_number == 2:
+                left = 2
+            elif left_number == 0 and right_number == 2:
+                left = 1
+            elif left_number == 0 and right_number == 3:
+                left = 2
+            else:
+                return [first_ring, second_ring], False
+            if right_number not in (0, left + 1):
+                return [first_ring, second_ring], False
+            numbers = (left, left + 1)
+
+        numbered = [
+            Ring(
+                number=int(numbers[0]),
+                cx=float(first_ring.cx),
+                cy=float(first_ring.cy),
+                radius=float(first_ring.radius),
+                circles=int(first_ring.circles),
+                score=float(first_ring.score),
+            ),
+            Ring(
+                number=int(numbers[1]),
+                cx=float(second_ring.cx),
+                cy=float(second_ring.cy),
+                radius=float(second_ring.radius),
+                circles=int(second_ring.circles),
+                score=float(second_ring.score),
+            ),
+        ]
+        debug["grouping"]["numbers"] = [int(numbers[0]), int(numbers[1])]
+        return numbered, True
+
+    def _number_single_digit(self, ring: Ring, digit: _Digit) -> Ring:
+        """单个数字锚点目标 -> 能认出编号就写进 Ring，认不出保持 number=0。
+
+        新场景（2/3 被绿/蓝物料挡住）只剩 1 号完全可见，此时没有第二/第三个
+        锚点做几何校验，只能靠数字形状本身：aspect/左右墨量对 1/2/3 的区分度
+        实测很稳（见 _classify_digit）。数字候选分数太低时不硬编号。
+
+        参数
+        ----
+        ring  : 已通过环带验证的单个 partial Ring（number=0）
+        digit : 对应的数字候选
+
+        返回
+        ----
+        带编号的新 Ring；形状不明确/分数太低时原样返回。
+        """
+        number = self._classify_digit(digit)
+        if not number or digit.score < 0.55:
+            return ring
+        return Ring(
+            number=int(number),
+            cx=float(ring.cx),
+            cy=float(ring.cy),
+            radius=float(ring.radius),
+            circles=int(ring.circles),
+            score=float(ring.score),
+        )
+
     def _digit_ring(
         self,
         gray: np.ndarray,
@@ -792,6 +1140,11 @@ class RingDetector:
         """
         # 从数字外侧开始采样：0.55*外接矩形对角线，刚好跨过数字笔画
         r_min = 0.55 * float(np.hypot(digit.w, digit.h)) + 2.0
+        # 径向采样别一路扫到 0.35*短边：数字只有二十来像素高时，扫描范围会
+        # 越过白纸边缘把地面/布褶也扫进来，整条证据反而被判成无效（live 帧
+        # 的 1/3 号原本就是因为这个漏掉的）。按数字尺寸把上限压到 3.4 倍数字高。
+        size_cap = max(24.0, _DIGIT_RMAX_PER_HEIGHT * digit.h, 2.2 * digit.w)
+        r_max = min(float(r_max), size_cap)
         _, _, evidence = self._locate_rings(
             gray,
             digit.cx,
@@ -820,12 +1173,21 @@ class RingDetector:
                 # 这时宁可用三点间距估的半径（误差只有几个百分点）
                 radius = float(expected_radius)
             circles = max(1, int(round(evidence.valleys)))
-            if expected_radius is None and not (
-                0.8 * digit.h <= radius <= 3.2 * digit.h
-            ):
-                # 没有间距兜底时，环半径要和外圈/数字的比例对得上（规则约 1.5~2.4）；
-                # 半径是数字高的五六倍，说明认到的是盘边/地砖，不是靶标
-                return None
+            if expected_radius is None:
+                # 没有间距兜底时，环半径要和外圈/数字的比例对得上（规则约 1.5）；
+                # 半径是数字高的两三倍、或环带只是一片浅阴影，说明认到的是
+                # 盘边/布褶/地面纹理，不是靶标。
+                if not (
+                    _DIGIT_RADIUS_PER_HEIGHT[0] * digit.h
+                    <= radius
+                    <= _DIGIT_RADIUS_PER_HEIGHT[1] * digit.h
+                ):
+                    return None
+                if (
+                    evidence.depth_median < _PARTIAL_MIN_DEPTH
+                    or evidence.paper_ratio < _PARTIAL_MIN_PAPER_RATIO
+                ):
+                    return None
         return Ring(
             number=int(number),
             cx=float(digit.cx),
@@ -1005,12 +1367,25 @@ class RingDetector:
         profile_std = profile[good].std(axis=1)
         contrast = float(np.median(profile_std)) if profile_std.size else 0.0
         strength = float(depth[strong].sum()) if strong.any() else 0.0
+        # 纸面占比：真靶标的剖面大部分采样点落在白纸底上（中位数接近 85 分位）；
+        # 白布/黑布/地面的褶皱是“大片暗区 + 少量亮脊”，中位数会被拉得很低。
+        valid = profile[index_ok]
+        if valid.size:
+            paper_ratio = float(np.median(valid)) / max(
+                float(np.percentile(valid, 85.0)), 1.0
+            )
+        else:
+            paper_ratio = 0.0
+        # 暗谷深度中位数：印刷环线是又细又黑的线，布褶/阴影是宽而浅的渐变。
+        depth_median = float(np.median(depth[strong])) if strong.any() else 0.0
         return _Evidence(
             good_dirs=int(good.sum()),
             valleys=valleys,
             radius=median_outer,
             strength=strength,
             contrast=contrast,
+            depth_median=depth_median,
+            paper_ratio=paper_ratio,
         )
 
     def _locate_rings(
@@ -1174,8 +1549,11 @@ class RingDetector:
         verified: list[_RingCand] = []
         debug_candidates: list[dict] = []
         for _, cx, cy, evidence in distinct[:limit]:
+            # force=False：低分辨率投票映射回来的中心如果已经有足够的方向证据，
+            # 就直接用，不再做 9 次局部搜索。远景下这一步能把回退耗时压掉一半
+            # 以上；只有证据不足的候选才值得精修。
             refined_x, refined_y, refined = self._locate_rings(
-                gray, cx, cy, r_min, r_max, half=half, force=True
+                gray, cx, cy, r_min, r_max, half=half, force=False
             )
             if refined is None:
                 continue
@@ -1184,6 +1562,12 @@ class RingDetector:
                 and refined.valleys >= self.min_alternations
                 and refined.contrast >= self.min_contrast
                 and refined.radius > 2.0
+                # 回退路径没有数字锚点，只能靠环带本身；再加三道“真靶标”约束：
+                # 半径别顶到短边 18% 以上（布褶/盘边/地面大圆弧），暗谷要够深
+                # （印刷环线 vs 宽而浅的阴影），剖面大部分要是亮纸面。
+                and refined.radius <= _FALLBACK_MAX_RADIUS_FRAC * short
+                and refined.depth_median >= _FALLBACK_MIN_DEPTH
+                and refined.paper_ratio >= _FALLBACK_MIN_PAPER_RATIO
             )
             # 环带要基本在画面内：贴着画面边缘的候选（比如被裁掉一半的靶标）
             # 中心不可靠，不能拿去凑三点，否则 align_three 会拿假圆心去对
@@ -1202,6 +1586,8 @@ class RingDetector:
                     "radius": float(refined.radius),
                     "circles": int(round(refined.valleys)),
                     "good_dirs": int(refined.good_dirs),
+                    "depth_median": float(refined.depth_median),
+                    "paper_ratio": float(refined.paper_ratio),
                     "ok": bool(ok),
                 }
             )
@@ -1219,6 +1605,8 @@ class RingDetector:
                     circles=max(1, int(round(refined.valleys))),
                     score=float(score),
                     good_dirs=int(refined.good_dirs),
+                    depth_median=float(refined.depth_median),
+                    paper_ratio=float(refined.paper_ratio),
                 )
             )
         debug["ring_candidates"] = debug_candidates
@@ -1227,6 +1615,20 @@ class RingDetector:
             return []
 
         picked = self._nms_ring_candidates(verified)
+        # 单个无编号环：白布褶/盘边经常能凑出一个“像环”的候选，但方向覆盖和
+        # 暗谷深度明显弱于真实靶标。只放行证据很硬的单环（近处只剩一个环、
+        # 数字又被挡住的情况），弱的单个候选直接丢弃，避免页面上冒 #?。
+        if len(picked) == 1:
+            only = picked[0]
+            if (
+                only.good_dirs < 16
+                or only.depth_median < 24.0
+                or only.paper_ratio < 0.85
+            ):
+                debug["mode"] = "none"
+                debug["grouping"] = {"source": "ring_single_reject"}
+                return []
+
         triple = self._pick_ring_triple(picked)
         if triple is not None:
             points, triple_score = triple
@@ -1266,8 +1668,18 @@ class RingDetector:
             partials[0], partials[1], 2.40
         ):
             # 回退路径没有 triple 时，两个随机点必须看起来像相邻靶标（间距约
-            # 1.58*2R、半径接近），否则只返回得分最高的一个
-            partials = [partials[0]]
+            # 1.58*2R、半径接近）。对不上时：只有证据非常硬（方向数、谷深、
+            # 纸面比都接近近距离真靶标）才保留最强的那个，否则整组丢弃——
+            # 白布褶/黑铲子边上经常同时冒出两个“像环但不是环”的候选。
+            strongest = picked[0]
+            if (
+                strongest.good_dirs >= 32
+                and strongest.depth_median >= 34.0
+                and strongest.paper_ratio >= 0.88
+            ):
+                partials = [partials[0]]
+            else:
+                partials = []
         partials.sort(key=lambda ring: ring.cx)
         debug["mode"] = "ring_partial" if partials else "none"
         debug["grouping"] = {"source": "ring_partial", "count": len(partials)}
