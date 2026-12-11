@@ -223,6 +223,125 @@ class Block:
         )
 
 
+
+def _bbox_intersection(a: Block, b: Block) -> float:
+    """两个 Block 外接框的相交面积（像素^2）。"""
+    ax0, ay0 = a.cx - a.width * 0.5, a.cy - a.height * 0.5
+    ax1, ay1 = a.cx + a.width * 0.5, a.cy + a.height * 0.5
+    bx0, by0 = b.cx - b.width * 0.5, b.cy - b.height * 0.5
+    bx1, by1 = b.cx + b.width * 0.5, b.cy + b.height * 0.5
+    iw = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+    ih = max(0.0, min(ay1, by1) - max(ay0, by0))
+    return iw * ih
+
+
+def _dedupe_blocks(found: list[Block]) -> list[Block]:
+    """合并同一物体的多个颜色/多个轮廓候选。
+
+    同一物料常会同时被 darkblue 和 lightblue 命中：深色阴影一块、亮面一块。
+    这里按“交集占较小框 >45% 或 IoU>30%”视为同一物体；如果两个框几乎不
+    重叠但中心离得很近（小于较大框的 30%），也合并。保留面积最大的候选，
+    大框通常是物体主体，小框多是阴影/反光。
+
+    参数：
+        found：未排序的 Block 列表。
+    返回：
+        去重后的列表，按 area 从大到小。
+    """
+    kept: list[Block] = []
+    for block in sorted(found, key=lambda item: item.area, reverse=True):
+        duplicate = False
+        for other in kept:
+            inter = _bbox_intersection(block, other)
+            min_area = min(float(block.width * block.height),
+                           float(other.width * other.height))
+            union = float(block.width * block.height + other.width * other.height) - inter
+            if min_area > 0 and inter / min_area > 0.45:
+                duplicate = True
+                break
+            if union > 0 and inter / union > 0.30:
+                duplicate = True
+                break
+            dx = block.cx - other.cx
+            dy = block.cy - other.cy
+            if (dx * dx + dy * dy) ** 0.5 < 0.30 * max(block.width, block.height,
+                                                       other.width, other.height):
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(block)
+    return kept
+
+
+def _blue_v_median(hsv: np.ndarray, block: Block) -> float | None:
+    """取 Block 外接框内“蓝色系且足够饱和”像素的 V 中位数。
+
+    不用颜色掩膜本身统计：darkblue 掩膜只含 V<=129 的像素，统计出来永远
+    是深蓝。这里在 bbox 里按 H 80~130、S>=60 重新取像素，才能看到物体
+    亮面的真实明度。
+
+    参数：
+        hsv：整帧 HSV 图。
+        block：待复核的蓝/浅蓝 Block。
+    返回：
+        V 中位数；框内没有足够蓝色像素时返回 None。
+    """
+    h, w = hsv.shape[:2]
+    x0 = max(0, int(round(block.cx - block.width * 0.5)))
+    x1 = min(w, int(round(block.cx + block.width * 0.5)))
+    y0 = max(0, int(round(block.cy - block.height * 0.5)))
+    y1 = min(h, int(round(block.cy + block.height * 0.5)))
+    patch = hsv[y0:y1, x0:x1]
+    if patch.size == 0:
+        return None
+    hue = patch[:, :, 0]
+    sat = patch[:, :, 1]
+    val = patch[:, :, 2]
+    mask = (hue >= 80) & (hue <= 130) & (sat >= 60) & (val >= 20)
+    values = val[mask]
+    if values.size < 20:
+        return None
+    return float(np.median(values))
+
+
+def _blue_v_split() -> float:
+    """返回 darkblue/lightblue 的 V 分界（默认范围是 129/130 -> 129.5）。
+
+    标定页改过范围时用标定后的上/下界中点，避免仍按旧的 130 分。
+    """
+    try:
+        dark = COLOR_RANGES.get("darkblue")
+        light = COLOR_RANGES.get("lightblue")
+        dark_hi = float(dark[0][1][2])
+        light_lo = float(light[0][0][2])
+        if light_lo >= dark_hi:
+            return (dark_hi + light_lo) * 0.5
+    except (IndexError, TypeError, ValueError):
+        pass
+    return 129.5
+
+
+def _recolor_blue(hsv: np.ndarray, block: Block) -> Block:
+    """按 bbox 内蓝色像素 V 中位数复核 darkblue/lightblue。
+
+    参数：
+        hsv：整帧 HSV 图。
+        block：候选 Block（可能颜色标错）。
+    返回：
+        颜色复核后的 Block；非蓝色或像素不足时原样返回。
+    """
+    if block.color not in ("darkblue", "lightblue"):
+        return block
+    median_v = _blue_v_median(hsv, block)
+    if median_v is None:
+        return block
+    color = "lightblue" if median_v >= _blue_v_split() else "darkblue"
+    if color == block.color:
+        return block
+    return Block(color=color, cx=block.cx, cy=block.cy, width=block.width,
+                 height=block.height, area=block.area, fill=block.fill)
+
+
 class BlockDetector:
     """多颜色物块检测器。
 
@@ -321,6 +440,9 @@ class BlockDetector:
                     )
                 )
 
+        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+        found = _dedupe_blocks(found)
+        found = [_recolor_blue(hsv, block) for block in found]
         found.sort(key=lambda b: b.area, reverse=True)
         return found
 
@@ -347,7 +469,6 @@ def draw(frame_bgr: np.ndarray, blocks: list[Block]) -> np.ndarray:
     """
     out = frame_bgr.copy()
     h, w = out.shape[:2]
-    cv2.line(out, (w // 2, 0), (w // 2, h), (255, 255, 255), 1)
     palette = {
         "red": (0, 0, 255),
         "yellow": (0, 255, 255),
