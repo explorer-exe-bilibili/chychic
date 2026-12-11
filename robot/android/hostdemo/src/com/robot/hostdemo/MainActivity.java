@@ -848,6 +848,13 @@ public class MainActivity extends Activity {
         sb.append("#!/system/bin/sh\n");
         sb.append("# 由考核助手生成，每次启动都会覆盖本文件。\n");
         sb.append("# 不直接整串塞给 su -c，避免空引号被剥掉。\n");
+        // 手机重启后 chroot 里的 /dev、/proc、/sys 会全部丢失；必须每次启动前
+        // 重新 bind，否则 UVC 看不到 /dev/bus/usb，vision 也会缺 /sys。
+        sb.append("ROOT=").append(CHROOT_DIR).append("\n");
+        sb.append("mkdir -p $ROOT/dev $ROOT/proc $ROOT/sys\n");
+        sb.append("mountpoint -q $ROOT/dev || mount --bind /dev $ROOT/dev\n");
+        sb.append("mountpoint -q $ROOT/proc || mount --bind /proc $ROOT/proc\n");
+        sb.append("mountpoint -q $ROOT/sys || mount --bind /sys $ROOT/sys\n");
         sb.append("pkill -f '[t]eleop.py'\n");
         sb.append("chroot ").append(CHROOT_DIR)
                 .append(" /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root ")
