@@ -331,6 +331,47 @@ def _strict_rings(rings) -> list:
     return kept
 
 
+#: 编号环在显示层的短时保持（秒）。检测器单帧抖动/物料遮挡时，页面不闪。
+_RING_HOLD_SEC = 0.5
+
+
+def _hold_numbered_rings(current, cache: dict, now: float,
+                          hold_sec: float = _RING_HOLD_SEC) -> list:
+    """编号环的显示层短时保持。
+
+    只处理 number=1/2/3 的环；缓存每个编号最近一次的有效结果，当前帧
+    缺失且未超过 hold_sec 时把它补回来。#?/未知编号不缓存，避免假环
+    被保持。剧本用的 _vision["rings"] 仍是原始检测，不受这里影响。
+
+    参数：
+        current：当前帧（已 strict 过滤）的 ring 列表。
+        cache：worker 内的 dict[number] = (ring, 时间)。会被原地更新。
+        now：当前 time.monotonic()。
+        hold_sec：保持时长。
+    返回：
+        list：当前环 + 未超时的编号环。
+    """
+    active = {}
+    out = []
+    for ring in current or []:
+        try:
+            number = int(_obj_get(ring, "number", 0))
+        except (TypeError, ValueError):
+            number = 0
+        if 1 <= number <= 3:
+            active[number] = ring
+            cache[number] = (ring, now)
+        out.append(ring)
+    for number, (ring, stamp) in list(cache.items()):
+        if number in active:
+            continue
+        if now - stamp <= hold_sec:
+            out.append(ring)
+        else:
+            cache.pop(number, None)
+    return out
+
+
 def _strict_lanes(lane):
     """严格模式的双边线过滤：证据不足的一律当「未检测」。
 
@@ -559,6 +600,7 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
     last_seq = -1
     qr_text = ""
     frame_no = 0
+    ring_hold: dict[int, tuple] = {}
     undist = None
     und_tried = False
     save_dir = None
@@ -610,6 +652,11 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
             # MissionLink.snapshot() 和剧本拿到的永远是未过滤的数据。
             rings_display = (_strict_rings(rings_all) if _strict_display
                              else rings_all)
+            if cfg["rings"]:
+                rings_display = _hold_numbered_rings(rings_display, ring_hold,
+                                                 time.monotonic())
+            else:
+                ring_hold.clear()
             lanes_display = (_strict_lanes(lanes_all) if _strict_display
                              else lanes_all)
             # 画好再存：网页上看到的就是「检测结果」，不用再猜它认到了什么
