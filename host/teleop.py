@@ -45,6 +45,7 @@ _state = {
     "w": 0.0,
     "t": 0.0,
     "estop": False,
+    "lf": False,
 }
 _lock = threading.Lock()
 
@@ -3745,7 +3746,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if u.path == "/estop":
             with _lock:
-                _state.update(v=0.0, w=0.0, t=time.monotonic(), estop=True)
+                _state.update(v=0.0, w=0.0, t=time.monotonic(), estop=True, lf=False)
             if self.mcu:
                 self.mcu.estop()
             self._send(200, b'{"ok":true}')
@@ -3892,10 +3893,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"ok": False, "msg": "没有链路"}).encode(), "application/json")
                 return
             self.mcu.start_line_follow()
+            with _lock:
+                _state["lf"] = True
             self._send(200, json.dumps({"ok": True}).encode(), "application/json")
             return
 
         if u.path == "/lf/stop":
+            with _lock:
+                _state["lf"] = False
             if self.mcu:
                 self.mcu.stop()
             self._send(200, json.dumps({"ok": True}).encode(), "application/json")
@@ -4002,6 +4007,8 @@ class Handler(BaseHTTPRequestHandler):
             # 注意这里必须真的**动了杆**（v/w 非零）才抢，否则网页 20Hz 的
             # 空闲上报（v=w=0）会每秒几十次把刚启动的剧本打掉。
             if v or w:
+                with _lock:
+                    _state["lf"] = False
                 _mission_stop("摇杆接管，剧本已停止")
 
             with _lock:
@@ -4173,6 +4180,7 @@ def main() -> int:
                 latched = _state["estop"]
                 v = _state["v"] if fresh else 0.0
                 w = _state["w"] if fresh else 0.0
+                lf_active = bool(_state.get("lf", False))
 
             with _calib_lock:
                 calib_active = now < _calib["until"]
@@ -4206,6 +4214,9 @@ def main() -> int:
                 # 剧本模式：剧本只改期望值，真正下发在这里（50Hz 不中断，
                 # 剧本 wait 多久都不会让下位机看门狗刹车）
                 _mission_link.pump(mcu)
+            elif lf_active:
+                # 基础循迹：主循环只补发 line follow，绝不能被下面的 manual 覆盖
+                mcu.start_line_follow()
             else:
                 # MANUAL 模式按设计就是 50Hz 持续下发，不做去重——
                 # 去重会导致"从急停恢复后模式切不回来"
