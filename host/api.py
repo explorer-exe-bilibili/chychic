@@ -518,6 +518,96 @@ def turn_right(deg: float = 90.0, w: float = 0.9, timeout: float | None = None) 
     return _spin(float(deg), float(w), float(timeout if timeout is not None else 6.0), -1.0)
 
 
+def turn_until_line(direction: str = "right", min_deg: float = 65.0, max_deg: float = 105.0,
+                    w: float = 0.8, timeout: float | None = None,
+                    handover: bool = True, bits: tuple[int, ...] = LINE_BITS,
+                    need_all: bool = False, gyro: bool | None = None) -> float:
+    """原地转向过直角 + 转够最小角度后红外一压线就停手。
+
+    为什么比纯盲转 ``turn_right(90)`` 稳：车轮打滑或轮距误差会让 90° 盲转
+    偏差 ±10°；这里前 ``min_deg``（默认 65°）忽略红外、防止被拐角前的黑线
+    误停，超过 ``min_deg`` 后降速搜线，正中红外一压到新直道黑线就立刻停转并
+    交回循迹模块。
+
+    参数：
+        direction：转向方向，"right"（默认，B→C 右转）或 "left"。
+        min_deg：至少转过这个角度（度）后才开始认红外线。
+        max_deg：最大允许转角（度），到上限不管压没压线都停手。
+        w：基础原地角速度幅值（rad/s，给正数）。
+        timeout：超时秒数；None 表示默认 8.0s。
+        handover：停转后是否立刻调用 ``track()`` 交回下位机循迹（默认 True）。
+        bits：参与判线的红外通道，默认 ``LINE_BITS``（正中通道 2）。
+        need_all：True 表示 ``bits`` 全部压线才算；默认任一路压线即算。
+        gyro：是否强制用陀螺闭环；None 表示按 ``turn_sensor()`` 自动选择。
+    返回：
+        float：实际转过的角度（度，正数）。
+    """
+    dir_norm = str(direction).strip().lower()
+    if dir_norm == "left":
+        sign = +1.0
+    elif dir_norm == "right":
+        sign = -1.0
+    else:
+        raise ValueError(f"direction 必须是 'left' 或 'right'，收到 {direction!r}")
+
+    if gyro is None:
+        gyro = turn_sensor() == "gyro"
+
+    min_d = max(0.0, float(min_deg))
+    max_d = max(min_d + 1.0, float(max_deg))
+    base_w = max(0.35, abs(float(w)))
+    # 超过 min_deg 后进入抓线窗口，适当放慢转速避免冲过 18mm 细黑线
+    catch_w = min(base_w, max(0.35, 0.65 * base_w))
+    limit = float(timeout if timeout is not None else 8.0)
+
+    enc0 = enc()
+    y0 = yaw_deg() if gyro else 0.0
+    flipped = False
+    t0 = time.monotonic()
+    got = 0.0
+    tick = 0
+    caught = False
+
+    while True:
+        alive()
+        tick += 1
+        if gyro:
+            got = (yaw_deg() - y0) * sign
+            if not flipped and time.monotonic() - t0 > 0.25 and got < -0.5:
+                _c().yaw_flip()
+                y0 = yaw_deg()
+                flipped = True
+                got = 0.0
+                note("IMU 转向方向反了，已自动翻转符号")
+                continue
+        else:
+            got = turned_deg(enc0) * sign
+
+        mask = ir()
+        if tick % 25 == 0:
+            note(f"直角转弯 {got:.0f}/{min_d:.0f}° 红外 {mask:05b}")
+
+        if got >= min_d and on_line(bits=bits, need_all=need_all):
+            caught = True
+            break
+        if got >= max_d or time.monotonic() - t0 > limit:
+            note(f"直角转弯到 {got:.0f}°（上限 {max_d:.0f}°）红外 {mask:05b}")
+            break
+
+        cur_w = catch_w if got >= min_d else base_w
+        remain = math.radians(max(0.0, max_d - got))
+        cmd_w = min(cur_w, max(0.35, remain / 0.25))
+        _c().go(0.0, sign * cmd_w)
+        time.sleep(0.02)
+
+    _c().go(0.0, 0.0)
+    if caught:
+        note(f"直角转弯 {got:.0f}° 抓到新直道")
+    if handover:
+        track()
+    return max(0.0, float(got))
+
+
 def push_arc(deg: float = 100.0, v: float = 0.20, w: float = 0.9, sign: float = 1.0,
              timeout: float | None = None) -> float:
     """边前进边转（圆弧），转到 ``deg`` 度停。推方块用这个。
@@ -1652,6 +1742,98 @@ def line() -> tuple[float | None, float]:
     return snap["line"], snap["conf"]
 
 
+def corner(direction: str | None = None, min_conf: float = 0.0) -> dict | None:
+    """读取最新一帧检测到的赛道 90° 直角拐角（需要打开 ``"line"`` 视觉开关）。
+
+    参数：
+        direction：限定拐弯方向，"right"、"left" 或 None（任意方向）。
+        min_conf：最低置信度门限（0~1），低于此值当作没看到。
+    返回：
+        dict | None：包含 ``direction / x / y / x_frac / y_frac / offset /
+        angle_deg / arm_ratio / conf / dist`` 的字典，未检测到返回 None。
+    """
+    snap = snapshot()
+    if float(snap.get("age", 0.0)) > 1.0:
+        return None
+    raw = snap.get("corner")
+    if not raw:
+        return None
+    if direction is not None and raw.get("direction") != str(direction).strip().lower():
+        return None
+    if float(raw.get("conf", 0.0)) < float(min_conf):
+        return None
+    return dict(raw)
+
+
+def wait_corner(direction: str | None = "right", within_mm: float | None = 220.0,
+                min_y: float = 0.50, min_conf: float = 0.35,
+                seen: int = 3, timeout: float = 20.0) -> dict | None:
+    """等待视觉检测到指定方向的 90° 直角拐角进入触发距离，超时返回 None。
+
+    连续 ``seen`` 个**不同视觉帧**都满足条件才触发，避免单帧抖动或同一缓存帧被
+    重复计数导致误触发。距离判据优先用地面标定 ``dist <= within_mm``，未标定时
+    自动退回按拐点画面纵坐标 ``y_frac >= min_y`` 判断。
+
+    参数：
+        direction：期望拐弯方向，默认 "right"；传 None 表示左右都接受。
+        within_mm：触发距离上限（毫米，地面标定）；None 表示仅按 ``min_y`` 判断。
+        min_y：无地面标定（或 ``within_mm=None``）时的触发纵坐标下限（0~1，越大越近）。
+        min_conf：直角检测最低置信度（默认 0.35）。
+        seen：连续满足条件的视觉帧数（默认 3）。
+        timeout：最长等待时间（秒，默认 20.0）。
+    返回：
+        dict | None：触发那一帧的拐角字典，超时返回 None。
+    """
+    want_dir = None if direction is None else str(direction).strip().lower()
+    need_hits = max(1, int(seen))
+    t0 = time.monotonic()
+    hits = 0
+    last_seq = -1
+    tick = 0
+
+    while time.monotonic() - t0 < float(timeout):
+        alive()
+        tick += 1
+        snap = snapshot()
+        seq = int(snap.get("seq", 0))
+        # 当视觉线程提供递增帧号时，只在新帧到来时推进连续命中计数，避免一帧被算多拍
+        if seq > 0 and seq == last_seq:
+            time.sleep(0.02)
+            continue
+        if seq > 0:
+            last_seq = seq
+
+        raw = snap.get("corner") if float(snap.get("age", 0.0)) <= 1.0 else None
+        if (
+            raw is None
+            or (want_dir is not None and raw.get("direction") != want_dir)
+            or float(raw.get("conf", 0.0)) < float(min_conf)
+        ):
+            hits = 0
+            time.sleep(0.02)
+            continue
+
+        dist = raw.get("dist")
+        y_frac = float(raw.get("y_frac", 0.0))
+        if within_mm is not None and dist is not None:
+            close_ok = float(dist) <= float(within_mm)
+        else:
+            close_ok = y_frac >= float(min_y)
+
+        if close_ok:
+            hits += 1
+            if hits >= need_hits:
+                return dict(raw)
+        else:
+            hits = 0
+            if tick % 15 == 0:
+                dir_cn = "右" if raw.get("direction") == "right" else "左"
+                dist_txt = f"{float(dist):.0f}mm" if dist is not None else f"y={y_frac:.2f}"
+                note(f"远端看到{dir_cn}直角（{dist_txt}），继续循迹接近")
+        time.sleep(0.02)
+    return None
+
+
 def vision_track(mm: float = 150.0, offset: float = -0.2, v: float = 0.08,
                  k: float = 0.9, w_max: float = 0.55, min_conf: float = 0.25,
                  lost_time: float = 0.5, timeout: float | None = None) -> float:
@@ -1828,9 +2010,9 @@ __all__ = [
     "Stopped", "Aborted", "alive", "note", "log",
     "go", "stop", "track", "wait", "follow_for", "follow_vision",
     "enc", "moved_mm", "go_mm", "follow_vision", "turned_deg",
-    "yaw_deg", "yaw_age", "yaw_ready", "reset_yaw", "turn_sensor", "turn_left", "turn_right", "turn_to", "push_arc",
+    "yaw_deg", "yaw_age", "yaw_ready", "reset_yaw", "turn_sensor", "turn_left", "turn_right", "turn_until_line", "turn_to", "push_arc",
     "arc_back", "arc_back_until_line", "approach_until", "lift_to", "lift_wait",
-    "snapshot", "blocks", "find_block", "wait_block", "rings", "line", "vision_track",
+    "snapshot", "blocks", "find_block", "wait_block", "rings", "line", "corner", "wait_corner", "vision_track",
     "ir", "ir_bits", "on_line", "LINE_BITS", "vision_age",
     "tags", "find_tag", "wait_tag", "tag_distance_mm", "qr", "wait_qr",
     "wait_material", "align_tag", "align_material", "align_ring", "align_three", "AlignResult",

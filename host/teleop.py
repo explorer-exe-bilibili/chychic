@@ -81,6 +81,8 @@ _vision = {
     "conf": 0.0,
     "curve": 0.0,
     "rows": 0,
+    #: 直角拐角检测结果（vision.line.CornerDetection），随 "line" 开关一起更新。
+    "corner": None,
     "blocks": [],
     "rings": [],
     #: 严格模式过滤后的圆环/双边线，只给网页显示和视频标注用；
@@ -638,6 +640,11 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
             # 每帧只读一次检测开关快照：网页切开关，下一帧就生效。
             cfg = detect_config.snapshot()
             det = line_det.detect(frame) if cfg["line"] else None
+            corner_det = (
+                line_det.detect_corner(frame)
+                if cfg["line"] and hasattr(line_det, "detect_corner")
+                else None
+            )
             # 双边线：接口可能还没落地，_dual_detect 里延迟 import + 吞异常，
             # 拿不到就是 None，页面显示「双边线未就绪」，不影响其它检测。
             lanes_all = _dual_detect(frame) if cfg["lanes"] else None
@@ -680,6 +687,7 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                     conf=det.confidence if det else 0.0,
                     curve=det.curve if det else 0.0,
                     rows=int(det.rows) if det else 0,
+                    corner=corner_det,
                     lanes=lanes_all,
                     lanes_display=lanes_display,
                     blocks=blocks,
@@ -810,11 +818,28 @@ def _vision_payload() -> dict:
             dist, _src = block_distance_mm(widest, snap["w"], snap["h"], MATERIAL_WIDTH_MM)
         except Exception:  # noqa: BLE001
             dist = None
+    corner_obj = snap.get("corner")
+    corner_summary = None
+    if corner_obj is not None:
+        c_dist = None
+        try:
+            from vision.distance import floor_point_distance_mm
+
+            c_dist = floor_point_distance_mm(corner_obj.y, snap["h"])
+        except Exception:  # noqa: BLE001
+            c_dist = None
+        corner_summary = {
+            "direction": str(corner_obj.direction),
+            "y_frac": round(float(corner_obj.y_frac), 3),
+            "conf": round(float(corner_obj.confidence), 2),
+            "dist": None if c_dist is None else int(round(c_dist)),
+        }
     return {
         # 检测开关：某一项结果是 None/空的时候，据此区分「没开」和「没检测到」
         "detect": _detect_snapshot(),
         "line": None if snap["line"] is None else round(snap["line"], 3),
         "conf": round(snap["conf"], 2),
+        "corner": corner_summary,
         "blocks": len(snap["blocks"]),
         # 主页面 /state 的圆环计数也按显示规则来（严格模式不把假环算进去）
         "rings": len(snap.get("rings_display") or []),
@@ -1058,6 +1083,28 @@ class MissionLink:
             }
             for r, d in zip(snap["rings"], ring_dists)
         ]
+        corner_obj = snap.get("corner")
+        corner_dict = None
+        if corner_obj is not None:
+            c_dist = None
+            try:
+                from vision.distance import floor_point_distance_mm
+
+                c_dist = floor_point_distance_mm(corner_obj.y, snap["h"])
+            except Exception:  # noqa: BLE001
+                c_dist = None
+            corner_dict = {
+                "direction": str(corner_obj.direction),
+                "x": float(corner_obj.x),
+                "y": float(corner_obj.y),
+                "x_frac": float(corner_obj.x_frac),
+                "y_frac": float(corner_obj.y_frac),
+                "offset": float(corner_obj.offset),
+                "angle_deg": float(corner_obj.angle_deg),
+                "arm_ratio": float(corner_obj.arm_ratio),
+                "conf": float(corner_obj.confidence),
+                "dist": None if c_dist is None else round(float(c_dist)),
+            }
         return {
             "blocks": blocks,
             "rings": rings,
@@ -1074,6 +1121,8 @@ class MissionLink:
             "qr": snap.get("qr", ""),
             "line": snap["line"],
             "conf": snap["conf"],
+            "corner": corner_dict,
+            "seq": int(snap.get("seq", 0)),
             "w": w,
             "h": snap["h"],
             "age": snap["age"],

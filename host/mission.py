@@ -35,12 +35,13 @@ from api import *  # noqa: F401,F403  原语都在 api.py 里
 #           vision_track(mm, offset=-0.2) ← 用摄像头看着线走一小段（线保持在偏左）
 #           follow_vision(mm, target_offset=-0.15)  ← 用相机看线走一段（线偏左）
 #           turn_left(deg) / turn_right(deg) / turn_to(deg)
+#           turn_until_line(direction, min_deg, max_deg)  ← 原地转弯并在压到新黑线时停手
 #           push_arc(deg, v, w, sign) / arc_back(deg, sign)
 #           arc_back_until_line(min_deg, max_deg, sign)   ← 回正，中间红外压线就交给循迹
 #           approach_until(颜色, width_frac)
 #
 #  感知     snapshot() / blocks() / find_block(*颜色) / wait_block(...)
-#           rings() / line() / ir() / ir_bits() / on_line() / vision_age()
+#           rings() / line() / corner() / wait_corner(...) / ir() / ir_bits() / on_line() / vision_age()
 #           dist_of(block) / width_frac_of(block) / offset_of(block)
 #
 #  tag      tags() / find_tag(id) / wait_tag(id, seen, timeout)
@@ -265,13 +266,20 @@ def start_a() -> None:
 
 
 def start_b(targets=None) -> None:
+    """B 区抓取物料，并沿黑线通过 B→C 的 90° 右转直角弯。
+
+    参数：
+        targets：物料颜色抓取顺序列表；None 时使用默认 ["green", "darkblue", "lightblue"]。
+    返回：
+        无；完成后停稳在通往 C 区的直道黑线上。
+    """
     if targets is None:
-        targets=["green", "darkblue", "lightblue"]
-    enable_detection("meterial")  # 开物料检测，别关掉
+        targets = ["green", "darkblue", "lightblue"]
+    enable_detection("blocks")  # 开物料检测，别关掉
     note("开始B区任务")
-    target=targets[0]
+    target = targets[0]
     track()
-    b=wait_material(target, within_mm=340, min_width=0.02, seen=5, timeout=30)
+    b = wait_material(target, within_mm=340, min_width=0.02, seen=5, timeout=30)
     if b is None:
         raise Aborted("没看到物料")
     turn_left(90)
@@ -279,21 +287,83 @@ def start_b(targets=None) -> None:
     turn_right(90)
     go_mm(350, v=0.15)
     turn_left(90)
-    go(0.1,0.0)
+    go(0.1, 0.0)
     wait_material(target, within_mm=400, min_width=0.02, seen=5, timeout=30)
-    res=align_three("material", colors=targets, near_mm=20, target=0, speed=0.05,timeout=100, visible_all=False)
-    go_mm(180,0.03,0.0)
+    res = align_three("material", colors=targets, near_mm=20, target=0, speed=0.05, timeout=100, visible_all=False)
+    go_mm(180, 0.03, 0.0)
     stop()
-    disable_detection("meterial")
+    disable_detection("blocks")
     lift_to(50)
     lift_wait(10.0)
     note("B 区：抓完物料，准备去 C 区")
     arc_back_until_line(min_deg=20.0, max_deg=120.0, sign=-1.0, v=-0.03, w=-0.15, bits=(1,))
     wait(0.5)
     stop()
-    track(speed_mm_s=0.1)
-    wait(5)
-    stop()
+
+    # ---- B 区 → C 区：视觉检测 90° 右转直角弯 ------------------------------
+    # 逼近直角时的下位机循迹速度（mm/s，下位机合法范围 20~400）
+    CORNER_TRACK_SPEED_MM_S = 100.0
+    # 地面标定触发距离（mm）：拐点进入车头前方 220mm 内即锁定
+    CORNER_TRIGGER_DIST_MM = 220.0
+    # 无地面标定时的兜底触发行号（0 顶部 ~ 1 底部，越大越近）
+    CORNER_TRIGGER_MIN_Y = 0.52
+    # 叉子前端（地面标定 0 点）到左右驱动轮轴心的距离（mm），实车可按出弯位置微调
+    CORNER_AXLE_OFFSET_MM = 150.0
+    # 相机延迟（约 110ms）与减速余量补偿（mm）
+    CORNER_LATENCY_COMP_MM = 15.0
+    # 无地面标定时触发后默认直行到拐点上方的距离（mm）
+    CORNER_FALLBACK_FORWARD_MM = 320.0
+
+    enable_detection("line")  # 开启视觉黑线与直角检测
+    try:
+        note("B 区 → C 区：低速循迹寻找右侧直角")
+        track(speed_mm_s=CORNER_TRACK_SPEED_MM_S)
+        corner_hit = wait_corner(
+            direction="right",
+            within_mm=CORNER_TRIGGER_DIST_MM,
+            min_y=CORNER_TRIGGER_MIN_Y,
+            min_conf=0.35,
+            seen=3,
+            timeout=15.0,
+        )
+        if corner_hit is None:
+            stop()
+            raise Aborted("未检测到 B→C 右转直角弯")
+
+        # 计算把驱动轮轴心送到直角交点正上方所需直行距离
+        corner_dist = corner_hit.get("dist")
+        if corner_dist is not None:
+            forward_mm = max(
+                0.0,
+                float(corner_dist) + CORNER_AXLE_OFFSET_MM - CORNER_LATENCY_COMP_MM,
+            )
+            dist_desc = f"距 {float(corner_dist):.0f}mm"
+        else:
+            forward_mm = CORNER_FALLBACK_FORWARD_MM
+            dist_desc = f"y={float(corner_hit.get('y_frac', 0.0)):.2f}"
+
+        note(f"检测到右侧直角（{dist_desc}），直行 {forward_mm:.0f}mm 对准转轴")
+        if forward_mm >= 1.0:
+            go_mm(forward_mm, v=0.10)
+        else:
+            stop()
+
+        # 先盲转过 65° 避开旧线干扰，之后中间红外压到新直道黑线即停转并交回循迹
+        note("开始 90° 右转过直角，红外抓线")
+        turned = turn_until_line(
+            direction="right",
+            min_deg=65.0,
+            max_deg=105.0,
+            w=0.8,
+            bits=LINE_BITS,
+            handover=True,
+        )
+        note(f"直角右转完成（{turned:.0f}°），循迹稳线")
+        track(speed_mm_s=CORNER_TRACK_SPEED_MM_S)
+        wait(1.0)
+        stop()
+    finally:
+        disable_detection("line")
 
 
 # ==========================================================================

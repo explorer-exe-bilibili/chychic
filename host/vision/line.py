@@ -90,6 +90,561 @@ class LineDetector:
 
         return Detection(offset=offset, confidence=conf, curve=curve, rows=len(near))
 
+    def detect_corner(
+        self,
+        frame_bgr: np.ndarray,
+        direction: str | None = None,
+    ) -> "CornerDetection | None":
+        """检测画面前方的 90° 直角转弯（L 型拐角）。
+
+        参数：
+            frame_bgr：原始 BGR（或灰度）图像。
+            direction：限定方向，"right"、"left" 或 None（左右都检测）。
+        返回：
+            CornerDetection | None：检测到有效直角拐点时返回结果，否则返回 None。
+        """
+        return detect_corner(frame_bgr, direction=direction)
+
+
+# ---------------------------------------------------------------------------
+# 直角转弯（L 型拐角）检测（B 区 → C 区 90° 右转）
+# ---------------------------------------------------------------------------
+#
+# 处理流程：
+#   1. 裁剪有效 ROI（默认 0.15H~0.80H），避开底部车头红外黑块和顶部场外边缘；
+#   2. 灰度高斯滤波 → 自适应阈值 + 相对白底对比度门限 → 形态学开闭运算；
+#   3. 在 ROI 下沿寻找宽度符合 18mm 黑胶带的竖直主干，只保留与其连通的连通域
+#      （直接屏蔽白布外杂物/影子）；
+#   4. 对连通域做主干与横臂分解：
+#      - 下方存在近竖直黑线主干，拟合主干直线 x = a_s * y + b_s；
+#      - 在主干左侧或右侧出现连续且较长的近水平折臂，拟合横臂直线 y = a_a * x + b_a；
+#      - 求两线交点 (x_c, y_c)，校验：
+#          a) 夹角在 [65°, 115°] 之间（接近直角）；
+#          b) 交点 (x_c, y_c) 落在黑线连通域上（把直角与 A→B/C→D 大圆弧彻底分开）；
+#          c) 交点正上方（主干延长线方向）为干净白底（排除直线和十字/T 路口）；
+#          d) 另一侧无同等长度横臂（排除 T 路口）。
+
+
+#: 直角检测默认 ROI 顶沿（画面高度比例，避开场地外边缘）
+_CORNER_ROI_TOP = 0.15
+#: 直角检测默认 ROI 底沿（画面高度比例，避开底部车头红外模块黑块）
+_CORNER_ROI_BOTTOM = 0.80
+#: 底部主干黑带的允许宽度占画面宽度的比例区间
+_CORNER_STEM_MIN_W_RATIO = 0.008
+_CORNER_STEM_MAX_W_RATIO = 0.14
+#: 底部主干中心允许出现的归一化横坐标范围（0~1）
+_CORNER_STEM_X_MIN = 0.15
+_CORNER_STEM_X_MAX = 0.85
+#: 水平折臂向目标侧伸出的最小长度（画面宽度比例）
+_CORNER_MIN_ARM_RATIO = 0.18
+#: 水平折臂沿横向的最小列覆盖率（避免零散噪点拼出假横臂）
+_CORNER_MIN_ARM_COVERAGE = 0.72
+#: 主干和横臂各自允许偏离竖直/水平的最大斜率 |dx/dy| 或 |dy/dx|（约 29°）
+_CORNER_MAX_SLOPE = 0.55
+#: 主干与横臂夹角允许范围（度）
+_CORNER_ANGLE_MIN_DEG = 65.0
+_CORNER_ANGLE_MAX_DEG = 115.0
+#: 拐点正上方断头检测区的最大暗像素占比
+_CORNER_MAX_HEAD_DARK = 0.10
+
+
+@dataclass(frozen=True)
+class CornerDetection:
+    """赛道 90° 直角拐角检测结果（detect_corner 的返回值）。
+
+    字段说明：
+        direction  拐弯方向，"right" 表示向右 90° 转弯，"left" 表示向左 90° 转弯
+        x          拐点在原始帧中的像素横坐标
+        y          拐点在原始帧中的像素纵坐标
+        x_frac     拐点归一化横坐标，范围 [0, 1]（0 最左，1 最右）
+        y_frac     拐点归一化纵坐标，范围 [0, 1]（0 最顶，1 最底）
+        offset     拐点相对画面中线的横向偏移，范围 [-1, 1]（正=右侧）
+        angle_deg  竖直主干与水平折臂的夹角（度，理想直角为 90°）
+        arm_ratio  水平折臂向目标侧伸出的长度占画面宽度的比例
+        confidence 综合置信度，范围 [0, 1]
+    """
+
+    direction: str
+    x: float
+    y: float
+    x_frac: float
+    y_frac: float
+    offset: float
+    angle_deg: float
+    arm_ratio: float
+    confidence: float
+
+
+def _corner_binary_mask(roi_gray: np.ndarray, threshold: int) -> np.ndarray:
+    """将 ROI 灰度图二值化为高对比度黑线掩膜（255=黑线，0=白底）。
+
+    同时要求局部自适应比周边暗、且绝对灰度明显低于白底参考亮度，
+    避免地面柔光阴影或反光产生大片假黑块。
+
+    参数：
+        roi_gray：裁剪后的 ROI 单通道 uint8 灰度图。
+        threshold：黑线绝对灰度上限（0~255）。
+    返回：
+        uint8 二值掩膜，形状与 roi_gray 相同。
+    """
+    import cv2
+
+    rh, w = roi_gray.shape[:2]
+    blur = cv2.GaussianBlur(roi_gray, (3, 3), 0)
+    # 窗口宽度取画面宽度的约 10%（奇数且至少 31px），大于黑胶带宽度防止胶带中心被掏空
+    block_size = max(31, int(round(w * 0.10)) | 1)
+    if block_size >= min(rh, w):
+        block_size = max(3, (min(rh, w) - 1) | 1)
+    mask_adapt = cv2.adaptiveThreshold(
+        blur, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, block_size, 16
+    )
+    # 用 70 分位灰度估计白底亮度，即使画面里有暗物块也不会把白底拉低
+    floor_ref = float(np.percentile(blur, 70))
+    dark_cap = min(float(threshold), max(45.0, 0.72 * floor_ref))
+    min_drop = max(22.0, 0.18 * floor_ref)
+    dark_limit = min(dark_cap, floor_ref - min_drop)
+    mask_dark = (blur.astype(np.float32) <= dark_limit).astype(np.uint8) * 255
+
+    mask = cv2.bitwise_and(mask_adapt, mask_dark)
+    kernel = np.ones((3, 3), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return mask
+
+
+def _find_runs(row_bool: np.ndarray) -> list[tuple[int, int]]:
+    """找出单行布尔数组中所有连续 True 区间 [(起点 x, 终点 x 含), ...]。
+
+    参数：
+        row_bool：一维布尔数组，长度等于画面宽度。
+    返回：
+        按从左到右排列的 (x_start, x_end) 列表。
+    """
+    xs = np.flatnonzero(row_bool)
+    if xs.size == 0:
+        return []
+    cuts = np.flatnonzero(np.diff(xs) > 1) + 1
+    starts = np.concatenate(([0], cuts)) if cuts.size else np.array([0], dtype=xs.dtype)
+    ends = np.concatenate((starts[1:] - 1, [xs.size - 1]))
+    return [(int(xs[s]), int(xs[e])) for s, e in zip(starts, ends)]
+
+
+def _select_stem_component(mask: np.ndarray) -> tuple[np.ndarray, float] | None:
+    """从 ROI 底部寻找循迹竖直主干，并返回其连通域掩膜和估计线宽。
+
+    只保留与底部黑线相连的连通域，彻底屏蔽场地外上方杂物和孤立阴影。
+
+    参数：
+        mask：ROI 二值黑线掩膜（255=黑线）。
+    返回：
+        (comp_mask, stem_width_px) 或 None；comp_mask 为布尔数组。
+    """
+    import cv2
+
+    rh, w = mask.shape[:2]
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num_labels <= 1:
+        return None
+
+    min_run_w = max(3.0, _CORNER_STEM_MIN_W_RATIO * w)
+    max_run_w = max(min_run_w + 2.0, _CORNER_STEM_MAX_W_RATIO * w)
+    x_min_ok = _CORNER_STEM_X_MIN * w
+    x_max_ok = _CORNER_STEM_X_MAX * w
+
+    # 扫描 ROI 最底部 14% 区域（至少 6 行），寻找贴底进入的黑线主干
+    band_h = max(6, int(round(rh * 0.14)))
+    seed_start = max(0, rh - band_h)
+    label_hits: dict[int, list[tuple[float, float]]] = {}
+
+    for r in range(seed_start, rh):
+        runs = _find_runs(mask[r] > 0)
+        for x0, x1 in runs:
+            run_w = float(x1 - x0 + 1)
+            if run_w < min_run_w or run_w > max_run_w:
+                continue
+            cx = 0.5 * (x0 + x1)
+            if cx < x_min_ok or cx > x_max_ok:
+                continue
+            lbl = int(labels[r, int(round(cx))])
+            if lbl <= 0:
+                continue
+            label_hits.setdefault(lbl, []).append((cx, run_w))
+
+    if not label_hits:
+        return None
+
+    min_hits = max(3, band_h // 3)
+    best_lbl = -1
+    best_score = float("inf")
+    best_w = 0.0
+    half_w = 0.5 * w
+    for lbl, entries in label_hits.items():
+        if len(entries) < min_hits:
+            continue
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < max(40, int(0.002 * rh * w)):
+            continue
+        med_cx = float(np.median([e[0] for e in entries]))
+        med_w = float(np.median([e[1] for e in entries]))
+        # 越靠近画面中线、在底部行出现越稳定，代价越小
+        score = abs(med_cx - half_w) / max(1.0, half_w) - 0.15 * (len(entries) / max(1, band_h))
+        if score < best_score:
+            best_score = score
+            best_lbl = lbl
+            best_w = med_w
+
+    if best_lbl <= 0:
+        return None
+    return (labels == best_lbl), best_w
+
+
+def _fit_line_robust(u: np.ndarray, v: np.ndarray) -> tuple[float, float, float] | None:
+    """对二维点集 (u, v) 做一阶直线鲁棒拟合 v = slope * u + intercept。
+
+    先做最小二乘，再剔除残差偏大的离群点后重拟合一次，减小拐角圆角或噪点影响。
+
+    参数：
+        u：自变量坐标一维数组。
+        v：因变量坐标一维数组。
+    返回：
+        (slope, intercept, rms) 或 None（点数不足或自变量无跨度时）。
+    """
+    if u.size < 4 or float(np.ptp(u)) < 2.0:
+        return None
+    slope, intercept = np.polyfit(u, v, 1)
+    resid = np.abs(v - (slope * u + intercept))
+    med_r = float(np.median(resid))
+    keep = resid <= max(3.0, 2.5 * med_r)
+    if int(np.count_nonzero(keep)) >= 4 and float(np.ptp(u[keep])) >= 2.0:
+        slope, intercept = np.polyfit(u[keep], v[keep], 1)
+        resid = np.abs(v[keep] - (slope * u[keep] + intercept))
+    rms = float(np.sqrt(np.mean(resid * resid)))
+    return float(slope), float(intercept), rms
+
+
+def _extract_stem_fit(
+    comp_mask: np.ndarray, stem_w: float, w: int
+) -> tuple[float, float, int, int] | None:
+    """沿连通域自底向上跟踪竖直主干并拟合主干直线 x = a_s * y + b_s。
+
+    参数：
+        comp_mask：连通域布尔掩膜（形状 rh x w）。
+        stem_w：底部测得的典型黑线宽度（像素）。
+        w：画面宽度（像素）。
+    返回：
+        (a_s, b_s, stem_top_r, stem_bot_r) 或 None；其中 r 为 ROI 内行号。
+    """
+    rh = comp_mask.shape[0]
+    max_narrow_w = max(2.4 * stem_w, 0.11 * w)
+    track_tol = max(1.8 * stem_w, 0.05 * w)
+
+    stem_xs: list[float] = []
+    stem_ys: list[float] = []
+    cur_cx: float | None = None
+    miss = 0
+
+    for r in range(rh - 1, -1, -1):
+        runs = _find_runs(comp_mask[r])
+        if not runs:
+            if cur_cx is not None:
+                miss += 1
+                if miss >= 3:
+                    break
+            continue
+
+        # 找宽度仍属于窄竖线的那一段；若最靠近主干的那一段已经突然变宽，说明到了水平横臂
+        best_run = None
+        best_dist = float("inf")
+        for x0, x1 in runs:
+            cx = 0.5 * (x0 + x1)
+            dist = abs(cx - (0.5 * w if cur_cx is None else cur_cx))
+            if dist < best_dist:
+                best_dist = dist
+                best_run = (x0, x1, cx)
+
+        if best_run is None:
+            break
+        x0, x1, cx = best_run
+        run_w = float(x1 - x0 + 1)
+
+        if cur_cx is None:
+            if run_w <= max_narrow_w:
+                cur_cx = cx
+                stem_xs.append(cx)
+                stem_ys.append(float(r))
+            continue
+
+        # 本行最贴近主干的黑段大幅拉宽 → 已触及水平折臂下沿，停止主干收集
+        if run_w > max_narrow_w:
+            break
+        if abs(cx - cur_cx) > track_tol:
+            miss += 1
+            if miss >= 3:
+                break
+            continue
+
+        miss = 0
+        cur_cx = 0.65 * cur_cx + 0.35 * cx
+        stem_xs.append(cx)
+        stem_ys.append(float(r))
+
+    min_stem_rows = max(5, int(round(rh * 0.06)))
+    if len(stem_ys) < min_stem_rows:
+        return None
+
+    u = np.asarray(stem_ys, dtype=np.float64)
+    v = np.asarray(stem_xs, dtype=np.float64)
+    fit = _fit_line_robust(u, v)
+    if fit is None:
+        return None
+    a_s, b_s, rms = fit
+    if abs(a_s) > _CORNER_MAX_SLOPE or rms > max(4.0, 0.025 * w):
+        return None
+    return a_s, b_s, int(min(stem_ys)), int(max(stem_ys))
+
+
+def _evaluate_arm(
+    comp_mask: np.ndarray,
+    side: str,
+    a_s: float,
+    b_s: float,
+    stem_w: float,
+    w: int,
+    full_h: int,
+) -> dict | None:
+    """评估主干某一侧（左/右）是否存在符合直角的连续水平折臂。
+
+    参数：
+        comp_mask：连通域布尔掩膜（形状 rh x w）。
+        side：待检测侧，"right" 或 "left"。
+        a_s：主干直线斜率 dx/dy。
+        b_s：主干直线截距 x(0)。
+        stem_w：估计黑线宽度（像素）。
+        w：画面宽度（像素）。
+        full_h：原始画面高度（像素）。
+    返回：
+        字典（含 arm_ratio / coverage / a_a / b_a / rms / x_c / y_c / angle_deg）或 None。
+    """
+    rh = comp_mask.shape[0]
+    ys_all, xs_all = np.nonzero(comp_mask)
+    if xs_all.size == 0:
+        return None
+
+    # 筛选落在主干对应一侧之外的像素作为折臂候选
+    margin = max(0.8 * stem_w, 4.0)
+    x_stem_at_y = a_s * ys_all.astype(np.float64) + b_s
+    if side == "right":
+        sel = xs_all.astype(np.float64) > (x_stem_at_y + margin)
+    else:
+        sel = xs_all.astype(np.float64) < (x_stem_at_y - margin)
+
+    arm_xs = xs_all[sel]
+    arm_ys = ys_all[sel]
+    if arm_xs.size < max(20, int(0.05 * w)):
+        return None
+
+    x_lo = int(arm_xs.min())
+    x_hi = int(arm_xs.max())
+    span_px = float(x_hi - x_lo + 1)
+    # 加上从主干中心到折臂起点的 margin，得到相对主干的真实伸出长度
+    arm_ratio = (span_px + margin) / float(max(1, w))
+    if arm_ratio < _CORNER_MIN_ARM_RATIO:
+        return None
+
+    # 按列统计折臂的纵坐标中位数和竖向厚度，检验连续性与线条粗细
+    col_xs: list[float] = []
+    col_ys: list[float] = []
+    col_hs: list[float] = []
+    max_arm_thick = max(3.5 * stem_w, 0.14 * full_h)
+
+    # 使用排序后的索引按列分组，避免逐列全图扫描
+    order = np.argsort(arm_xs, kind="mergesort")
+    s_xs = arm_xs[order]
+    s_ys = arm_ys[order]
+    uniq_x, idx_start, counts = np.unique(s_xs, return_index=True, return_counts=True)
+    coverage = float(uniq_x.size) / max(1.0, span_px)
+    if coverage < _CORNER_MIN_ARM_COVERAGE:
+        return None
+
+    for ux, st, cnt in zip(uniq_x, idx_start, counts):
+        col_slice = s_ys[st : st + cnt]
+        thick = float(col_slice.max() - col_slice.min() + 1)
+        if thick > max_arm_thick:
+            continue
+        col_xs.append(float(ux))
+        col_ys.append(float(np.median(col_slice)))
+        col_hs.append(thick)
+
+    if len(col_xs) < max(12, int(0.12 * w)):
+        return None
+    if float(np.median(col_hs)) > max_arm_thick * 0.85:
+        return None
+
+    fit = _fit_line_robust(np.asarray(col_xs, dtype=np.float64), np.asarray(col_ys, dtype=np.float64))
+    if fit is None:
+        return None
+    a_a, b_a, rms = fit
+    if abs(a_a) > _CORNER_MAX_SLOPE or rms > max(4.5, 0.03 * full_h):
+        return None
+
+    # 求主干 x = a_s * y + b_s 与横臂 y = a_a * x + b_a 的精确交点
+    denom = 1.0 - a_s * a_a
+    if abs(denom) < 1e-4:
+        return None
+    y_c = (a_a * b_s + b_a) / denom
+    x_c = a_s * y_c + b_s
+    if not (0.0 <= x_c < w and 0.0 <= y_c < rh):
+        return None
+
+    # 计算主干向下向量 (a_s, 1) 与折臂向外向量 (+1/+a_a 或 -1/-a_a) 的夹角
+    vs_x, vs_y = a_s, 1.0
+    va_x, va_y = (1.0, a_a) if side == "right" else (-1.0, -a_a)
+    dot = vs_x * va_x + vs_y * va_y
+    n_s = float(np.hypot(vs_x, vs_y))
+    n_a = float(np.hypot(va_x, va_y))
+    cos_val = float(np.clip(dot / max(1e-6, n_s * n_a), -1.0, 1.0))
+    angle_deg = float(np.degrees(np.arccos(cos_val)))
+    if not (_CORNER_ANGLE_MIN_DEG <= angle_deg <= _CORNER_ANGLE_MAX_DEG):
+        return None
+
+    return {
+        "side": side,
+        "arm_ratio": arm_ratio,
+        "coverage": coverage,
+        "a_a": a_a,
+        "b_a": b_a,
+        "rms": rms,
+        "x_c": x_c,
+        "y_c": y_c,
+        "angle_deg": angle_deg,
+        "arm_thick": float(np.median(col_hs)),
+    }
+
+
+def detect_corner(
+    frame_bgr: np.ndarray,
+    direction: str | None = None,
+    roi_top: float = _CORNER_ROI_TOP,
+    roi_bottom: float = _CORNER_ROI_BOTTOM,
+    threshold: int = 120,
+    min_arm_ratio: float = _CORNER_MIN_ARM_RATIO,
+) -> CornerDetection | None:
+    """检测画面前方的赛道 90° 直角转弯（L 型拐角）。
+
+    与常规循迹线检测的区别：只提取从底部进入的黑线连通域，要求下方有竖直主干、
+    拐点处单侧伸出连续水平折臂、夹角接近 90°、交点落在黑线上（区分大圆弧），
+    且拐点正上方为干净白底（区分直线与十字/T 路口）。
+
+    参数：
+        frame_bgr：输入 BGR（或灰度）图像。
+        direction：限定方向，"right"、"left" 或 None（左右都检测）。
+        roi_top：检测区域顶沿（画面高度比例，默认 0.15）。
+        roi_bottom：检测区域底沿（画面高度比例，默认 0.80，避开底部车头黑块）。
+        threshold：黑线绝对灰度上限（默认 120）。
+        min_arm_ratio：水平折臂相对画面宽度的最小伸出比例（默认 0.18）。
+    返回：
+        CornerDetection | None：检测到符合条件的直角时返回拐点详情，否则返回 None。
+    """
+    gray = _as_gray(frame_bgr)
+    if gray is None:
+        return None
+    full_h, w = gray.shape[:2]
+    if full_h < 40 or w < 40:
+        return None
+
+    y0 = int(np.clip(round(full_h * float(roi_top)), 0, full_h - 10))
+    y1 = int(np.clip(round(full_h * float(roi_bottom)), y0 + 10, full_h))
+    roi_gray = gray[y0:y1, :]
+    rh = roi_gray.shape[0]
+
+    mask = _corner_binary_mask(roi_gray, threshold=int(threshold))
+    seeded = _select_stem_component(mask)
+    if seeded is None:
+        return None
+    comp_mask, stem_w = seeded
+
+    stem_fit = _extract_stem_fit(comp_mask, stem_w, w)
+    if stem_fit is None:
+        return None
+    a_s, b_s, _stem_top, _stem_bot = stem_fit
+
+    cand_right = _evaluate_arm(comp_mask, "right", a_s, b_s, stem_w, w, full_h)
+    cand_left = _evaluate_arm(comp_mask, "left", a_s, b_s, stem_w, w, full_h)
+
+    # 两侧同时伸出长横臂 → T 字路口，不是单向 L 型直角
+    if cand_right is not None and cand_left is not None:
+        return None
+
+    want = None if direction is None else str(direction).strip().lower()
+    cand = None
+    if want == "right":
+        cand = cand_right
+    elif want == "left":
+        cand = cand_left
+    else:
+        cand = cand_right if cand_right is not None else cand_left
+
+    if cand is None or cand["arm_ratio"] < float(min_arm_ratio):
+        return None
+
+    x_c = float(cand["x_c"])
+    y_c = float(cand["y_c"])
+    arm_thick = float(cand["arm_thick"])
+
+    # 1. 顶点实心校验：真正的直角拐点 (x_c, y_c) 必须压在黑线连通域上；
+    #    大圆弧的切线交点落在弧线外侧纯白地面上，会被这一步直接滤除。
+    v_rad = int(max(stem_w * 1.1, arm_thick * 0.9, 0.03 * w))
+    vx0 = max(0, int(round(x_c)) - v_rad)
+    vx1 = min(w, int(round(x_c)) + v_rad + 1)
+    vy0 = max(0, int(round(y_c)) - v_rad)
+    vy1 = min(rh, int(round(y_c)) + v_rad + 1)
+    if not np.any(comp_mask[vy0:vy1, vx0:vx1]):
+        return None
+
+    # 2. 上方断头校验：拐点正上方（沿主干延伸方向）必须是干净白底。
+    #    同时检查原始二值掩膜 mask，防止断成两截的直线蒙混过关。
+    head_gap = int(max(arm_thick * 0.9, stem_w * 0.9, 4.0))
+    head_bot = int(round(y_c)) - head_gap
+    head_h = max(8, int(round(0.10 * rh)))
+    if head_bot < 4:
+        # 拐点贴在 ROI 顶沿，上方没有足够白底可验证，等车再开近一点再判
+        return None
+    head_top = max(0, head_bot - head_h)
+    head_half_w = int(max(1.2 * stem_w, 0.035 * w))
+    dark_cnt = 0
+    total_cnt = 0
+    for r in range(head_top, head_bot):
+        x_ext = int(round(a_s * r + b_s))
+        hx0 = max(0, x_ext - head_half_w)
+        hx1 = min(w, x_ext + head_half_w + 1)
+        if hx1 <= hx0:
+            continue
+        dark_cnt += int(np.count_nonzero(mask[r, hx0:hx1]))
+        total_cnt += (hx1 - hx0)
+    if total_cnt <= 0 or (dark_cnt / float(total_cnt)) > _CORNER_MAX_HEAD_DARK:
+        return None
+
+    # 3. 综合置信度：横臂长度、连续覆盖率、直角贴近度共同打分
+    arm_score = float(np.clip(cand["arm_ratio"] / 0.35, 0.0, 1.0))
+    cov_score = float(np.clip((cand["coverage"] - 0.60) / 0.35, 0.0, 1.0))
+    ang_score = float(np.clip(1.0 - abs(cand["angle_deg"] - 90.0) / 30.0, 0.0, 1.0))
+    conf = float(np.clip(0.45 * arm_score + 0.30 * cov_score + 0.25 * ang_score, 0.0, 1.0))
+
+    full_x = x_c
+    full_y = float(y0) + y_c
+    half_w = 0.5 * w
+    return CornerDetection(
+        direction=str(cand["side"]),
+        x=full_x,
+        y=full_y,
+        x_frac=float(np.clip(full_x / float(w), 0.0, 1.0)),
+        y_frac=float(np.clip(full_y / float(full_h), 0.0, 1.0)),
+        offset=float(np.clip((full_x - half_w) / max(1.0, half_w), -1.0, 1.0)),
+        angle_deg=float(cand["angle_deg"]),
+        arm_ratio=float(cand["arm_ratio"]),
+        confidence=conf,
+    )
+
 
 # ---------------------------------------------------------------------------
 # 双边车道线检测（D 区：车在左右两条黑色车道边界之间行驶）

@@ -581,6 +581,37 @@ def ring_distances_mm(rings, frame_h: int) -> list[float | None]:
     return [ring_distance_mm(r, frame_h, mapper) for r in rings]
 
 
+def floor_point_distance_mm(
+    v_px: float, frame_h: int, mapper: "FloorMapper | None" = None
+) -> float | None:
+    """地面上任意一点的画面行号 → 距车头前端的地面距离（毫米）。
+
+    用于直角拐点等贴地特征测距。与 ``FloorMapper.depth_mm(..., check=True)``
+    的区别：直角拐点靠近车头时距离可能落到 80~150mm（略低于标定最近点 250mm 的
+    0.6 倍下限），这里放宽近端下限到 30mm，只要分式值落在合理物理范围内就返回。
+
+    参数：
+        v_px：特征点在原始画面中的像素行号（0=顶沿，frame_h=底沿）。
+        frame_h：原始画面高度（像素）。
+        mapper：可选的已加载 FloorMapper，省去重复读盘。
+    返回：
+        float | None：地面距离（毫米）；无地面标定或数值越界时返回 None。
+    """
+    if frame_h <= 0:
+        return None
+    m = mapper if mapper is not None else floor_load()
+    if m is None:
+        return None
+    d = m.depth_mm(float(v_px), int(frame_h), check=False)
+    if d is None:
+        return None
+    _lo, hi = m.range_mm()
+    hi_cap = max(800.0, hi * 1.6) if hi > 0 else 2000.0
+    if not (30.0 <= d <= hi_cap):
+        return None
+    return float(d)
+
+
 def ring_size_distance_mm(radius_px: float, diameter_mm: float,
                           frame_w: int | None = None) -> float | None:
     """按**已知印刷直径**测环的距离：``Z = fx × 直径 / (2·半径像素)``。
