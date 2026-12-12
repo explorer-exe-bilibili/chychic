@@ -180,6 +180,8 @@ def start_all() -> None:
 
 
 def start_a() -> None:
+    note("开始A区任务")
+    enable_detection("blocks")  # 开方块检测，别关掉
     go_mm(30,v=0.15)  # 先往前开点，避免找不到线
     stop()
     track()                      # 交给下位机循迹，先沿黑线开
@@ -218,7 +220,7 @@ def start_a() -> None:
 
     track()                      # 交给下位机循迹，先沿黑线开
     wait(0.8)                # 让循迹模块把车拉回线中央
-
+    disable_detection("blocks")
     stop()
 
 
@@ -265,6 +267,8 @@ def start_a() -> None:
 def start_b(targets=None) -> None:
     if targets is None:
         targets=["green", "darkblue", "lightblue"]
+    enable_detection("meterial")  # 开物料检测，别关掉
+    note("开始B区任务")
     target=targets[0]
     track()
     b=wait_material(target, within_mm=340, min_width=0.02, seen=5, timeout=30)
@@ -280,6 +284,7 @@ def start_b(targets=None) -> None:
     res=align_three("material", colors=targets, near_mm=20, target=0, speed=0.05,timeout=100, visible_all=False)
     go_mm(180,0.03,0.0)
     stop()
+    disable_detection("meterial")
     lift_to(50)
     lift_wait(10.0)
     note("B 区：抓完物料，准备去 C 区")
