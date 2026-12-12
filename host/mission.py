@@ -413,6 +413,7 @@ def start_b(targets=None) -> None:
 
 def start_c() -> None:
     note("开始C区任务")
+    enable_detection("rings")  # 开环检测，别关掉
     while len(rings()) < 2:          # 沿黑线开到看见环
         alive(); track(speed_mm_s=5); wait(0.05)
     d=rings()[1]["dist"]+125
@@ -424,8 +425,7 @@ def start_c() -> None:
     # 环近边停在 250mm：地面标定有效（>=150mm），且铲子还没挡住靶标。
     STOP_NEAR_MM = 250.0
     # 放置点：环近边 100mm。两段差值就是盲走距离（平地近似一比一）。
-    DROP_NEAR_MM = 55
-    PUSH_MM = STOP_NEAR_MM+DROP_NEAR_MM
+    PUSH_MM = STOP_NEAR_MM-17
     res = align_three("ring", near_mm=STOP_NEAR_MM, near=0.13, k_skew=0.7, visible_all=True)
     if not res:                      # close_misaligned / lost / timeout
         note(f"C 区：没对上：{res.reason}"); return
@@ -433,10 +433,16 @@ def start_c() -> None:
     note(f"C 区：盲走 {PUSH_MM:.0f}mm 到放置点")
     go_mm(PUSH_MM, v=0.05)
     stop()
-    # lift_to(0); wait(0.3)            # 降到低位
-    # note("C 区：倒车把物料留在环里")
-    # go(-0.10, 0.0); wait(1.0);
-    wait(100)
+    disable_detection("rings")
+    lift_to(0)# 降到低位
+    lift_wait(10.0)
+    wait(5)
+    note("C 区：倒车把物料留在环里")
+    go_mm(-200, v=0.05)
+    turn_right(90)
+    go_mm(280,v=0.1)
+    arc_back_until_line(min_deg=40,max_deg=120,sign=-1.0,v=0.05,w=-0.15,bits=(1,))
+    wait(1)
 
     stop()
 
@@ -453,16 +459,12 @@ def start_c() -> None:
 
 
 def start_d() -> None:
-    note("D 区：临时动作（对齐物料后直行一段）")
-    enable_detection("rings")  # 开环检测，别关掉
-    wait(0.5)
-    res = align_three("ring", near=0.13, k_skew=0.7, visible_all=True)
-
-    if not res:
-        note(f"D 测试：没对上：{res.reason}")
-        stop()
-        return
-    disable_detection("rings")
-    note("D 区：对上了")
+    note("D 区：临时动作")
+    go_mm(-200, v=0.05)
+    turn_right(90)
+    go_mm(280,v=0.1)
+    arc_back_until_line(min_deg=0,max_deg=120,sign=-1.0,v=0.1,w=0.15,bits=(3,))
+    note("找到线，继续循迹")
+    track()
     wait(15)
     stop()
