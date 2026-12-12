@@ -212,7 +212,7 @@ def start_a() -> None:
             back_bits = (1, 2) if color == "red" else (2, 3)
 
             note(f"A 区：第 {idx} 块看到 {color}，接近")
-            if not approach_until(color, width_frac=0.30, v=0.18, timeout=10.0):
+            if not approach_until(color, width_frac=0.25, v=0.18, timeout=10.0):
                 raise Aborted(f"A 区：接近第 {idx} 个方块（{color}）丢失/超时")
 
             note(f"A 区：推第 {idx} 块 {color}")
@@ -445,7 +445,7 @@ def start_d() -> None:
     go_mm(-170, v=0.05)
     turn_right(90)
     go_mm(280, v=0.1)
-    arc_back_until_line(min_deg=00, max_deg=120, sign=-1.0, v=0.10, w=0.15, bits=(3,2))
+    arc_back_until_line(min_deg=0, max_deg=120, sign=-1.0, v=0.08, w=0.11, bits=(3,2),timeout=30)
     track(speed_mm_s=100)
     wait(1)
 
