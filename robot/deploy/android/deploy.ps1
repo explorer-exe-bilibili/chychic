@@ -67,39 +67,52 @@ function Sh($cmd) {
 
 function Get-Serial {
     param([string]$WantIp)
+
+    # 先看已经连上的设备：用户已经连好时绝不先 connect 旧 IP（旧 IP 的
+    # adb connect 会卡在 TCP 超时，等待时间看起来像“连了半天”）。
+    $lines = @(& $script:AdbExe devices |
+        ForEach-Object { ($_ -replace "`r", "").Trim() } |
+        Where-Object { $_ -match "^\S+\s+device$" } |
+        ForEach-Object { ($_ -split "\s+")[0] })
+    if ($lines.Count -gt 0) {
+        $want = if ($WantIp) { if ($WantIp -match ":") { $WantIp } else { "${WantIp}:5555" } } else { "" }
+        $pick = if ($want) { $lines | Where-Object { $_ -eq $want } | Select-Object -First 1 } else { $lines[0] }
+        if ($pick) {
+            Set-Content -Path $LastIpFile -Value ($pick -replace ":5555$", "") -NoNewline
+            Say "设备：$pick" "Green"
+            return $pick
+        }
+    }
+
+    # 没有在线设备才尝试连接；只连一次，小步轮询，不再 disconnect/重试 3 轮
     $ip = $WantIp
     if (-not $ip -and (Test-Path $LastIpFile)) { $ip = (Get-Content $LastIpFile -Raw).Trim() }
-
-    # 无线连接经常第一次握手就掉，重试几次比让人反复敲命令省事
-    $ready = @()
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        if ($ip) {
-            if ($attempt -gt 1) { & $script:AdbExe disconnect "${ip}:5555" 2>&1 | Out-Null }
-            Say "连接 ${ip}:5555（第 $attempt 次）..." "DarkGray"
-            & $script:AdbExe connect "${ip}:5555" 2>&1 | Out-Null
-            Start-Sleep -Milliseconds 1200
+    if ($ip) {
+        $serial = if ($ip -match ":") { $ip } else { "${ip}:5555" }
+        Say "连接 $serial ..." "DarkGray"
+        & $script:AdbExe connect $serial 2>&1 | Out-Null
+        for ($i = 0; $i -lt 6; $i++) {
+            Start-Sleep -Milliseconds 300
+            $lines = @(& $script:AdbExe devices |
+                ForEach-Object { ($_ -replace "`r", "").Trim() } |
+                Where-Object { $_ -match "^\S+\s+device$" } |
+                ForEach-Object { ($_ -split "\s+")[0] })
+            if ($lines -contains $serial) {
+                Set-Content -Path $LastIpFile -Value ($serial -replace ":5555$", "") -NoNewline
+                Say "设备：$serial" "Green"
+                return $serial
+            }
         }
-        $lines = & $script:AdbExe devices |
-                 ForEach-Object { ($_ -replace "`r", "").TrimEnd() }
-        $ready = @($lines | Where-Object { $_ -match "^\S+\s+device$" })
-        if ($ready.Count -gt 0) { break }
-        if ($attempt -lt 3) { Say "  不在线，重试…" "Yellow" }
     }
 
-    if ($ready.Count -eq 0) {
-        Say "没有可用设备。" "Red"
-        Say "  1) 手机开 USB 调试并插线，或" "Yellow"
-        Say "  2) 手机上先 adb tcpip 5555，再：.\deploy.ps1 -Ip <手机IP>" "Yellow"
-        exit 1
-    }
-    $sn = ($ready[0] -split "\s+")[0]
-    if ($ip) { Set-Content -Path $LastIpFile -Value $ip -NoNewline }
-    Say "设备：$sn" "Green"
-    return $sn
+    Say "没有可用设备。" "Red"
+    Say "  1) 手机开 USB 调试并插线，或" "Yellow"
+    Say "  2) 手机上先 adb tcpip 5555，再：.\deploy.ps1 -Ip <手机IP>" "Yellow"
+    exit 1
 }
 
 function Stop-Teleop {
-    $out = Sh "su -c 'pkill -f teleop.py'"
+    $out = Sh 'su -c ''pkill -f "[t]eleop.py"'''
     if ($LASTEXITCODE -ne 0 -or "$out" -match "not found|inaccessible") {
         # toybox 没有 pkill 时退回到 ps + kill
         $ps = Sh "su -c 'ps -A -o PID,ARGS'"
@@ -140,11 +153,18 @@ if ($Rollback) {
 }
 
 # ---- 1. 推送 --------------------------------------------------------------
-Say "`n[1/4] 推送 host/ 到临时目录 ..." "Cyan"
-Sh "su -c 'rm -rf $Stage'" | Out-Null
-& $script:AdbExe -s $script:Serial push $HostDir $Stage | Out-Null
+Say "`n[1/4] 打包 host/（排除 logs/缓存/媒体）并推送 ..." "Cyan"
+$Tar = Join-Path $env:TEMP "host_deploy.tar"
+if (Test-Path $Tar) { Remove-Item -Force $Tar }
+& tar -C $HostDir -cf $Tar --exclude=logs --exclude=__pycache__ --exclude=*.pyc --exclude=*.mp4 --exclude=*.jpg --exclude=*.jpeg --exclude=*.png --exclude=_diag* --exclude=_dbg* .
+if ($LASTEXITCODE -ne 0) { Die "打包 host 失败" }
+Sh "su -c 'rm -rf $Stage; mkdir -p $Stage'" | Out-Null
+& $script:AdbExe -s $script:Serial push $Tar "/data/local/tmp/host_deploy.tar" | Out-Null
 if ($LASTEXITCODE -ne 0) { Die "推送失败" }
-Sh "su -c 'rm -rf $Stage/__pycache__ $Stage/*/__pycache__'" | Out-Null
+Sh "su -c 'tar -xf /data/local/tmp/host_deploy.tar -C $Stage; rm -f /data/local/tmp/host_deploy.tar'" | Out-Null
+# 保留手机现场颜色标定：PC 没有 color_calib.json 时不能把它换丢
+Sh "su -c 'if [ -f $Dest/color_calib.json ] && [ ! -f $Stage/color_calib.json ]; then cp $Dest/color_calib.json $Stage/; fi'" | Out-Null
+Remove-Item -Force $Tar
 Say "  OK" "Green"
 
 # ---- 2. 换上去 ------------------------------------------------------------
