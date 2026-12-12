@@ -1741,7 +1741,7 @@ def _trace_upper_lookahead(
     max_bw = max(10, int(round(w * 0.11)))
     max_jump = max(12.0, w * 0.085)
     step = max(3, h // 120)
-    y_stop = int(round(h * 0.26))
+    y_stop = int(round(h * 0.32))
 
     def _walk(pts: tuple[tuple[float, float], ...], is_left: bool) -> list[tuple[float, float]]:
         if len(pts) < 4:
@@ -1806,13 +1806,6 @@ def _trace_upper_lookahead(
             lx = float(np.median(ls))
             rx = float(np.median(rs))
             return float(np.clip((0.5 * (lx + rx) - half) / half, -1.0, 1.0))
-    if lane_width is not None and 0.15 <= lane_width <= 0.85:
-        if len(ul) >= 3:
-            lx = float(np.median([x for x, _ in ul[-max(3, len(ul) // 2):]]))
-            return float(np.clip((lx - half) / half + lane_width * 0.88, -1.0, 1.0))
-        if len(ur) >= 3:
-            rx = float(np.median([x for x, _ in ur[-max(3, len(ur) // 2):]]))
-            return float(np.clip((rx - half) / half - lane_width * 0.88, -1.0, 1.0))
     return None
 
 
@@ -2124,3 +2117,128 @@ def draw_dual_lanes(frame_bgr: np.ndarray, lane: DualLane | None) -> np.ndarray:
     cv2.putText(out, text, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3)
     cv2.putText(out, text, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
     return out
+
+
+# ---------------------------------------------------------------------------
+# 蓝色启停区（终点）检测（D 区结束时视觉瞄准归位用）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FinishZone:
+    """画面中蓝色启停区（300×300mm）的检测结果。
+
+    字段说明：
+        offset     蓝区质心相对画面中线的横向偏移（-1 最左 ~ +1 最右）
+        top_y      蓝区远端上沿（中间 50% 宽度列的中位上沿）在全图中的纵坐标比例（0~1）
+        bottom_y   蓝区近端下沿在全图中的纵坐标比例（0~1）
+        area_frac  蓝区像素占检测 ROI 的面积比例（0~1）
+        width_frac 蓝区外接框宽度占画面宽度的比例（0~1）
+    """
+
+    offset: float
+    top_y: float
+    bottom_y: float
+    area_frac: float
+    width_frac: float
+
+
+def detect_finish_zone(
+    frame_bgr: np.ndarray,
+    roi_bottom: float = 0.84,
+    min_area_frac: float = 0.02,
+    min_width_frac: float = 0.14,
+) -> FinishZone | None:
+    """检测画面前方的蓝色启停区（仅在 D 区开启 lanes 时顺带运行，耗时 < 1ms）。
+
+    参数：
+        frame_bgr：输入 BGR 图像（灰度图直接返回 None）。
+        roi_bottom：检测区底沿比例（默认 0.84，避开底部黑色铲子）。
+        min_area_frac：最小面积占比，过滤偶发蓝点噪点。
+        min_width_frac：最小宽度占比，过滤细小反光。
+    返回：
+        FinishZone | None：检测到符合条件的蓝色区域时返回定位详情，否则返回 None。
+    """
+    import cv2
+
+    if frame_bgr is None:
+        return None
+    img = np.asarray(frame_bgr)
+    if img.ndim != 3 or img.shape[2] < 3:
+        return None
+    full_h, full_w = int(img.shape[0]), int(img.shape[1])
+    if full_h < 32 or full_w < 32:
+        return None
+
+    roi_h = max(16, int(round(full_h * float(np.clip(roi_bottom, 0.3, 1.0)))))
+    roi = img[:roi_h, :, :3]
+
+    # 降采样到 ~320 宽，整帧 HSV + 连通域耗时 < 1ms
+    if full_w > 320:
+        scale = 320.0 / float(full_w)
+        sw = 320
+        sh = max(16, int(round(roi_h * scale)))
+        small = cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_AREA)
+    else:
+        sw, sh = full_w, roi_h
+        small = roi
+
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    # 兼容不同曝光下的蓝色启停垫（实拍两套镜头 H≈97..105, S≈210..248, V≈94..193）
+    mask = (
+        (h_ch >= 88) & (h_ch <= 132) & (s_ch >= 95) & (v_ch >= 50)
+    ).astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+
+    n_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n_labels <= 1:
+        return None
+
+    roi_area = float(sw * sh)
+    best_k = -1
+    best_area = 0
+    for k in range(1, n_labels):
+        area = int(stats[k, cv2.CC_STAT_AREA])
+        if area > best_area:
+            best_area = area
+            best_k = k
+    if best_k < 0:
+        return None
+
+    area_frac = float(best_area) / max(1.0, roi_area)
+    bw = int(stats[best_k, cv2.CC_STAT_WIDTH])
+    bh = int(stats[best_k, cv2.CC_STAT_HEIGHT])
+    width_frac = float(bw) / float(sw)
+    height_frac = float(bh) / float(sh)
+    if area_frac < float(min_area_frac) or width_frac < float(min_width_frac) or height_frac < 0.04:
+        return None
+
+    x0 = int(stats[best_k, cv2.CC_STAT_LEFT])
+    y0 = int(stats[best_k, cv2.CC_STAT_TOP])
+    cx = float(centroids[best_k][0])
+    offset = float(np.clip((cx - 0.5 * sw) / max(1.0, 0.5 * sw), -1.0, 1.0))
+
+    # 取蓝区水平中段 50% 列的上沿中位数，避免车身微斜时单一高角拉偏远端距离估计
+    c_start = x0 + max(0, bw // 4)
+    c_end = max(c_start + 1, x0 + bw - max(0, bw // 4))
+    comp_slice = labels[:, c_start:c_end] == best_k
+    has_fg = np.any(comp_slice, axis=0)
+    if np.any(has_fg):
+        top_cols = np.argmax(comp_slice[:, has_fg], axis=0)
+        top_small = float(np.median(top_cols))
+    else:
+        top_small = float(y0)
+
+    # 折算回原图全高比例（0 顶边 ~ 1 底边）
+    scale_y = float(roi_h) / float(sh)
+    top_y = float(np.clip((top_small * scale_y) / float(full_h), 0.0, 1.0))
+    bottom_y = float(np.clip(((y0 + bh) * scale_y) / float(full_h), 0.0, 1.0))
+    return FinishZone(
+        offset=offset,
+        top_y=top_y,
+        bottom_y=bottom_y,
+        area_frac=area_frac,
+        width_frac=width_frac,
+    )

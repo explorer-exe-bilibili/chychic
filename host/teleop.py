@@ -254,6 +254,17 @@ def _dual_detect(frame):
         return None
 
 
+def _finish_detect(frame):
+    """D 区蓝色启停区检测（仅开 lanes 时顺带运行，<1ms）；出错返回 None。"""
+    try:
+        from vision.line import detect_finish_zone
+
+        return detect_finish_zone(frame)
+    except Exception as exc:  # noqa: BLE001
+        _lane_warn_once("finish", exc)
+        return None
+
+
 def _dual_draw(frame, lane):
     """把双边线画到画面副本上；没有车道线或接口没就绪就原样返回。
 
@@ -648,6 +659,7 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
             # 双边线：接口可能还没落地，_dual_detect 里延迟 import + 吞异常，
             # 拿不到就是 None，页面显示「双边线未就绪」，不影响其它检测。
             lanes_all = _dual_detect(frame) if cfg["lanes"] else None
+            finish_det = _finish_detect(frame) if cfg["lanes"] else None
             blocks = block_det.detect(frame) if cfg["blocks"] else []
             rings_all = ring_det.detect(frame) if cfg["rings"] else []
             tags = (tag_det.detect(frame)
@@ -690,6 +702,7 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                     corner=corner_det,
                     lanes=lanes_all,
                     lanes_display=lanes_display,
+                    finish=finish_det,
                     blocks=blocks,
                     rings=rings_all,
                     rings_display=rings_display,
@@ -977,14 +990,19 @@ class MissionLink:
         "all": "start_all",
     }
 
-    def __init__(self, mcu) -> None:
+    def __init__(self, mcu, default_lf_speed: float = 200.0) -> None:
         self.mcu = mcu
         self._lock = threading.Lock()
         self._mode = "stop"  # manual / track / stop
         self._v = 0.0
         self._w = 0.0
+        self._default_lf_speed = max(20.0, min(400.0, float(default_lf_speed)))
         self._lf_speed: float | None = None
+        self._sent_lf_speed: float | None = None
+        self._last_lf_tx = 0.0
         self._lift_cfg = False
+        self._lift_target_mm: int | None = None
+        self._lift_cmd_ts = 0.0
         self._alive = threading.Event()
         self._thread: threading.Thread | None = None
         self._stop_reason = ""
@@ -1000,8 +1018,12 @@ class MissionLink:
     def track(self, speed_mm_s: float | None) -> None:
         with self._lock:
             self._mode = "track"
-            if speed_mm_s is not None:
-                self._lf_speed = float(speed_mm_s)
+            if speed_mm_s is None:
+                # 传 None 时恢复默认循迹速度，避免上一区域的低速设定串到下一段
+                self._lf_speed = self._default_lf_speed
+            else:
+                # 固件合法范围为 20~400 mm/s，超出会被下位机静默忽略
+                self._lf_speed = max(20.0, min(400.0, float(speed_mm_s)))
 
     def halt(self) -> None:
         with self._lock:
@@ -1035,10 +1057,28 @@ class MissionLink:
         return int(getattr(st, "line_mask", 0)) if st else 0
 
     def lift_to(self, mm: int) -> None:
-        self.mcu.lift_move(int(mm))
+        target = max(0, int(round(float(mm))))
+        self._lift_target_mm = target
+        self._lift_cmd_ts = time.monotonic()
+        self.mcu.lift_move(target)
 
     def lift_state(self) -> int:
         return int(getattr(self.mcu.lift, "state", -1))
+
+    def lift_info(self) -> dict | None:
+        """返回升降台完整遥测与上位机最新指令目标，供 lift_wait 防旧状态误判。"""
+        lift = getattr(self.mcu, "lift", None)
+        if lift is None:
+            return None
+        return {
+            "state": int(getattr(lift, "state", -1)),
+            "pos": float(getattr(lift, "position_mm", 0.0)),
+            "target": int(getattr(lift, "target_mm", 0)),
+            "referenced": bool(getattr(lift, "referenced", False)),
+            "fault": int(getattr(lift, "fault", 0)),
+            "cmd_target": self._lift_target_mm,
+            "cmd_ts": self._lift_cmd_ts,
+        }
 
     def set_note(self, text: str) -> None:
         with _mission_lock:
@@ -1105,6 +1145,24 @@ class MissionLink:
                 "conf": float(corner_obj.confidence),
                 "dist": None if c_dist is None else round(float(c_dist)),
             }
+        finish_obj = snap.get("finish")
+        finish_dict = None
+        if finish_obj is not None:
+            f_dist = None
+            try:
+                from vision.distance import floor_point_distance_mm
+
+                f_dist = floor_point_distance_mm(float(finish_obj.top_y) * float(snap["h"]), snap["h"])
+            except Exception:  # noqa: BLE001
+                f_dist = None
+            finish_dict = {
+                "offset": float(finish_obj.offset),
+                "top_y": float(finish_obj.top_y),
+                "bottom_y": float(finish_obj.bottom_y),
+                "area_frac": float(finish_obj.area_frac),
+                "width_frac": float(finish_obj.width_frac),
+                "far_dist": None if f_dist is None else round(float(f_dist)),
+            }
         return {
             "blocks": blocks,
             "rings": rings,
@@ -1122,6 +1180,7 @@ class MissionLink:
             "line": snap["line"],
             "conf": snap["conf"],
             "lanes": _lane_dict(snap.get("lanes")),
+            "finish": finish_dict,
             "corner": corner_dict,
             "seq": int(snap.get("seq", 0)),
             "w": w,
@@ -1140,7 +1199,11 @@ class MissionLink:
             mcu.manual(v, w)
         elif mode == "track":
             if lf is not None:
-                mcu.set_lf_speed(float(lf))
+                now = time.monotonic()
+                if lf != self._sent_lf_speed or (now - self._last_lf_tx) >= 0.5:
+                    mcu.set_lf_speed(float(lf))
+                    self._sent_lf_speed = lf
+                    self._last_lf_tx = now
             mcu.start_line_follow()
         else:
             mcu.stop()
@@ -1160,6 +1223,7 @@ class MissionLink:
             return False, str(exc)
         self.stop("")  # 之前有在跑的，先干净停掉
         self._stop_reason = ""
+        self._sent_lf_speed = None
         self._alive.set()
         with _mission_lock:
             _mission.update(name=name, active=True, note=f"{func.__name__}() 启动",
@@ -4166,7 +4230,7 @@ def main() -> int:
 
     # ---- 剧本：mission.py 里的 start_xxx() 由 api.py 的原语拼出来 ----
     global _mission_link, _api_mtime
-    _mission_link = MissionLink(mcu)
+    _mission_link = MissionLink(mcu, default_lf_speed=args.lf_speed)
     import api as api_mod
 
     api_mod.bind(_mission_link)

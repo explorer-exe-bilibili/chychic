@@ -374,6 +374,124 @@ def follow_vision(mm: float | None = None, sec: float | None = None,
     return moved_mm(enc0)
 
 
+def enter_finish_zone(
+    v: float = 0.09,
+    k: float = 1.6,
+    w_max: float = 0.55,
+    stop_top_y: float = 0.72,
+    extra_mm: float = 120.0,
+    seek_mm: float = 220.0,
+    max_mm: float = 650.0,
+    timeout: float = 12.0,
+) -> float:
+    """**视觉瞄准蓝色启停区归位**（D 区双线结束后调用，需保持 ``"lanes"`` 开启）。
+
+    为什么不能只盲走直行：D 区双黑线宽 350mm 且右线末端外撇，而蓝色启停区仅
+    300×300mm 并贴齐左侧边界——沿双线正中走到黑线消失时，蓝区中心在画面偏左、
+    且铲子刚摸到蓝区前边沿。这里分两段完成精准入框：
+
+    1. **视觉对中推进**：实时锁定蓝色启停区质心 ``offset`` 纠偏，边往蓝区中心开边
+       观察蓝区远端上沿 ``top_y``；若刚退出双线时还没看到蓝区，先直行最多 ``seek_mm``
+       等蓝区进画面；当远端上沿下移到 ``stop_top_y``（约距铲子 125mm）或蓝区从画面
+       底边滑出车底时结束本段；
+    2. **定距落座**：此时车头已正对蓝区中心且距蓝区远边约 125mm，再直行 ``nudge``
+       （优先按地面标定 ``far_dist - 15mm``，否则用 ``extra_mm``）让整车稳稳停在
+       300×300mm 蓝框内部。
+
+    返回：
+        float：本函数总共前进的距离（毫米）。
+    """
+    speed = max(0.05, abs(float(v)))
+    enc0 = enc()
+    t0 = time.monotonic()
+    seen = False
+    lost_at: float | None = None
+    last_top_y = 0.0
+    last_far_dist: float | None = None
+    off_filt: float | None = None
+    stop_hits = 0
+
+    note("D 区：视觉瞄准蓝色启停区入框")
+    while True:
+        alive()
+        now = time.monotonic()
+        moved = moved_mm(enc0)
+        if moved >= float(max_mm):
+            note(f"D 区入框：达到上限距离 {moved:.0f}mm，停车")
+            break
+        if (now - t0) > float(timeout):
+            note(f"D 区入框超时（走了 {moved:.0f}mm）")
+            break
+
+        fz = finish_zone()
+        if fz is None:
+            if not seen:
+                if moved >= float(seek_mm):
+                    note(f"D 区入框：未见蓝区，走满 {moved:.0f}mm 停止")
+                    break
+                _c().go(speed, 0.0)
+                time.sleep(0.02)
+                continue
+            # 曾看到蓝区且远边已经压到中下部，说明车身已压上蓝区，蓝区滑入车底
+            if last_top_y >= 0.45:
+                if lost_at is None:
+                    lost_at = now
+                if (now - lost_at) >= 0.25:
+                    note(f"D 区入框：蓝区已入车底（走了 {moved:.0f}mm）")
+                    break
+                _c().go(speed * 0.7, 0.0)
+            else:
+                _c().go(0.0, 0.0)
+                if lost_at is None:
+                    lost_at = now
+                if (now - lost_at) >= 0.6:
+                    note("D 区入框：丢失蓝区，停车")
+                    break
+            time.sleep(0.02)
+            continue
+
+        seen = True
+        lost_at = None
+        off = float(fz["offset"])
+        top_y = float(fz["top_y"])
+        last_top_y = max(last_top_y, top_y)
+        if fz.get("far_dist") is not None:
+            last_far_dist = float(fz["far_dist"])
+
+        if top_y >= float(stop_top_y):
+            stop_hits += 1
+            if stop_hits >= 2:
+                note(f"D 区入框：远边到位 top_y={top_y:.2f}（走了 {moved:.0f}mm）")
+                break
+        else:
+            stop_hits = 0
+
+        off_filt = off if off_filt is None else (0.6 * off + 0.4 * off_filt)
+        w_cmd = max(-float(w_max), min(float(w_max), -float(k) * off_filt))
+        vv = speed * (1.0 - 0.55 * min(1.0, abs(off_filt) / 0.45))
+        vv = max(min(speed, 0.05), vv)
+        _c().go(vv, w_cmd)
+        time.sleep(0.02)
+
+    _c().go(0.0, 0.0)
+
+    # 第二段：根据远边余量补最后一段直行，把整车坐进 300x300mm 蓝框内部
+    moved_now = moved_mm(enc0)
+    if seen and moved_now < float(max_mm):
+        if last_far_dist is not None and last_top_y >= 0.50:
+            # 远边前留 ~15mm 余量，避免车头冲出蓝框外沿
+            nudge = max(0.0, min(200.0, last_far_dist - 15.0))
+        else:
+            nudge = max(0.0, float(extra_mm))
+        nudge = min(nudge, max(0.0, float(max_mm) - moved_now))
+        if nudge >= 10.0:
+            note(f"D 区入框：对中完成，补直行 {nudge:.0f}mm 停稳")
+            go_mm(nudge, v=min(speed, 0.08))
+
+    stop()
+    return moved_mm(enc0)
+
+
 # ---- 转向（编码器闭环）-----------------------------------------------
 
 
@@ -709,10 +827,11 @@ def _steer(offset: float, gain: float, limit: float) -> float:
 
 
 def approach_until(color: str, width_frac: float, v: float = 0.18, k: float = 0.9,
-                   timeout: float | None = None) -> bool:
+                   timeout: float | None = None, lost_time: float = 0.35) -> bool:
     """边走边瞄，直到目标颜色宽度占画面 ``width_frac`` 或看不见了。
 
     返回 True 表示宽度到了（贴上了），False 表示中途丢了目标/超时。
+    ``lost_time`` 允许短暂单帧丢检时先停住等一等，避免偶发闪烁直接误判丢失。
 
     ⚠️ 这个函数**没有对准保护**：够近了但还偏着也会继续往前，B 区物料
     立在地上会被顶倒。B/C 区请用 :func:`align_material` / :func:`align_ring`，
@@ -720,19 +839,27 @@ def approach_until(color: str, width_frac: float, v: float = 0.18, k: float = 0.
     """
     t0 = time.monotonic()
     limit = float(timeout if timeout is not None else 10.0)
+    lost_at: float | None = None
     while True:
         alive()
+        now = time.monotonic()
+        if now - t0 > limit:
+            _c().go(0.0, 0.0)
+            return False
         snap = _c().snapshot()
         block = _find_color(snap, color)
         if block is None:
             _c().go(0.0, 0.0)
-            return False
+            if lost_at is None:
+                lost_at = now
+            if (now - lost_at) >= float(lost_time):
+                return False
+            time.sleep(0.02)
+            continue
+        lost_at = None
         if block["width"] / max(1, snap["w"]) >= width_frac:
             _c().go(0.0, 0.0)
             return True
-        if time.monotonic() - t0 > limit:
-            _c().go(0.0, 0.0)
-            return False
         _c().go(v, _steer(block["offset"], k, 1.2))
         time.sleep(0.02)
 
@@ -1166,7 +1293,8 @@ def align_three(kind: str = "material", colors=None, numbers=None,
                 near: float | None = None, near_mm: float | None = None,
                 target: float = 0.0, visible_all: bool = False,
                 speed: float = 0.12, center_tol: float = 0.03, timeout: float = 25.0,
-                k_mean: float = 0.5, k_skew: float = 1.0) -> AlignResult:
+                k_mean: float = 0.5, k_skew: float = 1.0,
+                backoff_mm: float = 100.0) -> AlignResult:
     """**三个特征一起对准**：B 区三个物料 ↔ 叉子三个凹槽，C 区三个环 ↔ 三个内圈。
 
     为什么不能只对中间那个：车在左侧斜对着中间目标时 ``u2 ≈ 0``，但车身相对
@@ -1217,7 +1345,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
     yaw_tol = max(float(center_tol) * 1.6, 0.050)
     tilt_tol = 0.028
 
-    f_n_cache: list[float | None] = [None]
+    f_n = _norm_focal(_frame_w())
     yaw_filt: list[float | None] = [None]
     last_get_ts: list[float] = [0.0]
     mid_key: list = [None]
@@ -1253,9 +1381,6 @@ def align_three(kind: str = "material", colors=None, numbers=None,
 
         snap = snapshot()
         fh = float(snap.get("h") or _frame_h())
-        if f_n_cache[0] is None:
-            f_n_cache[0] = _norm_focal(int(snap.get("w") or _frame_w()))
-        f_n = float(f_n_cache[0])
 
         feats = _three_features(snap, "material" if is_mat else "ring", colors, numbers)
         if not feats:
@@ -1474,25 +1599,67 @@ def align_three(kind: str = "material", colors=None, numbers=None,
         return t["size"] >= near
 
     return _servo(get, done, speed=speed, center_tol=center_tol,
-                  timeout=timeout, w_max=0.55, aim_first=0.42, name=f"三点对准({kind})")
+                  timeout=timeout, w_max=0.55, aim_first=0.42,
+                  backoff_mm=float(backoff_mm), backoff_max=4, name=f"三点对准({kind})")
 
 
 # ---- 升降 ------------------------------------------------------------
 
 
+def lift_ready() -> bool:
+    """升降台是否已收到遥测且已完成设零（未设零时 lift_to 无法按毫米定位）。"""
+    ctl = _c()
+    fn = getattr(ctl, "lift_info", None)
+    if callable(fn):
+        info = fn()
+        if info is None:
+            return False
+        return bool(info.get("referenced")) and int(info.get("state", -1)) not in (0, 4)
+    return int(ctl.lift_state()) in (1, 2, 3)
+
+
 def lift_to(mm: float) -> None:
     """抬到指定高度（毫米）。立刻返回，等不等得到看 lift_wait。"""
     alive()
-    _c().lift_to(int(mm))
+    _c().lift_to(int(round(float(mm))))
 
 
-def lift_wait(timeout: float = 4.0) -> bool:
-    """等升降到位（state==3）或超时。返回是否到位。"""
+def lift_wait(timeout: float = 4.0, tol_mm: float = 3.0) -> bool:
+    """等升降到位（state==3）或超时。返回是否到位。
+
+    防竞态说明：连续两次 ``lift_to()``（例如 B 区抬到 50mm 后 C 区降回 0mm）时，
+    新指令发出后的前 50~100ms 下位机遥测仍可能保持上一次的 ``state==3``。
+    这里同时核对下位机回传的 ``target_mm`` 与 ``position_mm``，确保真正收到新目标
+    且到达目标高度后才返回 True；未设零（state==0）或故障（state==4）直接提示并返回 False。
+    """
+    ctl = _c()
+    info_fn = getattr(ctl, "lift_info", None)
     t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
+    while time.monotonic() - t0 < float(timeout):
         alive()
-        if _c().lift_state() == 3:
-            return True
+        if callable(info_fn):
+            info = info_fn()
+            if info is not None:
+                st = int(info.get("state", -1))
+                if st == 0:
+                    note("警告：升降台未设零，lift_to 无法执行")
+                    return False
+                if st == 4:
+                    note(f"警告：升降台故障（code={info.get('fault', 0)}）")
+                    return False
+                if st == 3:
+                    cmd_t = info.get("cmd_target")
+                    if cmd_t is None:
+                        return True
+                    # 必须确认下位机已切到本次目标，且实际位置落在容差内
+                    if (
+                        int(info.get("target", -9999)) == int(cmd_t)
+                        and abs(float(info.get("pos", 0.0)) - float(cmd_t)) <= float(tol_mm)
+                    ):
+                        return True
+        else:
+            if ctl.lift_state() == 3:
+                return True
         time.sleep(0.02)
     return False
 
@@ -1530,30 +1697,37 @@ def _find_color(snap: dict, color: str) -> dict | None:
     return max(cand, key=lambda b: b["bottom"]) if cand else None
 
 
-def find_block(*colors: str, min_width: float = 0.0) -> dict | None:
-    """挑一个符合条件的物料（最宽/最近的那个）。没给颜色就当任意颜色。"""
+def find_block(*colors: str, min_width: float = 0.0,
+               max_offset: float | None = None) -> dict | None:
+    """挑一个符合条件的物料（最宽/最近的那个）。没给颜色就当任意颜色。
+
+    ``max_offset`` 可限制只看画面中线附近（如 0.65），避免把推到赛道边沿的
+    旧障碍物再次识别成前方新目标。
+    """
     snap = snapshot()
     want = set(colors) if colors else None
     cand = [b for b in snap["blocks"]
             if (want is None or b["color"] in want)
-            and b["width"] / max(1, snap["w"]) >= min_width]
+            and b["width"] / max(1, snap["w"]) >= min_width
+            and (max_offset is None or abs(float(b["offset"])) <= float(max_offset))]
     if not cand:
         return None
     return max(cand, key=lambda b: b["width"])
 
 
 def wait_block(*colors: str, min_width: float = 0.0, seen: int = 1,
-               timeout: float = 20.0) -> dict | None:
+               timeout: float = 20.0, max_offset: float | None = None) -> dict | None:
     """等画面里出现符合条件的物料，返回它；超时返回 None。
 
     ``seen`` 表示连续看到多少拍才算数（颜色检测会闪断，单拍容易被误检带走）。
+    ``max_offset`` 限制目标横向偏移绝对值上限（None = 不限制）。
     """
     t0 = time.monotonic()
     hits = 0
     last = None
     while time.monotonic() - t0 < timeout:
         alive()
-        block = find_block(*colors, min_width=min_width)
+        block = find_block(*colors, min_width=min_width, max_offset=max_offset)
         if block is None:
             hits = 0
         else:
@@ -1834,6 +2008,159 @@ def wait_corner(direction: str | None = "right", within_mm: float | None = 220.0
     return None
 
 
+# ---- 直角转弯流程原语（封装找直角 → 直行对轴 → 原地转弯稳线） ----------
+#: CORNER_TRACK_SPEED_MM_S：逼近和出弯稳线时的下位机循迹速度（mm/s，下位机合法范围 20~400）
+CORNER_TRACK_SPEED_MM_S: float = 100.0
+#: CORNER_TRIGGER_DIST_MM：地面标定触发距离（mm），拐点进入车头前方该距离内即锁定
+CORNER_TRIGGER_DIST_MM: float = 220.0
+#: CORNER_TRIGGER_MIN_Y：无地面标定时的兜底触发行号（0 顶部 ~ 1 底部，越大越近）
+CORNER_TRIGGER_MIN_Y: float = 0.52
+#: CORNER_AXLE_OFFSET_MM：叉子前端（地面标定 0 点）到左右驱动轮轴心的距离（mm）
+CORNER_AXLE_OFFSET_MM: float = 140.0
+#: CORNER_LATENCY_COMP_MM：相机延迟（约 110ms）与减速余量补偿（mm）
+CORNER_LATENCY_COMP_MM: float = 15.0
+#: CORNER_FALLBACK_FORWARD_MM：无地面标定时触发后默认直行到拐点上方的距离（mm）
+CORNER_FALLBACK_FORWARD_MM: float = 320.0
+
+
+def seek_corner(
+    direction: str = "right",
+    speed_mm_s: float = CORNER_TRACK_SPEED_MM_S,
+    within_mm: float | None = CORNER_TRIGGER_DIST_MM,
+    min_y: float = CORNER_TRIGGER_MIN_Y,
+    min_conf: float = 0.35,
+    seen: int = 3,
+    timeout: float = 15.0,
+) -> dict:
+    """低速循迹逼近并锁定赛道 90° 直角拐点（调用前需已开启 ``"line"`` 检测）。
+
+    命名说明：``seek_corner`` 表示「循迹寻找直角拐点」，负责下发低速循迹命令并阻塞
+    等待拐点进入触发距离；若超时仍未检出则自动停车并抛出 ``Aborted``。
+
+    参数：
+        direction：期望拐弯方向，``"right"``（右转）或 ``"left"``（左转）。
+        speed_mm_s：逼近直角时的下位机循迹速度（mm/s），默认 ``CORNER_TRACK_SPEED_MM_S``。
+        within_mm：地面标定触发距离上限（mm），``None`` 时仅按 ``min_y`` 判定。
+        min_y：无地面标定时的兜底触发纵坐标下限（0~1，越大越近）。
+        min_conf：直角检测最低置信度门限（0~1）。
+        seen：连续满足条件的不同视觉帧数，用于防抖。
+        timeout：最长等待时间（秒）。
+    返回：
+        dict：触发那一帧的直角拐角字典（含 ``direction / dist / y_frac / conf`` 等）。
+    """
+    dir_norm = str(direction).strip().lower()
+    if dir_norm not in ("left", "right"):
+        raise ValueError(f"direction 必须是 'left' 或 'right'，收到 {direction!r}")
+    dir_label = "右侧" if dir_norm == "right" else "左侧"
+
+    note(f"低速循迹寻找{dir_label}直角")
+    track(speed_mm_s=float(speed_mm_s))
+    corner_hit = wait_corner(
+        direction=dir_norm,
+        within_mm=within_mm,
+        min_y=min_y,
+        min_conf=min_conf,
+        seen=seen,
+        timeout=timeout,
+    )
+    if corner_hit is None:
+        stop()
+        raise Aborted(f"未检测到{dir_label}直角弯")
+    return corner_hit
+
+
+def advance_to_corner(
+    corner_hit: dict,
+    axle_offset_mm: float = CORNER_AXLE_OFFSET_MM,
+    latency_comp_mm: float = CORNER_LATENCY_COMP_MM,
+    fallback_mm: float = CORNER_FALLBACK_FORWARD_MM,
+    v: float = 0.10,
+) -> float:
+    """根据拐点测距直行推进，把左右驱动轮轴心送到直角交点正上方。
+
+    命名说明：``advance_to_corner`` 表示「推进至拐点转轴位置」；有地面标定距离时按
+    ``dist + axle_offset_mm - latency_comp_mm`` 计算所需直行距离，无标定时回退为
+    ``fallback_mm``，再通过编码器闭环 ``go_mm`` 完成推进。
+
+    参数：
+        corner_hit：``seek_corner`` 或 ``wait_corner`` 返回的拐角检测字典。
+        axle_offset_mm：叉子前端（地面标定 0 点）到驱动轮轴心的距离（mm）。
+        latency_comp_mm：视觉延迟与减速余量补偿（mm）。
+        fallback_mm：``corner_hit`` 不含地面标定距离 ``dist`` 时的默认直行距离（mm）。
+        v：直行对轴速度（m/s，正数）。
+    返回：
+        float：实际直行推进的距离（mm）。
+    """
+    corner_dist = corner_hit.get("dist")
+    if corner_dist is not None:
+        forward_mm = max(
+            0.0,
+            float(corner_dist) + float(axle_offset_mm) - float(latency_comp_mm),
+        )
+        dist_desc = f"距 {float(corner_dist):.0f}mm"
+    else:
+        forward_mm = max(0.0, float(fallback_mm))
+        dist_desc = f"y={float(corner_hit.get('y_frac', 0.0)):.2f}"
+
+    dir_label = "右侧" if str(corner_hit.get("direction", "")).lower() == "right" else "左侧"
+    note(f"检测到{dir_label}直角（{dist_desc}），直行 {forward_mm:.0f}mm 对准转轴")
+    if forward_mm >= 1.0:
+        return go_mm(forward_mm, v=float(v))
+    stop()
+    return 0.0
+
+
+def turn_corner(
+    direction: str = "right",
+    min_deg: float = 65.0,
+    max_deg: float = 105.0,
+    w: float = 0.8,
+    bits: tuple[int, ...] = LINE_BITS,
+    stabilize_sec: float = 1.0,
+    stabilize_speed_mm_s: float = CORNER_TRACK_SPEED_MM_S,
+    stop_after: bool = True,
+) -> float:
+    """原地转过 90° 直角并由红外抓新直道黑线，随后低速循迹稳线。
+
+    命名说明：``turn_corner`` 表示「过直角转弯并稳线」；先调用 ``turn_until_line`` 盲转过
+    ``min_deg`` 避开旧线并靠红外压新线停转，随后按 ``stabilize_speed_mm_s`` 循迹稳线
+    ``stabilize_sec`` 秒，最后按 ``stop_after`` 决定是否停车。
+
+    参数：
+        direction：转向方向，``"right"``（右转）或 ``"left"``（左转）。
+        min_deg：至少转过的角度（度），小于此角度忽略红外以防旧线误停。
+        max_deg：最大允许转角（度），到上限兜底停转。
+        w：原地转向基础角速度幅值（rad/s，正数）。
+        bits：抓线所用的红外通道元组，默认 ``LINE_BITS``（正中通道）。
+        stabilize_sec：抓线后低速循迹稳线的时长（秒）；``<= 0`` 表示不等待。
+        stabilize_speed_mm_s：稳线阶段的下位机循迹速度（mm/s）。
+        stop_after：稳线结束后是否停车（默认 True）。
+    返回：
+        float：原地转弯阶段实际转过的角度（度，正数）。
+    """
+    dir_norm = str(direction).strip().lower()
+    if dir_norm not in ("left", "right"):
+        raise ValueError(f"direction 必须是 'left' 或 'right'，收到 {direction!r}")
+    dir_label = "右" if dir_norm == "right" else "左"
+
+    note(f"开始 90° {dir_label}转过直角，红外抓线")
+    turned_angle_deg = turn_until_line(
+        direction=dir_norm,
+        min_deg=min_deg,
+        max_deg=max_deg,
+        w=w,
+        bits=bits,
+        handover=True,
+    )
+    note(f"直角{dir_label}转完成（{turned_angle_deg:.0f}°），循迹稳线")
+    if float(stabilize_sec) > 0.0:
+        track(speed_mm_s=float(stabilize_speed_mm_s))
+        wait(float(stabilize_sec))
+    if stop_after:
+        stop()
+    return turned_angle_deg
+
+
 def vision_track(mm: float = 150.0, offset: float = -0.2, v: float = 0.08,
                  k: float = 0.9, w_max: float = 0.55, min_conf: float = 0.25,
                  lost_time: float = 0.5, timeout: float | None = None) -> float:
@@ -1915,6 +2242,99 @@ def lanes() -> dict | None:
     return dict(got) if isinstance(got, dict) else None
 
 
+def finish_zone() -> dict | None:
+    """D 区终点蓝色启停区检测结果（随 ``"lanes"`` 检测开关一起运行）。
+
+    返回 ``{"offset", "top_y", "bottom_y", "area_frac", "width_frac", "far_dist"}``；
+    未看到蓝色启停区时返回 ``None``。其中 ``offset`` 为蓝区中心相对画面中线的横向偏移
+    （-1 最左 ~ +1 最右），``top_y`` 为蓝区远端上沿纵坐标比例（越大越近），
+    ``far_dist`` 为远端上沿到车头标定零点的估计距离（毫米，无地面标定时为 None）。
+    """
+    got = snapshot().get("finish")
+    return dict(got) if isinstance(got, dict) else None
+
+
+def wait_lanes(
+    seen: int = 3,
+    min_conf: float = 0.55,
+    min_width: float = 0.20,
+    max_width: float = 0.78,
+    require_ir_lost: bool = False,
+    ir_bits: tuple[int, ...] = (0, 1, 2, 3, 4),
+    min_mm: float = 0.0,
+    dual_memory_sec: float = 3.0,
+    timeout: float = 30.0,
+) -> dict | None:
+    """等**双边车道线**稳定出现（用于从下位机单线 ``track()`` 无缝切入 D 区 ``follow_lanes()``）。
+
+    单黑线循迹时 ``detect_dual_lanes`` 不会同时出左右双边；车开到 D 区双线入口、
+    左右两条平行黑线同时进画面并连续满足 ``seen`` 帧即返回最新 ``lanes()`` 字典。
+
+    参数
+    ----
+    seen            : 连续多少帧看到合法双边线才算进入（默认 3 帧，防偶发误检）
+    min_conf        : 最低双边置信度（默认 0.55）
+    min_width       : 合理车道宽度下限（默认 0.20）
+    max_width       : 合理车道宽度上限（默认 0.78）
+    require_ir_lost : True = 还要等底部五路红外全部脱线（单线彻底结束）再切入；
+                      False（默认）= 相机连续看到双边线就立刻返回，提前接管
+    min_mm          : 至少先走过这段距离（毫米）才允许触发，防半路误触发（默认 0）
+    dual_memory_sec : 开启 ``require_ir_lost`` 时，单边兜底分支要求最近这么多秒内
+                      曾真正看到过合法双边线（默认 3.0s），防止在 C→D 圆弧短暂脱红外
+                      时被单侧黑边误触发
+    timeout         : 最长等待秒数，超时返回 None
+    """
+    t0 = time.monotonic()
+    enc0 = enc() if float(min_mm) > 0.0 else None
+    hits = 0
+    seen_dual_ts: float | None = None
+    while (time.monotonic() - t0) < float(timeout):
+        alive()
+        now = time.monotonic()
+        ln = lanes()
+        ok = False
+        ir_off = not on_line(bits=ir_bits)
+        dist_ok = enc0 is None or abs(moved_mm(enc0)) >= float(min_mm)
+        if isinstance(ln, dict):
+            left = ln.get("left")
+            right = ln.get("right")
+            w_val = ln.get("width")
+            conf = float(ln.get("confidence") or 0.0)
+            is_dual = (
+                left is not None
+                and right is not None
+                and w_val is not None
+                and conf >= float(min_conf)
+                and float(min_width) <= float(w_val) <= float(max_width)
+            )
+            if is_dual:
+                seen_dual_ts = now
+                ok = True
+            elif (
+                require_ir_lost
+                and ir_off
+                and seen_dual_ts is not None
+                and (now - seen_dual_ts) <= float(dual_memory_sec)
+                and conf >= float(min_conf)
+                and (left is not None or right is not None)
+            ):
+                # 刚看到过合法双边线，脚下单黑线彻底结束（五路全脱线）且前方仍见入口边线：
+                # 即使入口前几帧因太宽短暂报单边，也立刻切入 follow_lanes，防止下位机寻线乱转。
+                ok = True
+        if ok and require_ir_lost and not ir_off:
+            ok = False
+        if ok and not dist_ok:
+            ok = False
+        if ok:
+            hits += 1
+            if hits >= int(seen):
+                return ln
+        else:
+            hits = 0
+        time.sleep(0.02)
+    return None
+
+
 def _lane_far_x(pts, frame_w: int) -> float | None:
     """取一条边线点列最靠上方（远处前瞻）25% 点的中位归一化横坐标。"""
     if not pts or len(pts) < 4 or frame_w <= 0:
@@ -1929,18 +2349,19 @@ def _lane_far_x(pts, frame_w: int) -> float | None:
 def follow_lanes(
     mm: float | None = None,
     sec: float | None = None,
-    v: float = 0.10,
+    v: float = 0.09,
     target: float = 0.0,
-    k: float = 1.2,
-    lookahead: float = 0.35,
-    w_max: float = 0.95,
+    k: float = 1.8,
+    lookahead: float = 0.25,
+    w_max: float = 0.65,
     min_conf: float = 0.25,
-    default_width: float = 0.55,
+    default_width: float = 0.68,
     lost_time: float = 0.8,
     timeout: float | None = None,
     until_ir: bool = False,
     ir_bits: tuple[int, ...] = LINE_BITS,
     min_mm: float = 0.0,
+    stop_on_finish: bool = False,
     then_track: bool = False,
 ) -> float:
     """**D 区双边车道线视觉循迹**（需先 ``enable_detection("lanes")``）。
@@ -1993,6 +2414,7 @@ def follow_lanes(
     lane_w = max(0.15, min(0.85, float(default_width)))
     far_w = lane_w * 0.75
     err_filt: float | None = None
+    finish_hits = 0
 
     while True:
         alive()
@@ -2010,6 +2432,19 @@ def follow_lanes(
             break
 
         snap = snapshot()
+        if stop_on_finish and moved >= max(400.0, float(min_mm)):
+            fz = snap.get("finish")
+            if (
+                isinstance(fz, dict)
+                and float(fz.get("area_frac") or 0.0) >= 0.12
+                and float(fz.get("bottom_y") or 0.0) >= 0.50
+            ):
+                finish_hits += 1
+                if finish_hits >= 2:
+                    note(f"双线循迹：蓝色启停区进入近端（走了 {moved:.0f}mm），切换蓝区归位")
+                    break
+            else:
+                finish_hits = 0
         ln = snap.get("lanes")
         fw = int(snap.get("w") or _frame_w())
         valid = False
@@ -2070,16 +2505,14 @@ def follow_lanes(
         lost_at = None
         near_err = max(-1.2, min(1.2, near_c - float(target)))
         far_err = max(-1.2, min(1.2, far_c - float(target)))
-        # 近处居中（紧贴机翼前方）+ 中距切向斜率（ahead - near）前馈：
-        # 既不因看得太远提前切弯顶，又能在 D 区窄走廊急折弯里给出足够大的转向角速度。
-        slope = far_err - near_err
-        raw_sig = 2.5 * near_err + (4.5 * look) * slope
-        sig = raw_sig if err_filt is None else (0.80 * raw_sig + 0.20 * err_filt)
-        err_filt = sig
+        # 近处居中为主 + 适度中距前瞻（lookahead 直接决定远近权重，不做暗中倍增）：
+        # 避免高延迟下过冲画龙，参数 k / lookahead 调起来所见即所得。
+        raw_err = (1.0 - look) * near_err + look * far_err
+        err = raw_err if err_filt is None else (0.65 * raw_err + 0.35 * err_filt)
+        err_filt = err
 
-        w_cmd = max(-float(w_max), min(float(w_max), -float(k) * sig))
-        turn_load = min(1.0, (abs(near_err) + abs(slope)) / 0.25)
-        vv = speed * (1.0 - 0.65 * turn_load)
+        w_cmd = max(-float(w_max), min(float(w_max), -float(k) * err))
+        vv = speed * (1.0 - 0.55 * min(1.0, abs(err) / 0.35))
         vv = max(min(speed, 0.05), vv)
         _c().go(sign * vv, w_cmd)
         time.sleep(0.02)
@@ -2087,6 +2520,124 @@ def follow_lanes(
     _c().go(0.0, 0.0)
     if then_track:
         track()
+    return moved_mm(enc0)
+
+
+def enter_finish_zone(
+    v: float = 0.09,
+    k: float = 1.6,
+    w_max: float = 0.55,
+    stop_top_y: float = 0.72,
+    extra_mm: float = 120.0,
+    seek_mm: float = 220.0,
+    max_mm: float = 650.0,
+    timeout: float = 12.0,
+) -> float:
+    """**视觉瞄准蓝色启停区归位**（D 区双线结束后调用，需保持 ``"lanes"`` 开启）。
+
+    为什么不能只盲走直行：D 区双黑线宽 350mm 且右线末端外撇，而蓝色启停区仅
+    300×300mm 并贴齐左侧边界——沿双线正中走到黑线消失时，蓝区中心在画面偏左、
+    且铲子刚摸到蓝区前边沿。这里分两段完成精准入框：
+
+    1. **视觉对中推进**：实时锁定蓝色启停区质心 ``offset`` 纠偏，边往蓝区中心开边
+       观察蓝区远端上沿 ``top_y``；若刚退出双线时还没看到蓝区，先直行最多 ``seek_mm``
+       等蓝区进画面；当远端上沿下移到 ``stop_top_y``（约距铲子 125mm）或蓝区从画面
+       底边滑出车底时结束本段；
+    2. **定距落座**：此时车头已正对蓝区中心且距蓝区远边约 125mm，再直行 ``nudge``
+       （优先按地面标定 ``far_dist - 15mm``，否则用 ``extra_mm``）让整车稳稳停在
+       300×300mm 蓝框内部。
+
+    返回：
+        float：本函数总共前进的距离（毫米）。
+    """
+    speed = max(0.05, abs(float(v)))
+    enc0 = enc()
+    t0 = time.monotonic()
+    seen = False
+    lost_at: float | None = None
+    last_top_y = 0.0
+    last_far_dist: float | None = None
+    off_filt: float | None = None
+    stop_hits = 0
+
+    note("D 区：视觉瞄准蓝色启停区入框")
+    while True:
+        alive()
+        now = time.monotonic()
+        moved = moved_mm(enc0)
+        if moved >= float(max_mm):
+            note(f"D 区入框：达到上限距离 {moved:.0f}mm，停车")
+            break
+        if (now - t0) > float(timeout):
+            note(f"D 区入框超时（走了 {moved:.0f}mm）")
+            break
+
+        fz = finish_zone()
+        if fz is None:
+            if not seen:
+                if moved >= float(seek_mm):
+                    note(f"D 区入框：未见蓝区，走满 {moved:.0f}mm 停止")
+                    break
+                _c().go(speed, 0.0)
+                time.sleep(0.02)
+                continue
+            # 曾看到蓝区且远边已经压到中下部，说明车身已压上蓝区，蓝区滑入车底
+            if last_top_y >= 0.45:
+                if lost_at is None:
+                    lost_at = now
+                if (now - lost_at) >= 0.25:
+                    note(f"D 区入框：蓝区已入车底（走了 {moved:.0f}mm）")
+                    break
+                _c().go(speed * 0.7, 0.0)
+            else:
+                _c().go(0.0, 0.0)
+                if lost_at is None:
+                    lost_at = now
+                if (now - lost_at) >= 0.6:
+                    note("D 区入框：丢失蓝区，停车")
+                    break
+            time.sleep(0.02)
+            continue
+
+        seen = True
+        lost_at = None
+        off = float(fz["offset"])
+        top_y = float(fz["top_y"])
+        last_top_y = max(last_top_y, top_y)
+        if fz.get("far_dist") is not None:
+            last_far_dist = float(fz["far_dist"])
+
+        if top_y >= float(stop_top_y):
+            stop_hits += 1
+            if stop_hits >= 2:
+                note(f"D 区入框：远边到位 top_y={top_y:.2f}（走了 {moved:.0f}mm）")
+                break
+        else:
+            stop_hits = 0
+
+        off_filt = off if off_filt is None else (0.6 * off + 0.4 * off_filt)
+        w_cmd = max(-float(w_max), min(float(w_max), -float(k) * off_filt))
+        vv = speed * (1.0 - 0.55 * min(1.0, abs(off_filt) / 0.45))
+        vv = max(min(speed, 0.05), vv)
+        _c().go(vv, w_cmd)
+        time.sleep(0.02)
+
+    _c().go(0.0, 0.0)
+
+    # 第二段：根据远边余量补最后一段直行，把整车坐进 300x300mm 蓝框内部
+    moved_now = moved_mm(enc0)
+    if seen and moved_now < float(max_mm):
+        if last_far_dist is not None and last_top_y >= 0.50:
+            # 远边前留 ~15mm 余量，避免车头冲出蓝框外沿
+            nudge = max(0.0, min(200.0, last_far_dist - 15.0))
+        else:
+            nudge = max(0.0, float(extra_mm))
+        nudge = min(nudge, max(0.0, float(max_mm) - moved_now))
+        if nudge >= 10.0:
+            note(f"D 区入框：对中完成，补直行 {nudge:.0f}mm 停稳")
+            go_mm(nudge, v=min(speed, 0.08))
+
+    stop()
     return moved_mm(enc0)
 
 
@@ -2198,8 +2749,11 @@ __all__ = [
     "go", "stop", "track", "wait", "follow_for", "follow_vision",
     "enc", "moved_mm", "go_mm", "follow_vision", "turned_deg",
     "yaw_deg", "yaw_age", "yaw_ready", "reset_yaw", "turn_sensor", "turn_left", "turn_right", "turn_until_line", "turn_to", "push_arc",
-    "arc_back", "arc_back_until_line", "approach_until", "lift_to", "lift_wait",
-    "snapshot", "blocks", "find_block", "wait_block", "rings", "line", "lanes", "follow_lanes", "corner", "wait_corner", "vision_track",
+    "arc_back", "arc_back_until_line", "approach_until", "lift_ready", "lift_to", "lift_wait",
+    "snapshot", "blocks", "find_block", "wait_block", "rings", "line", "lanes", "finish_zone", "wait_lanes", "follow_lanes", "enter_finish_zone", "corner", "wait_corner",
+    "CORNER_TRACK_SPEED_MM_S", "CORNER_TRIGGER_DIST_MM", "CORNER_TRIGGER_MIN_Y",
+    "CORNER_AXLE_OFFSET_MM", "CORNER_LATENCY_COMP_MM", "CORNER_FALLBACK_FORWARD_MM",
+    "seek_corner", "advance_to_corner", "turn_corner", "vision_track",
     "ir", "ir_bits", "on_line", "LINE_BITS", "vision_age",
     "tags", "find_tag", "wait_tag", "tag_distance_mm", "qr", "wait_qr",
     "wait_material", "align_tag", "align_material", "align_ring", "align_three", "AlignResult",

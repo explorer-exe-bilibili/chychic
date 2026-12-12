@@ -1034,6 +1034,232 @@ def main() -> int:
             280.0 <= moved_ir <= 360.0 and sctl_ir.tracked,
             f"moved={moved_ir:.0f}mm tracked={sctl_ir.tracked}",
         )
+
+        # 14c) wait_lanes 忽略单边/前几帧，连续看到双边且满足 require_ir_lost 时返回
+        class EntryCtl:
+            def __init__(self):
+                self.n = 0
+            def running(self): return True
+            def halt(self): pass
+            def set_note(self, s): pass
+            def line_mask(self): return 0b00100 if self.n < 5 else 0
+            def snapshot(self):
+                self.n += 1
+                if self.n <= 2:
+                    ln_d = {"left": -0.4, "right": None, "center": None, "width": None, "confidence": 0.85, "rows": 50}
+                else:
+                    ln_d = {"left": -0.5, "right": 0.5, "center": 0.0, "width": 0.5, "confidence": 0.90, "rows": 80}
+                return {"w": 1280, "h": 720, "blocks": [], "rings": [], "tags": [],
+                        "line": None, "conf": 0.0, "lanes": ln_d, "qr": "", "seq": self.n, "age": 0.01}
+
+        sim_t[0] = 0.0
+        ectl = EntryCtl()
+        api.bind(ectl)
+        got_ln = api.wait_lanes(seen=3, require_ir_lost=True, timeout=2.0)
+        check(
+            "api.wait_lanes 单边忽略+脱红外后连续3帧双边触发",
+            got_ln is not None and ectl.n == 7,
+            f"n={ectl.n} got={bool(got_ln)}",
+        )
+
+        # 14d) C→D 圆弧防误触发：未曾见到双边线时，即使红外脱线+单边黑线也不能误触发
+        class ArcFalseCtl:
+            def __init__(self):
+                self.n = 0
+            def running(self): return True
+            def halt(self): pass
+            def set_note(self, s): pass
+            def line_mask(self): return 0  # 模拟弯道短暂五路全脱红外
+            def snapshot(self):
+                self.n += 1
+                ln_d = {"left": -0.6, "right": None, "center": None, "width": None, "confidence": 0.90, "rows": 60}
+                return {"w": 1280, "h": 720, "blocks": [], "rings": [], "tags": [],
+                        "line": None, "conf": 0.0, "lanes": ln_d, "qr": "", "seq": self.n, "age": 0.01}
+
+        sim_t[0] = 0.0
+        afctl = ArcFalseCtl()
+        api.bind(afctl)
+        got_false = api.wait_lanes(seen=3, require_ir_lost=True, timeout=0.3)
+        check(
+            "api.wait_lanes 未见双边线时，圆弧脱红外+单边不误触发",
+            got_false is None,
+            f"got={got_false}",
+        )
+
+        # 14e) 先见到双边线后，入口宽展瞬间报单边+脱红外仍能立刻切入
+        class DualThenSingleCtl:
+            def __init__(self):
+                self.n = 0
+            def running(self): return True
+            def halt(self): pass
+            def set_note(self, s): pass
+            def line_mask(self): return 0b00100 if self.n <= 2 else 0
+            def snapshot(self):
+                self.n += 1
+                if self.n <= 2:
+                    ln_d = {"left": -0.5, "right": 0.5, "center": 0.0, "width": 0.5, "confidence": 0.85, "rows": 70}
+                else:
+                    ln_d = {"left": -0.7, "right": None, "center": None, "width": None, "confidence": 0.85, "rows": 60}
+                return {"w": 1280, "h": 720, "blocks": [], "rings": [], "tags": [],
+                        "line": None, "conf": 0.0, "lanes": ln_d, "qr": "", "seq": self.n, "age": 0.01}
+
+        sim_t[0] = 0.0
+        dsctl = DualThenSingleCtl()
+        api.bind(dsctl)
+        got_ds = api.wait_lanes(seen=3, require_ir_lost=True, timeout=1.0)
+        check(
+            "api.wait_lanes 先见双边后脱红外+单边可无缝接管",
+            got_ds is not None and dsctl.n == 5,
+            f"n={dsctl.n} got={bool(got_ds)}",
+        )
+
+        # 14f) lift_wait 防旧 state==3 竞态 + 未设零快速报错
+        class LiftRaceCtl:
+            def __init__(self):
+                self.step = 0
+                self.cmd_target = None
+                self.notes = []
+            def running(self): return True
+            def halt(self): pass
+            def set_note(self, s): self.notes.append(s)
+            def lift_to(self, mm): self.cmd_target = mm
+            def lift_info(self):
+                self.step += 1
+                # 前 3 拍模拟下位机仍是上一次 lift_to(50) 残留的 state==3
+                if self.step <= 3:
+                    return {"state": 3, "pos": 50.0, "target": 50, "referenced": True, "fault": 0, "cmd_target": self.cmd_target}
+                if self.step <= 6:
+                    return {"state": 2, "pos": 25.0, "target": 0, "referenced": True, "fault": 0, "cmd_target": self.cmd_target}
+                return {"state": 3, "pos": 0.5, "target": 0, "referenced": True, "fault": 0, "cmd_target": self.cmd_target}
+
+        sim_t[0] = 0.0
+        lctl = LiftRaceCtl()
+        api.bind(lctl)
+        api.lift_to(0)
+        ok_lift = api.lift_wait(timeout=2.0)
+        check(
+            "api.lift_wait 忽略残留旧 state==3，真正到新目标才返回",
+            ok_lift and lctl.step == 7,
+            f"ok={ok_lift} step={lctl.step}",
+        )
+
+        # 14g) wait_block max_offset 过滤赛道边沿已推走的方块
+        class BlockOffCtl:
+            def __init__(self):
+                self.n = 0
+            def running(self): return True
+            def halt(self): pass
+            def set_note(self, s): pass
+            def snapshot(self):
+                self.n += 1
+                blks = [{"color": "yellow", "cx": 1200.0, "cy": 400.0, "width": 200, "height": 200, "offset": 0.88, "bottom": 500}]
+                if self.n >= 3:
+                    blks.append({"color": "red", "cx": 640.0, "cy": 400.0, "width": 180, "height": 180, "offset": 0.05, "bottom": 490})
+                return {"w": 1280, "h": 720, "blocks": blks, "rings": [], "tags": [],
+                        "line": None, "conf": 0.0, "lanes": None, "qr": "", "seq": self.n, "age": 0.01}
+
+        sim_t[0] = 0.0
+        bctl = BlockOffCtl()
+        api.bind(bctl)
+        blk = api.wait_block("red", "yellow", min_width=0.10, max_offset=0.65, seen=2, timeout=1.0)
+        check(
+            "api.wait_block max_offset 过滤边沿旧方块，锁定中线新方块",
+            blk is not None and blk["color"] == "red" and bctl.n == 4,
+            f"blk={blk and blk['color']} n={bctl.n}",
+        )
+
+        # 14h) MissionLink.track() 限幅与无参恢复默认速度
+        ml_spd = _teleop.MissionLink(None, default_lf_speed=200.0)
+        ml_spd.track(5.0)
+        spd_clamped = ml_spd._lf_speed
+        ml_spd.track(None)
+        spd_reset = ml_spd._lf_speed
+        check(
+            "MissionLink.track 限幅 20~400 且无参恢复默认速度",
+            spd_clamped == 20.0 and spd_reset == 200.0,
+            f"clamped={spd_clamped} reset={spd_reset}",
+        )
+
+        # 14i) detect_finish_zone 在纯赛道图不误检，在蓝区图准确给出 offset/top_y
+        from vision.line import detect_finish_zone
+
+        fz_none = detect_finish_zone(scene)
+        blue_img = np.full((360, 640, 3), 235, dtype=np.uint8)
+        # 在偏左区域画一个蓝色启停框（BGR=(220, 120, 10) -> H≈103, S≈243）
+        blue_img[120:280, 120:360] = (220, 120, 10)
+        fz_hit = detect_finish_zone(blue_img)
+        check(
+            "detect_finish_zone 纯双线不误检、偏左蓝框准确检出",
+            fz_none is None
+            and fz_hit is not None
+            and -0.35 <= fz_hit.offset <= -0.15
+            and 0.30 <= fz_hit.top_y <= 0.38
+            and 0.72 <= fz_hit.bottom_y <= 0.82,
+            f"none={fz_none} hit={fz_hit}",
+        )
+
+        # 14j) enter_finish_zone 闭环向左对中并按远边 top_y + far_dist 精准落座
+        class FinishSimCtl:
+            def __init__(self):
+                self.x = 70.0   # 车初始偏右 70mm（蓝框在左）
+                self.y = 0.0    # 0 = 铲子距蓝框远边 280mm
+                self.phi = 0.0
+                self.el = 0.0
+                self.er = 0.0
+                self.dt = 0.02
+                self.stopped = False
+
+            def running(self): return True
+            def halt(self): self.stopped = True
+            def set_note(self, s): pass
+            def enc(self): return (int(self.el), int(self.er))
+            def yaw(self): return (math.degrees(-self.phi), 0.01)
+            def line_mask(self): return 0
+
+            def go(self, v, w):
+                v_mm = float(v) * 1000.0
+                self.x += v_mm * math.sin(self.phi) * self.dt
+                self.y += v_mm * math.cos(self.phi) * self.dt
+                self.phi -= float(w) * self.dt
+                ds = v_mm * self.dt
+                self.el += ds * 7.3579
+                self.er += ds * 7.3579
+
+            def snapshot(self):
+                # 蓝框中心在 x=0，远边在 y=280mm
+                far_d = 280.0 - self.y
+                if far_d < 70.0:
+                    fz_d = None
+                else:
+                    # 近似反推 top_y（250mm->0.39, 125mm->0.72）
+                    top_y = max(0.05, min(0.84, 1.05 - far_d / 380.0))
+                    # 蓝框中心相对车头的归一化横向偏移
+                    cp, sp = math.cos(self.phi), math.sin(self.phi)
+                    dx = 0.0 - self.x
+                    dy = max(80.0, far_d - 60.0)
+                    xr = dx * cp - dy * sp
+                    off = max(-1.0, min(1.0, 1.15 * xr / dy))
+                    fz_d = {
+                        "offset": off,
+                        "top_y": top_y,
+                        "bottom_y": 0.84,
+                        "area_frac": 0.25,
+                        "width_frac": 0.50,
+                        "far_dist": round(far_d),
+                    }
+                return {"w": 1280, "h": 720, "blocks": [], "rings": [], "tags": [],
+                        "line": None, "conf": 0.0, "lanes": None, "finish": fz_d,
+                        "qr": "", "seq": 1, "age": 0.01}
+
+        sim_t[0] = 0.0
+        fctl = FinishSimCtl()
+        api.bind(fctl)
+        f_moved = api.enter_finish_zone(v=0.09, extra_mm=120.0)
+        check(
+            "api.enter_finish_zone 蓝区偏左时纠偏对中并精准停在远边内侧",
+            230.0 <= f_moved <= 300.0 and abs(fctl.x) < 35.0 and fctl.stopped,
+            f"moved={f_moved:.0f}mm final_x={fctl.x:+.1f}mm far_remain={280.0 - fctl.y:.0f}mm",
+        )
     finally:
         api.time.sleep = orig_sleep
         api.time.monotonic = orig_mono

@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import time
+
 # 视觉检测开关：默认只开 qr；下面几个函数是手动入口，start_* 里不自动切。
 from vision import detect_config
 
@@ -36,6 +38,7 @@ from api import *  # noqa: F401,F403  原语都在 api.py 里
 #           follow_vision(mm, target_offset=-0.15)  ← 用相机看线走一段（线偏左）
 #           turn_left(deg) / turn_right(deg) / turn_to(deg)
 #           turn_until_line(direction, min_deg, max_deg)  ← 原地转弯并在压到新黑线时停手
+#           seek_corner / advance_to_corner / turn_corner ← 直角弯三步流程（找直角→对转轴→转弯稳线）
 #           push_arc(deg, v, w, sign) / arc_back(deg, sign)
 #           arc_back_until_line(min_deg, max_deg, sign)   ← 回正，中间红外压线就交给循迹
 #           approach_until(颜色, width_frac)
@@ -151,11 +154,15 @@ def start_all() -> None:
     每个区自己负责把车停稳再返回。
     """
     note("整个任务开始")
+    enable_detection("qr")  # 确保二维码检测开启（防之前跑过 start_d 关掉 qr 后死等）
+    if not lift_ready():
+        note("警告：升降台未设零，B/C 区可能无法升降")
+        log("警告：升降台未设零（lift_ready=False）")
     yaw_ready()     # 等陀螺稳定
     reset_yaw(0.0)  # 先把航向归零，方便后面 turn_left/right
     wait(0.5)       # 等陀螺稳定
     # 正式比赛：先在启动区等二维码，拿到颜色顺序和环号再动
-    task = wait_qr(timeout=60)
+    task = wait_qr(timeout=99999)
     if task is None:
         raise Aborted("没扫到二维码")
     log("任务码", task["raw"], task["colors"], task["rings"])
@@ -185,47 +192,47 @@ def start_all() -> None:
 
 def start_a() -> None:
     note("开始A区任务")
-    enable_detection("blocks")  # 开方块检测，别关掉
-    go_mm(30,v=0.15)  # 先往前开点，避免找不到线
-    stop()
-    track()                      # 交给下位机循迹，先沿黑线开
+    enable_detection("blocks")  # 开方块检测
+    try:
+        go_mm(30, v=0.15)  # 先往前开点，避免找不到线
+        stop()
+        track()            # 交给下位机循迹，先沿黑线开
 
-    alive()
-    block = wait_block("yellow", min_width=0.10, seen=3, timeout=25)
-    if block is None:
-        raise Aborted("没看到黄色方块")
-    color=block["color"] if block else "none"
-    note(f"A 区：看到 yellow ，接近")
-    sign = -1.0
-    approach_until(color, width_frac=0.3, v=0.18)
-    note(f"A 区：推 yellow")
-    got= push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
-    note(f"A 区：回正（推了 {got:.0f}°）")
-    back = arc_back_until_line(min_deg=55.0, max_deg=max(90.0, got),
-                               sign=sign, v=-0.10, w=0.4,bits=(3,))
-    note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
-    wait(0.8)                #     # 让循迹模块把车拉回线中央
-    note(f"A 区：推完黄色，寻找红色方块")
+        # 规则：两个障碍物为 红红 / 红黄 / 黄黄 随机组合且顺序随机；
+        # 红块推向右侧（sign=+1.0 左转），黄块推向左侧（sign=-1.0 右转）。
+        for idx in range(1, 3):
+            alive()
+            block = wait_block(
+                "red", "yellow",
+                min_width=0.10, max_offset=0.65, seen=3, timeout=25,
+            )
+            if block is None:
+                raise Aborted(f"A 区：第 {idx} 个方块超时未检测到")
+            color = block["color"]
+            sign = +1.0 if color == "red" else -1.0
+            back_bits = (1, 2) if color == "red" else (2, 3)
 
-    alive()
-    block = wait_block("red", min_width=0.10, seen=3, timeout=25)
-    if block is None:
-        raise Aborted("没看到红色方块")
-    color=block["color"] if block else "none"
-    note(f"A 区：看到 red ，接近")
-    sign = +1.0
-    approach_until(color, width_frac=0.3, v=0.18)
-    note(f"A 区：推 red")
-    got= push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
-    note(f"A 区：回正（推了 {got:.0f}°）")
-    back = arc_back_until_line(min_deg=55.0, max_deg=max(90.0, got),
-                               sign=sign, v=-0.10, w=0.4,bits=(1,))
-    note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
+            note(f"A 区：第 {idx} 块看到 {color}，接近")
+            if not approach_until(color, width_frac=0.30, v=0.18, timeout=10.0):
+                raise Aborted(f"A 区：接近第 {idx} 个方块（{color}）丢失/超时")
 
-    track()                      # 交给下位机循迹，先沿黑线开
-    wait(0.8)                # 让循迹模块把车拉回线中央
-    disable_detection("blocks")
-    stop()
+            note(f"A 区：推第 {idx} 块 {color}")
+            got = push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
+            note(f"A 区：回正（推了 {got:.0f}°）")
+            back = arc_back_until_line(
+                min_deg=55.0, max_deg=max(90.0, got),
+                sign=sign, v=-0.10, w=0.40, bits=back_bits,
+            )
+            note(f"A 区：第 {idx} 块回正 {back:.0f}° 压线，交给循迹")
+            wait(0.8)  # 让循迹模块把车拉回线中央
+
+        track()        # 交给下位机循迹，离开 A 区
+        wait(0.8)      # 让循迹模块把车拉回线中央
+    finally:
+        disable_detection("blocks")
+        track()  # 离开 A 区后继续循迹
+        wait(7)
+        stop()
 
 
 # ==========================================================================
@@ -278,93 +285,42 @@ def start_b(targets=None) -> None:
     """
     if targets is None:
         targets = ["green", "darkblue", "lightblue"]
-    enable_detection("blocks")  # 开物料检测，别关掉
-    note("开始B区任务")
-    target = targets[0]
-    track()
-    b = wait_material(target, within_mm=340, min_width=0.02, seen=5, timeout=30)
-    if b is None:
-        raise Aborted("没看到物料")
-    turn_left(90)
-    go_mm(-300, v=0.15)  # 先退点距离再对准
-    turn_right(90)
-    go_mm(350, v=0.15)
-    turn_left(90)
-    go(0.1, 0.0)
-    wait_material(target, within_mm=400, min_width=0.02, seen=5, timeout=30)
-    res = align_three("material", colors=targets, near_mm=20, target=0, speed=0.05, timeout=100, visible_all=False)
-    go_mm(180, 0.03, 0.0)
-    stop()
-    disable_detection("blocks")
+    enable_detection("blocks")  # 开物料检测
+    try:
+        note("开始B区任务")
+        # B 区三色位置随机且不争抓取顺序分，等任意一种最先进入视野的物料触发，
+        # 避免因 targets[0] 随机排在首/尾位导致停车点沿赛道错位 ±150~300mm。
+        all_colors = tuple(targets)
+        track()
+        b = wait_material(all_colors, within_mm=340, min_width=0.02, seen=5, timeout=30)
+        if b is None:
+            raise Aborted("没看到物料")
+        turn_left(90)
+        go_mm(-300, v=0.15)  # 先退点距离再对准
+        turn_right(90)
+        go_mm(500, v=0.15)
+        turn_left(90)
+        go(0.1, 0.0)
+        wait_material(all_colors, within_mm=400, min_width=0.02, seen=5, timeout=30)
+        stop()
+        res = align_three("material", colors=targets, near_mm=20, target=0, speed=0.05, timeout=100, visible_all=False)
+        go_mm(180, 0.03, 0.0)
+        stop()
+    finally:
+        disable_detection("blocks")
     lift_to(50)
-    lift_wait(10.0)
+    lift_wait(20.0)
     note("B 区：抓完物料，准备去 C 区")
     arc_back_until_line(min_deg=20.0, max_deg=120.0, sign=-1.0, v=-0.03, w=-0.15, bits=(1,))
     wait(0.5)
     stop()
 
     # ---- B 区 → C 区：视觉检测 90° 右转直角弯 ------------------------------
-    # 逼近直角时的下位机循迹速度（mm/s，下位机合法范围 20~400）
-    CORNER_TRACK_SPEED_MM_S = 100.0
-    # 地面标定触发距离（mm）：拐点进入车头前方 220mm 内即锁定
-    CORNER_TRIGGER_DIST_MM = 220.0
-    # 无地面标定时的兜底触发行号（0 顶部 ~ 1 底部，越大越近）
-    CORNER_TRIGGER_MIN_Y = 0.52
-    # 叉子前端（地面标定 0 点）到左右驱动轮轴心的距离（mm），实车可按出弯位置微调
-    CORNER_AXLE_OFFSET_MM = 150.0
-    # 相机延迟（约 110ms）与减速余量补偿（mm）
-    CORNER_LATENCY_COMP_MM = 15.0
-    # 无地面标定时触发后默认直行到拐点上方的距离（mm）
-    CORNER_FALLBACK_FORWARD_MM = 320.0
-
     enable_detection("line")  # 开启视觉黑线与直角检测
     try:
-        note("B 区 → C 区：低速循迹寻找右侧直角")
-        track(speed_mm_s=CORNER_TRACK_SPEED_MM_S)
-        corner_hit = wait_corner(
-            direction="right",
-            within_mm=CORNER_TRIGGER_DIST_MM,
-            min_y=CORNER_TRIGGER_MIN_Y,
-            min_conf=0.35,
-            seen=3,
-            timeout=15.0,
-        )
-        if corner_hit is None:
-            stop()
-            raise Aborted("未检测到 B→C 右转直角弯")
-
-        # 计算把驱动轮轴心送到直角交点正上方所需直行距离
-        corner_dist = corner_hit.get("dist")
-        if corner_dist is not None:
-            forward_mm = max(
-                0.0,
-                float(corner_dist) + CORNER_AXLE_OFFSET_MM - CORNER_LATENCY_COMP_MM,
-            )
-            dist_desc = f"距 {float(corner_dist):.0f}mm"
-        else:
-            forward_mm = CORNER_FALLBACK_FORWARD_MM
-            dist_desc = f"y={float(corner_hit.get('y_frac', 0.0)):.2f}"
-
-        note(f"检测到右侧直角（{dist_desc}），直行 {forward_mm:.0f}mm 对准转轴")
-        if forward_mm >= 1.0:
-            go_mm(forward_mm, v=0.10)
-        else:
-            stop()
-
-        # 先盲转过 65° 避开旧线干扰，之后中间红外压到新直道黑线即停转并交回循迹
-        note("开始 90° 右转过直角，红外抓线")
-        turned = turn_until_line(
-            direction="right",
-            min_deg=65.0,
-            max_deg=105.0,
-            w=0.8,
-            bits=LINE_BITS,
-            handover=True,
-        )
-        note(f"直角右转完成（{turned:.0f}°），循迹稳线")
-        track(speed_mm_s=CORNER_TRACK_SPEED_MM_S)
-        wait(1.0)
-        stop()
+        corner_hit = seek_corner(direction="right")
+        advance_to_corner(corner_hit)
+        turn_corner(direction="right")
     finally:
         disable_detection("line")
 
@@ -416,35 +372,61 @@ def start_b(targets=None) -> None:
 
 def start_c() -> None:
     note("开始C区任务")
-    enable_detection("rings")  # 开环检测，别关掉
-    while len(rings()) < 2:          # 沿黑线开到看见环
-        alive(); track(speed_mm_s=5); wait(0.05)
-    d=rings()[1]["dist"]+125
-    note("C 区：看到环，前进后左转 90°")
-    go_mm(d, v=0.05)               # 前进一点，避免对准时撞到环
-    turn_left(85)                    # 正对三个环
-    go_mm(-200,v=0.05)
-    note("C 区：对准环")
-    # 环近边停在 250mm：地面标定有效（>=150mm），且铲子还没挡住靶标。
-    STOP_NEAR_MM = 250.0
-    # 放置点：环近边 100mm。两段差值就是盲走距离（平地近似一比一）。
-    PUSH_MM = STOP_NEAR_MM-17
-    res = align_three("ring", near_mm=STOP_NEAR_MM, near=0.13, k_skew=0.7, visible_all=True)
-    if not res:                      # close_misaligned / lost / timeout
-        note(f"C 区：没对上：{res.reason}"); return
-    note("C 区：对上了，降到低位")
-    note(f"C 区：盲走 {PUSH_MM:.0f}mm 到放置点")
-    go_mm(PUSH_MM, v=0.05)
-    stop()
-    disable_detection("rings")
-    lift_to(0)# 降到低位
+    enable_detection("rings")  # 开环检测
+    try:
+        track(speed_mm_s=60)   # 低速沿黑线找环（固件合法范围 20~400 mm/s）
+        t_seek = time.monotonic()
+        found_rings: list[dict] = []
+        while True:
+            alive()
+            valid = [r for r in rings() if r.get("dist") is not None]
+            if len(valid) >= 2:
+                found_rings = sorted(valid, key=lambda r: float(r["dist"]))
+                break
+            if time.monotonic() - t_seek > 30.0:
+                stop()
+                raise Aborted("C 区：循迹找环超时")
+            wait(0.05)
+        stop()
+        # 按距离从近到远取第 2 个环（中环），避免二次读 rings() 越界或 dist=None 崩溃
+        d = float(found_rings[1]["dist"]) + 125.0
+        note(f"C 区：看到环，前进 {d:.0f}mm 后左转")
+        go_mm(d, v=0.05)               # 前进一点，避免对准时撞到环
+        turn_left(85)                    # 正对三个环
+        go_mm(-200, v=0.05)
+        note("C 区：对准环")
+        # 环近边停在 250mm：地面标定有效（>=150mm），且铲子还没挡住靶标。
+        STOP_NEAR_MM = 250.0
+        # 放置点：环近边 100mm。两段差值就是盲走距离（平地近似一比一）。
+        PUSH_MM = STOP_NEAR_MM - 17
+        res = None
+        for attempt in range(1, 3):
+            res = align_three("ring", near_mm=STOP_NEAR_MM, near=0.13, k_skew=0.7, visible_all=True)
+            if res:
+                break
+            if attempt < 2:
+                note(f"C 区：第 {attempt} 次没对上（{res.reason}），停稳后重试")
+                stop()
+                if res.reason == "close_misaligned":
+                    go_mm(-100, v=0.06)
+                wait(0.4)
+        if not res:                      # close_misaligned / lost / timeout
+            note(f"C 区：没对上：{res.reason}")
+            raise Aborted(f"C 区：对准圆环失败（{res.reason}）")
+        note("C 区：对上了，降到低位")
+        note(f"C 区：盲走 {PUSH_MM:.0f}mm 到放置点")
+        go_mm(PUSH_MM, v=0.05)
+        stop()
+    finally:
+        disable_detection("rings")
+    lift_to(0)  # 降到低位
     lift_wait(10.0)
     wait(5)
     note("C 区：倒车把物料留在环里")
     go_mm(-200, v=0.05)
     turn_right(90)
-    go_mm(280,v=0.1)
-    arc_back_until_line(min_deg=40,max_deg=120,sign=-1.0,v=0.05,w=-0.15,bits=(1,))
+    go_mm(280, v=0.1)
+    arc_back_until_line(min_deg=10, max_deg=120, sign=-1.0, v=0.10, w=0.15, bits=(3,))
     wait(1)
 
     stop()
@@ -462,10 +444,29 @@ def start_c() -> None:
 
 
 def start_d() -> None:
-    note("D 区：临时动作")
-    enable_detection("lanes")  # 开车道检测，别关掉
-    wait(1)
-    follow_lanes(v=0.10, k=1.2, lookahead=0.35, lost_time=0.8)
-    wait(20)
-    disable_detection("lanes")
-    stop()
+    FINISH_EXTRA_MM = 120.0   # 蓝区远边贴近车头后最后补直行落座的距离（无标定时生效，可微调）
+    MIN_LANE_MM = 400.0       # 至少沿双线走过这么多才触发蓝区归位，防刚进区丢线盲冲
+
+    note("D 区：单线进双线")
+    set_detection("lanes")
+    track(speed_mm_s=100)                              # 1. 先靠下位机沿中间单黑线开到入口
+    try:
+        # 2. 等脚下五路红外全脱线（单黑线结束）且前方连续 3 帧（~60ms）看到 D 区双线/入口边线
+        #    wait_lanes 内部要求近期曾见到合法双边线，防止 C→D 圆弧短暂脱红外时误触发
+        if wait_lanes(seen=3, require_ir_lost=True, timeout=45.0) is None:
+            note("D 区：等待双线入口超时")
+            return
+        # 3. 无缝切入双线视觉循迹；看到蓝色启停区进入近端（或双线结束）即退出交接
+        moved = follow_lanes(
+            v=0.09, k=1.8, lookahead=0.25, lost_time=0.8,
+            stop_on_finish=True, timeout=60.0,
+        )
+        # 4. 视觉瞄准蓝色启停区中心纠偏并精准停入 300×300mm 蓝框内
+        if moved >= MIN_LANE_MM or finish_zone() is not None:
+            enter_finish_zone(v=0.09, extra_mm=FINISH_EXTRA_MM)
+    finally:
+        disable_detection("lanes")
+        stop()
+
+        turn_right(104)
+        stop()

@@ -1,0 +1,437 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1180" width="1600" height="1180">
+  <defs>
+    <style>
+      .font { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", Arial, sans-serif; }
+      .title { font-size: 26px; font-weight: 700; fill: #ffffff; }
+      .subtitle { font-size: 13.5px; font-weight: 400; fill: #cbd5e1; }
+      .sec-title { font-size: 15.5px; font-weight: 700; }
+      .card-title { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+      .card-text { font-size: 11.8px; font-weight: 400; fill: #334155; }
+      .card-code { font-size: 11.2px; font-weight: 600; fill: #1e293b; font-family: Consolas, "Courier New", monospace; }
+      .badge { font-size: 11px; font-weight: 700; fill: #ffffff; }
+      .arrow-lbl { font-size: 11.5px; font-weight: 600; fill: #475569; }
+      .flow-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .flow-text { font-size: 11.4px; fill: #334155; }
+      .formula { font-size: 11.2px; font-weight: 600; fill: #1d4ed8; font-family: Consolas, "Courier New", monospace; }
+    </style>
+
+    <linearGradient id="headerGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#1e3a5f"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+
+    <filter id="shadow" x="-3%" y="-3%" width="106%" height="108%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+
+    <marker id="arrDark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrRed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/>
+    </marker>
+  </defs>
+
+  <!-- 背景 -->
+  <rect x="0" y="0" width="1600" height="1180" fill="#f8fafc"/>
+
+  <!-- 顶部标题栏 -->
+  <rect x="0" y="0" width="1600" height="84" fill="url(#headerGrad)"/>
+  <text x="32" y="39" class="font title">智能搬运小车上位机软件架构与核心算法流程图（Host · STM32F103C8T6）</text>
+  <text x="32" y="65" class="font subtitle">核心设计思想：人机分工双层解耦 —— 人工手写 mission.py::start_* 比赛剧本，底层视觉感知与闭环原语由 AI 在 api.py 及下层封装提供</text>
+
+  <!-- 右上角图例 -->
+  <rect x="1220" y="20" width="14" height="14" rx="3" fill="#f59e0b"/>
+  <text x="1240" y="32" class="font subtitle" fill="#f8fafc">人工编写层 (mission.py)</text>
+  <rect x="1415" y="20" width="14" height="14" rx="3" fill="#3b82f6"/>
+  <text x="1435" y="32" class="font subtitle" fill="#f8fafc">AI 封装层 (api.py)</text>
+  <rect x="1220" y="46" width="14" height="14" rx="3" fill="#10b981"/>
+  <text x="1240" y="58" class="font subtitle" fill="#f8fafc">实时调度与视觉线程</text>
+  <rect x="1415" y="46" width="14" height="14" rx="3" fill="#64748b"/>
+  <text x="1435" y="58" class="font subtitle" fill="#f8fafc">通信与下位机硬件</text>
+
+  <!-- ===================================================================== -->
+  <!-- 左列：五层软件架构总览 (x=28..978, width=950)                         -->
+  <!-- ===================================================================== -->
+
+  <!-- 第一层：比赛策略编排层 (人工手写 mission.py) -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="102" width="950" height="142" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="2"/>
+    <rect x="28" y="102" width="950" height="32" rx="10" fill="#f59e0b"/>
+    <rect x="28" y="122" width="950" height="12" fill="#f59e0b"/>
+    <text x="44" y="123" class="font sec-title" fill="#ffffff">第一层：比赛策略编排层（mission.py）</text>
+    <rect x="815" y="108" width="148" height="20" rx="10" fill="#92400e"/>
+    <text x="889" y="122" text-anchor="middle" class="font badge">人工手写 start_* 剧本</text>
+  </g>
+
+  <!-- 第一层 5 张任务卡片 -->
+  <g>
+    <rect x="44" y="146" width="172" height="84" rx="7" fill="#ffffff" stroke="#fcd34d" stroke-width="1.3"/>
+    <text x="130" y="167" text-anchor="middle" class="font card-code">start_all()</text>
+    <text x="130" y="187" text-anchor="middle" class="font card-text">陀螺归零 + 启动区扫码</text>
+    <text x="130" y="204" text-anchor="middle" class="font card-text">按赛程串联 A → B → C → D</text>
+    <text x="130" y="221" text-anchor="middle" class="font card-text">区间交由 track() 巡航</text>
+
+    <rect x="228" y="146" width="172" height="84" rx="7" fill="#ffffff" stroke="#fcd34d" stroke-width="1.3"/>
+    <text x="314" y="167" text-anchor="middle" class="font card-code">start_a()</text>
+    <text x="314" y="187" text-anchor="middle" class="font card-text">A 区黄/红方块清障</text>
+    <text x="314" y="204" text-anchor="middle" class="font card-text">视觉瞄准 → 圆弧推离</text>
+    <text x="314" y="221" text-anchor="middle" class="font card-text">反向圆弧红外抓线回正</text>
+
+    <rect x="412" y="146" width="184" height="84" rx="7" fill="#ffffff" stroke="#fcd34d" stroke-width="1.3"/>
+    <text x="504" y="167" text-anchor="middle" class="font card-code">start_b(targets)</text>
+    <text x="504" y="187" text-anchor="middle" class="font card-text">B 区三物料同时抓取</text>
+    <text x="504" y="204" text-anchor="middle" class="font card-text">三点对准 → 慢速进叉抬升</text>
+    <text x="504" y="221" text-anchor="middle" class="font card-text">+ B→C 90° 视觉直角弯</text>
+
+    <rect x="608" y="146" width="172" height="84" rx="7" fill="#ffffff" stroke="#fcd34d" stroke-width="1.3"/>
+    <text x="694" y="167" text-anchor="middle" class="font card-code">start_c()</text>
+    <text x="694" y="187" text-anchor="middle" class="font card-text">C 区三圆环精准放置</text>
+    <text x="694" y="204" text-anchor="middle" class="font card-text">250mm 三环对准 + 盲走</text>
+    <text x="694" y="221" text-anchor="middle" class="font card-text">降落脱叉 → 倒车回线</text>
+
+    <rect x="792" y="146" width="172" height="84" rx="7" fill="#ffffff" stroke="#fcd34d" stroke-width="1.3"/>
+    <text x="878" y="167" text-anchor="middle" class="font card-code">start_d()</text>
+    <text x="878" y="187" text-anchor="middle" class="font card-text">D 区双边平行陡弯</text>
+    <text x="878" y="204" text-anchor="middle" class="font card-text">开启 lanes 检测开关</text>
+    <text x="878" y="221" text-anchor="middle" class="font card-text">follow_lanes 前瞻过弯</text>
+  </g>
+
+  <!-- 层间连线 1 → 2 -->
+  <line x1="503" y1="244" x2="503" y2="274" stroke="#d97706" stroke-width="2.2" marker-end="url(#arrAmber)"/>
+  <text x="515" y="264" class="font arrow-lbl">顺序阻塞调用 (from api import *)，不碰串口/线程；按区切换 enable_detection()</text>
+
+  <!-- 第二层：动作与感知原语层 (AI 封装 api.py) -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="278" width="950" height="176" rx="10" fill="#eff6ff" stroke="#3b82f6" stroke-width="2"/>
+    <rect x="28" y="278" width="950" height="32" rx="10" fill="#2563eb"/>
+    <rect x="28" y="298" width="950" height="12" fill="#2563eb"/>
+    <text x="44" y="299" class="font sec-title" fill="#ffffff">第二层：动作与感知原语层（api.py + api_errors.py）</text>
+    <rect x="815" y="284" width="148" height="20" rx="10" fill="#1e3a8a"/>
+    <text x="889" y="298" text-anchor="middle" class="font badge">AI 封装提供 · 可热加载</text>
+  </g>
+
+  <!-- 第二层 4 张能力卡片 -->
+  <g>
+    <rect x="44" y="322" width="222" height="118" rx="7" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+    <text x="56" y="342" class="font card-title">① 基础闭环运动原语</text>
+    <text x="56" y="361" class="font card-code">go / go_mm / track / lift_to</text>
+    <text x="56" y="379" class="font card-text">· 编码器定距 + 直行航向保持纠偏</text>
+    <text x="56" y="396" class="font card-text">· turn_left/right：IMU陀螺优先，</text>
+    <text x="56" y="412" class="font card-text">  无IMU时自动无缝退回编码器</text>
+    <text x="56" y="429" class="font card-text">· push_arc / arc_back_until_line</text>
+
+    <rect x="278" y="322" width="234" height="118" rx="7" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+    <text x="290" y="342" class="font card-title">② 三点视觉伺服与防撞保护</text>
+    <text x="290" y="361" class="font card-code">align_three / _servo / AlignResult</text>
+    <text x="290" y="379" class="font card-text">· skew + tilt 融合解耦航向与横偏</text>
+    <text x="290" y="396" class="font card-text">· 非完整对接律 + 边缘视野护栏</text>
+    <text x="290" y="412" class="font card-text">· 脉冲防模糊寻环 + 纯航向点动微调</text>
+    <text x="290" y="429" class="font card-text">· 近距未对正禁前冲：三点掉头重对</text>
+
+    <rect x="524" y="322" width="222" height="118" rx="7" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+    <text x="536" y="342" class="font card-title">③ 复合导航原语</text>
+    <text x="536" y="361" class="font card-code">seek/advance/turn_corner</text>
+    <text x="536" y="379" class="font card-text">· 直角弯：3帧防抖→对转轴→红外抓线</text>
+    <text x="536" y="396" class="font card-code">follow_lanes / follow_vision</text>
+    <text x="536" y="412" class="font card-text">· D区双边居中 + 宽度记忆单边容错</text>
+    <text x="536" y="429" class="font card-text">· 切向斜率前馈 + 弯道自动减速</text>
+
+    <rect x="758" y="322" width="206" height="118" rx="7" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+    <text x="770" y="342" class="font card-title">④ 感知查询与安全中断</text>
+    <text x="770" y="361" class="font card-code">wait_qr / wait_material / ir</text>
+    <text x="770" y="379" class="font card-text">· 连续帧 seen 防抖 + 递增 seq 去重</text>
+    <text x="770" y="396" class="font card-text">· 所有循环 20ms 轮询 alive()</text>
+    <text x="770" y="412" class="font card-text">· Stopped/Aborted 独立于</text>
+    <text x="770" y="429" class="font card-text">  api_errors.py（永不热加载）</text>
+  </g>
+
+  <!-- 层间连线 2 → 3 -->
+  <line x1="503" y1="454" x2="503" y2="484" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrBlue)"/>
+  <text x="515" y="474" class="font arrow-lbl">通过 bind(_mission_link) 写入期望速度/模式，读取 _vision 快照与编码器/红外/IMU 遥测</text>
+
+  <!-- 第三层：运行时调度层 (teleop.py) -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="488" width="950" height="156" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+    <rect x="28" y="488" width="950" height="32" rx="10" fill="#059669"/>
+    <rect x="28" y="508" width="950" height="12" fill="#059669"/>
+    <text x="44" y="509" class="font sec-title" fill="#ffffff">第三层：运行时多线程调度与热加载层（teleop.py）</text>
+    <rect x="815" y="494" width="148" height="20" rx="10" fill="#064e3b"/>
+    <text x="889" y="508" text-anchor="middle" class="font badge">三线程解耦 · 零重启调试</text>
+  </g>
+
+  <g>
+    <rect x="44" y="532" width="286" height="98" rx="7" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.3"/>
+    <text x="56" y="552" class="font card-title">Web 控制台与隔离热加载</text>
+    <text x="56" y="571" class="font card-text">· HTTP 遥控页 / 视觉调试页 /demo</text>
+    <text x="56" y="588" class="font card-text">· _reload_api / _load_mission 在全新</text>
+    <text x="56" y="604" class="font card-text">  命名空间编译替换，改剧本免重启服务</text>
+    <text x="56" y="621" class="font card-text">· 现场 HSV 色域标定与参数覆盖</text>
+
+    <rect x="344" y="532" width="296" height="98" rx="7" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.3"/>
+    <text x="356" y="552" class="font card-title">MissionLink 剧本线程桥</text>
+    <text x="356" y="571" class="font card-text">· 独立 daemon 线程跑 start_xxx()</text>
+    <text x="356" y="588" class="font card-text">· 缓存期望 (mode / v / w / lf_speed)</text>
+    <text x="356" y="604" class="font card-text">· 急停/摇杆动作清除 _alive 立即停车</text>
+    <text x="356" y="621" class="font card-text">· snapshot() 将检测结果打包为纯 dict</text>
+
+    <rect x="654" y="532" width="310" height="98" rx="7" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.3"/>
+    <text x="666" y="552" class="font card-title">50Hz 确定性控制主循环</text>
+    <text x="666" y="571" class="font card-text">· 严格优先级：急停 &gt; 标定 &gt; 剧本 pump</text>
+    <text x="666" y="588" class="font card-text">  &gt; 红外循迹 &gt; 摇杆手动</text>
+    <text x="666" y="604" class="font card-text">· 20Hz 心跳 keepalive，防 STM32 看门狗</text>
+    <text x="666" y="621" class="font card-text">· 剧本 wait() 期间照常下发，底盘不刹车</text>
+  </g>
+
+  <!-- 层间连线 3 → 4 & 3 → 5 -->
+  <line x1="290" y1="644" x2="290" y2="682" stroke="#0d9488" stroke-width="2.2" marker-start="url(#arrTeal)" marker-end="url(#arrTeal)"/>
+  <text x="302" y="668" class="font arrow-lbl">异步视觉线程 _vision_worker 写入 _vision 快照</text>
+
+  <!-- 第四层：多模态视觉感知与测距层 (vision/) -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="686" width="950" height="222" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="2"/>
+    <rect x="28" y="686" width="950" height="32" rx="10" fill="#7c3aed"/>
+    <rect x="28" y="706" width="950" height="12" fill="#7c3aed"/>
+    <text x="44" y="707" class="font sec-title" fill="#ffffff">第四层：多模态视觉感知与双级测距流水线（vision/）</text>
+    <rect x="780" y="692" width="183" height="20" rx="10" fill="#4c1d95"/>
+    <text x="871" y="706" text-anchor="middle" class="font badge">按需开关 detect_config 省算力</text>
+  </g>
+
+  <!-- 第四层内部流程 -->
+  <g>
+    <rect x="44" y="730" width="176" height="164" rx="7" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+    <text x="132" y="751" text-anchor="middle" class="font card-title">采集与去畸变</text>
+    <text x="54" y="772" class="font card-code">camera.py / uvc.py</text>
+    <text x="54" y="790" class="font card-text">· 1280×720 实时取帧</text>
+    <text x="54" y="809" class="font card-code">distortion.py</text>
+    <text x="54" y="827" class="font card-text">· 按真实分辨率建 newK</text>
+    <text x="54" y="844" class="font card-text">· 同步等效内参给测距</text>
+    <text x="54" y="864" class="font card-code">detect_config.py</text>
+    <text x="54" y="882" class="font card-text">· 6项开关按区启停</text>
+
+    <line x1="220" y1="812" x2="242" y2="812" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+    <!-- 5 个检测模块（两行布局） -->
+    <rect x="246" y="730" width="154" height="76" rx="6" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+    <text x="256" y="749" class="font card-code">qr.py 二维码</text>
+    <text x="256" y="766" class="font card-text">原图→透视矫正→</text>
+    <text x="256" y="782" class="font card-text">多级二值化(80ms预算)</text>
+    <text x="256" y="798" class="font card-text">解析 colors &amp; rings</text>
+
+    <rect x="410" y="730" width="166" height="76" rx="6" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+    <text x="420" y="749" class="font card-code">blocks.py 物块</text>
+    <text x="420" y="766" class="font card-text">双段红HSV + 蓝区合并</text>
+    <text x="420" y="782" class="font card-text">轮廓内 H 中位数抗光分</text>
+    <text x="420" y="798" class="font card-text">深蓝/浅蓝 + 贴边过滤</text>
+
+    <rect x="586" y="730" width="176" height="76" rx="6" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+    <text x="596" y="749" class="font card-code">rings.py 圆环靶标</text>
+    <text x="596" y="766" class="font card-text">白纸低色度数字锚点</text>
+    <text x="596" y="782" class="font card-text">40射线连续环带径向验证</text>
+    <text x="596" y="798" class="font card-text">24×24 旋转模板认号</text>
+
+    <rect x="246" y="818" width="252" height="76" rx="6" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+    <text x="256" y="837" class="font card-code">line.py 黑线 + 90°直角</text>
+    <text x="256" y="854" class="font card-text">· 下半ROI自适应阈值质心与曲率</text>
+    <text x="256" y="870" class="font card-text">· L型直角四重校验：主干/横臂/65~115°</text>
+    <text x="256" y="886" class="font card-text">  交点压线 + 上方断头白底(排圆弧/T口)</text>
+
+    <rect x="508" y="818" width="254" height="76" rx="6" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+    <text x="518" y="837" class="font card-code">line.py 双边车道 + tags.py</text>
+    <text x="518" y="854" class="font card-text">· 跳过车头黑块 + 自适应Canny暗带追踪</text>
+    <text x="518" y="870" class="font card-text">· 鲁棒拟合内沿 + 上半画面急弯前瞻</text>
+    <text x="518" y="886" class="font card-text">· AprilTag (tag36h11) 亚像素角点定位</text>
+
+    <line x1="762" y1="812" x2="784" y2="812" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+    <!-- 双级测距 -->
+    <rect x="788" y="730" width="176" height="164" rx="7" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+    <text x="876" y="751" text-anchor="middle" class="font card-title">双级高精度测距</text>
+    <text x="798" y="772" class="font card-code">FloorMapper (优先)</text>
+    <text x="798" y="790" class="font formula">D=(a·v+b)/(c·v+1)</text>
+    <text x="798" y="808" class="font card-text">3点实测拟合，吸收</text>
+    <text x="798" y="824" class="font card-text">相机35°俯角与高度</text>
+    <text x="798" y="846" class="font card-code">Calib 小孔 (回退)</text>
+    <text x="798" y="864" class="font formula">Z = fx · W / w_px</text>
+    <text x="798" y="882" class="font card-text">越界自动退回比例</text>
+  </g>
+
+  <!-- 层间连线 3/4 → 5 -->
+  <line x1="760" y1="644" x2="760" y2="670" stroke="#475569" stroke-width="1.8"/>
+  <line x1="760" y1="670" x2="996" y2="670" stroke="#475569" stroke-width="1.8"/>
+  <line x1="996" y1="670" x2="996" y2="1028" stroke="#475569" stroke-width="1.8"/>
+  <line x1="996" y1="1028" x2="980" y2="1028" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+  <!-- 第五层：通信协议与下位机硬件层 -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="936" width="950" height="214" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="2"/>
+    <rect x="28" y="936" width="950" height="32" rx="10" fill="#475569"/>
+    <rect x="28" y="956" width="950" height="12" fill="#475569"/>
+    <text x="44" y="957" class="font sec-title" fill="#ffffff">第五层：通信协议、传感器与 STM32F103C8T6 下位机硬件层</text>
+    <rect x="780" y="942" width="183" height="20" rx="10" fill="#1e293b"/>
+    <text x="871" y="956" text-anchor="middle" class="font badge">CRC-16 协议 · 双模式协同</text>
+  </g>
+
+  <g>
+    <rect x="44" y="982" width="300" height="152" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+    <text x="56" y="1003" class="font card-title">协议与多链路通信层</text>
+    <text x="56" y="1023" class="font card-code">mcu.py + protocol.py</text>
+    <text x="56" y="1041" class="font card-text">· 帧：AA 55 | SEQ | CMD | LEN | DATA | CRC16</text>
+    <text x="56" y="1058" class="font card-text">· 下发：VEL / MODE / ESTOP / PING / LIFT</text>
+    <text x="56" y="1075" class="font card-text">· 回传：FB_STATE / FB_LIFT / FB_IMU</text>
+    <text x="56" y="1094" class="font card-code">link.py / ble_link.py / ch340.py</text>
+    <text x="56" y="1112" class="font card-text">· 统一 Link 支持 BLE / 串口 / TCP桥 / 仿真</text>
+
+    <rect x="358" y="982" width="232" height="152" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+    <text x="370" y="1003" class="font card-title">手机 IMU 航向解算</text>
+    <text x="370" y="1023" class="font card-code">imu.py · YawTracker</text>
+    <text x="370" y="1042" class="font card-text">· 加速度计低通估计重力轴 ĝ</text>
+    <text x="370" y="1060" class="font card-text">· 陀螺投影 ωz = ω · ĝ 积分偏航</text>
+    <text x="370" y="1078" class="font card-text">  (手机倾斜安装依然准确)</text>
+    <text x="370" y="1096" class="font card-text">· 上电静置 400 样本自动消零偏</text>
+    <text x="370" y="1114" class="font card-text">· 首次转向自动校验并翻转符号</text>
+
+    <line x1="590" y1="1058" x2="612" y2="1058" stroke="#475569" stroke-width="1.8" marker-start="url(#arrDark)" marker-end="url(#arrDark)"/>
+
+    <rect x="616" y="982" width="348" height="152" rx="7" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+    <text x="628" y="1003" class="font card-title">STM32F103C8T6 嵌入式下位机</text>
+    <text x="628" y="1023" class="font card-text">· 模式一 LINE_FOLLOW：五路红外自主 PID 循迹，</text>
+    <text x="628" y="1040" class="font card-text">  高频采样直道/宽线/丢线，上位机仅设巡航速度</text>
+    <text x="628" y="1058" class="font card-text">· 模式二 MANUAL：执行上位机 CMD_VEL (mm/s, rad/s)</text>
+    <text x="628" y="1076" class="font card-text">· 双轮编码器闭环 (7357.9 ticks/m, 轮距 0.237m)</text>
+    <text x="628" y="1094" class="font card-text">· 丝杆升降闭环 (88.04 counts/mm, 行程 0~90mm)</text>
+    <text x="628" y="1112" class="font card-text">· 300ms 通信看门狗 + ESTOP 硬件级刹车保护</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- 右列上半：完整比赛执行流程 (x=1012..1572, width=560)                  -->
+  <!-- ===================================================================== -->
+  <g filter="url(#shadow)">
+    <rect x="1012" y="102" width="560" height="542" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="2"/>
+    <rect x="1012" y="102" width="560" height="32" rx="10" fill="#0f766e"/>
+    <rect x="1012" y="122" width="560" height="12" fill="#0f766e"/>
+    <text x="1028" y="123" class="font sec-title" fill="#ffffff">比赛全流程决策链（mission.py::start_all）</text>
+  </g>
+
+  <!-- 流程节点 0: 启动区 -->
+  <g>
+    <rect x="1032" y="146" width="520" height="56" rx="7" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.4"/>
+    <text x="1046" y="166" class="font flow-title">0. 启动区初始化与任务码解析</text>
+    <text x="1046" y="185" class="font flow-text">yaw_ready() + reset_yaw(0) → wait_qr(60s) 扫任务码(如123+123)得抓取色序与环号</text>
+  </g>
+  <line x1="1292" y1="202" x2="1292" y2="218" stroke="#0d9488" stroke-width="2" marker-end="url(#arrTeal)"/>
+
+  <!-- 流程节点 1: A 区 -->
+  <g>
+    <rect x="1032" y="220" width="520" height="70" rx="7" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.4"/>
+    <text x="1046" y="240" class="font flow-title">1. A 区清障推块 · start_a()  [开启 blocks]</text>
+    <text x="1046" y="259" class="font flow-text">track() 循迹 → wait_block(seen=3) → approach_until(宽度30%) 贴近方块</text>
+    <text x="1046" y="277" class="font flow-text">push_arc(90°) 弧线切推(黄左推/红右推) → arc_back_until_line 红外压线交回循迹</text>
+  </g>
+  <line x1="1292" y1="290" x2="1292" y2="306" stroke="#0d9488" stroke-width="2" marker-end="url(#arrTeal)"/>
+
+  <!-- 流程节点 2: B 区 -->
+  <g>
+    <rect x="1032" y="308" width="520" height="84" rx="7" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.4"/>
+    <text x="1046" y="328" class="font flow-title">2. B 区三物料抓取 + 90°直角弯 · start_b()  [blocks → line]</text>
+    <text x="1046" y="347" class="font flow-text">wait_material(≤340mm) → 左转90°调整机位使三托盘横向排开(150mm对三缺口)</text>
+    <text x="1046" y="365" class="font flow-text">align_three("material") 三点对准 → go_mm(180)慢速进叉 → lift_to(50)抬升回线</text>
+    <text x="1046" y="383" class="font flow-text">B→C直角弯：seek_corner → advance_to_corner(对转轴) → turn_corner(盲转+红外抓线)</text>
+  </g>
+  <line x1="1292" y1="392" x2="1292" y2="408" stroke="#0d9488" stroke-width="2" marker-end="url(#arrTeal)"/>
+
+  <!-- 流程节点 3: C 区 -->
+  <g>
+    <rect x="1032" y="410" width="520" height="84" rx="7" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.4"/>
+    <text x="1046" y="430" class="font flow-title">3. C 区三圆环精准放置 · start_c()  [开启 rings]</text>
+    <text x="1046" y="449" class="font flow-text">低速循迹至 len(rings())≥2 → 测距前移并左转正对三环 → 倒车200mm拉开视野</text>
+    <text x="1046" y="467" class="font flow-text">align_three("ring", near_mm=250, visible_all=True) 在地面标定有效区三环对正</text>
+    <text x="1046" y="485" class="font flow-text">编码器盲走 PUSH_MM(233mm) 至放置点 → lift_to(0)降落 → 倒车脱叉右转回线</text>
+  </g>
+  <line x1="1292" y1="494" x2="1292" y2="510" stroke="#0d9488" stroke-width="2" marker-end="url(#arrTeal)"/>
+
+  <!-- 流程节点 4: D 区 -->
+  <g>
+    <rect x="1032" y="512" width="520" height="70" rx="7" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.4"/>
+    <text x="1046" y="532" class="font flow-title">4. D 区双边平行陡弯 · start_d()  [开启 lanes]</text>
+    <text x="1046" y="551" class="font flow-text">follow_lanes(v=0.10, lookahead=0.35)：双边居中 + EMA 记忆车道宽度</text>
+    <text x="1046" y="569" class="font flow-text">陡弯单侧出画自动重构虚拟中心 + 中距斜率前馈减速过弯 → 丢线停车完赛</text>
+  </g>
+
+  <!-- 底部说明条 -->
+  <rect x="1032" y="594" width="520" height="36" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="1292" y="617" text-anchor="middle" class="font card-text">全程任意时刻摇杆/急停介入 → 立即抛 Stopped 退出剧本并锁死底盘，零失控风险</text>
+
+  <!-- ===================================================================== -->
+  <!-- 右列下半：核心算法流程图 align_three + _servo (x=1012..1572, y=686..1150) -->
+  <!-- ===================================================================== -->
+  <g filter="url(#shadow)">
+    <rect x="1012" y="686" width="560" height="464" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
+    <rect x="1012" y="686" width="560" height="32" rx="10" fill="#1d4ed8"/>
+    <rect x="1012" y="706" width="560" height="12" fill="#1d4ed8"/>
+    <text x="1028" y="707" class="font sec-title" fill="#ffffff">核心算法闭环：align_three 三点非完整视觉伺服与防撞保护</text>
+  </g>
+
+  <!-- Step A: 状态估计 -->
+  <rect x="1032" y="730" width="520" height="78" rx="7" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.3"/>
+  <text x="1044" y="749" class="font flow-title">① 俯角无关三点几何解耦（消除斜装相机俯角 pitch）</text>
+  <text x="1044" y="768" class="font formula">skew=u2-(u1+u3)/2, tilt=-(y3-y1)/(x3-x1) =&gt; yaw=hypot(yaw_s,tilt)</text>
+  <text x="1044" y="786" class="font formula">lat=-(u2/f_n+yaw), err=k_a*(u2/f_n)+clip(k_p*yaw), k_p&lt;0.7*k_a</text>
+  <text x="1044" y="802" class="font flow-text">附：缺环脉冲寻环(轻转0.28s+停稳0.20s防糊)；边环近±0.68触发护栏</text>
+
+  <line x1="1292" y1="808" x2="1292" y2="828" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+
+  <!-- Step B: 距离判据分支 -->
+  <rect x="1142" y="830" width="300" height="34" rx="17" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="1292" y="852" text-anchor="middle" class="font flow-title">距离判据 done() 是否到达目标近距？</text>
+
+  <!-- 左支：未够近 -->
+  <line x1="1142" y1="847" x2="1095" y2="847" stroke="#2563eb" stroke-width="1.6"/>
+  <line x1="1095" y1="847" x2="1095" y2="880" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arrBlue)"/>
+  <text x="1044" y="841" class="font arrow-lbl">未够近</text>
+
+  <rect x="1032" y="884" width="214" height="108" rx="7" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="1044" y="904" class="font flow-title">接近段：非完整平滑对接</text>
+  <text x="1044" y="923" class="font flow-text">· |aim_err| &gt; aim_first：</text>
+  <text x="1044" y="939" class="font flow-text">  原地跨死区转正车头</text>
+  <text x="1044" y="958" class="font flow-text">· 误差可控：按误差降速前进</text>
+  <text x="1044" y="974" class="font flow-text">  横向+航向按 (Z/Z0)^α 同步收敛</text>
+
+  <!-- 右支：已够近 -->
+  <line x1="1442" y1="847" x2="1478" y2="847" stroke="#dc2626" stroke-width="1.6"/>
+  <line x1="1478" y1="847" x2="1478" y2="880" stroke="#dc2626" stroke-width="1.6" marker-end="url(#arrRed)"/>
+  <text x="1450" y="840" class="font arrow-lbl" fill="#dc2626">已够近(禁前冲)</text>
+
+  <rect x="1264" y="884" width="288" height="108" rx="7" fill="#fef2f2" stroke="#f87171" stroke-width="1.4"/>
+  <text x="1276" y="904" class="font flow-title" fill="#991b1b">近距安全阀：检验全容差 aligned</text>
+  <text x="1276" y="923" class="font flow-text">· |u2|, |skew|, |yaw_est|, |tilt| 全达标：</text>
+  <text x="1276" y="939" class="font flow-text">  停车连稳 settle=3 帧 → 返回 ok</text>
+  <text x="1276" y="958" class="font flow-text">· 纯航向微偏 (|lat_est|≤0.075)：</text>
+  <text x="1276" y="974" class="font flow-text">  小脉冲微调(0.07~0.16s) + 停0.24s抓清晰帧</text>
+
+  <!-- 右支向下：横向偏差三点掉头 -->
+  <line x1="1408" y1="992" x2="1408" y2="1014" stroke="#dc2626" stroke-width="1.8" marker-end="url(#arrRed)"/>
+  <text x="1418" y="1008" class="font arrow-lbl" fill="#dc2626">存在真实横向偏差</text>
+
+  <rect x="1032" y="1018" width="520" height="114" rx="7" fill="#fff7ed" stroke="#fb923c" stroke-width="1.4"/>
+  <text x="1044" y="1038" class="font flow-title" fill="#9a3412">三点掉头重对保护（最多 backoff_max = 3 次，绝不撞倒立柱物料）</text>
+  <text x="1044" y="1058" class="font flow-text">1. 计算反打基准 lat_basis 与当前歪角解绕量 unwind，原地反打偏转</text>
+  <text x="1044" y="1076" class="font flow-text">2. 编码器直退 go_mm(-170mm) 产生侧向平移 → 停稳 0.20s 采帧评估</text>
+  <text x="1044" y="1094" class="font flow-text">3. 若仍未拉平则反向转回航向，循环回到 ① 重新接近；满 3 次仍不达标则</text>
+  <text x="1044" y="1112" class="font flow-text">   安全停车并返回 AlignResult(False, "close_misaligned") 交由剧本处理</text>
+
+  <!-- 循环回到 ① 的虚线 -->
+  <path d="M 1032 938 L 1020 938 L 1020 768 L 1028 768" fill="none" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="5,3" marker-end="url(#arrBlue)"/>
+  <path d="M 1032 1075 L 1020 1075 L 1020 938" fill="none" stroke="#fb923c" stroke-width="1.5" stroke-dasharray="5,3"/>
+</svg>

@@ -329,20 +329,97 @@ def test_api_turn_until_line() -> None:
     assert ctl.events[-1] == ("track", None), f"抓线后应交回循迹，实际末尾事件 {ctl.events[-1]}"
 
 
+def test_api_corner_flow_helpers() -> None:
+    """测试 api.seek_corner / advance_to_corner / turn_corner 三个流程封装。"""
+    assert api.CORNER_AXLE_OFFSET_MM == 150.0
+    ctl = _FakeController()
+    api.bind(ctl)
+
+    calls: list[tuple] = []
+    saved = {}
+
+    def fake_track(speed_mm_s=None):
+        calls.append(("track", speed_mm_s))
+
+    def fake_stop():
+        calls.append(("stop",))
+
+    def fake_wait_corner(**kwargs):
+        calls.append(("wait_corner", kwargs.get("direction"), kwargs.get("within_mm"), kwargs.get("min_y")))
+        return {"direction": "right", "y_frac": 0.57, "conf": 0.96, "dist": 180.0}
+
+    def fake_go_mm(mm, v=0.15, w=0.0, **kwargs):
+        calls.append(("go_mm", round(float(mm), 1), round(float(v), 2)))
+        return float(mm)
+
+    def fake_turn_until_line(**kwargs):
+        calls.append(("turn_until_line", kwargs.get("direction"), kwargs.get("min_deg"), kwargs.get("max_deg")))
+        return 88.0
+
+    def fake_wait(sec):
+        calls.append(("wait", float(sec)))
+
+    patches = {
+        "track": fake_track,
+        "stop": fake_stop,
+        "wait_corner": fake_wait_corner,
+        "go_mm": fake_go_mm,
+        "turn_until_line": fake_turn_until_line,
+        "wait": fake_wait,
+    }
+    for name, fn in patches.items():
+        saved[name] = getattr(api, name)
+        setattr(api, name, fn)
+    try:
+        hit = api.seek_corner(direction="right")
+        moved = api.advance_to_corner(hit)
+        turned = api.turn_corner(direction="right")
+        # 无地面标定 dist=None 时应走 fallback_mm（默认 320.0）
+        fallback_moved = api.advance_to_corner({"direction": "right", "y_frac": 0.56, "dist": None})
+        # 超时未检测到直角时应停车并抛 Aborted
+        setattr(api, "wait_corner", lambda **kwargs: None)
+        aborted = False
+        try:
+            api.seek_corner(direction="right")
+        except api.Aborted:
+            aborted = True
+        assert aborted, "seek_corner 超时未检测到直角时应抛出 Aborted"
+    finally:
+        for name, fn in saved.items():
+            setattr(api, name, fn)
+
+    assert moved == 315.0, f"180 + 150 - 15 应为 315.0，实际 {moved}"
+    assert turned == 88.0
+    assert fallback_moved == 320.0
+    assert calls[:7] == [
+        ("track", 100.0),
+        ("wait_corner", "right", 220.0, 0.52),
+        ("go_mm", 315.0, 0.1),
+        ("turn_until_line", "right", 65.0, 105.0),
+        ("track", 100.0),
+        ("wait", 1.0),
+        ("stop",),
+    ]
+    assert calls[7] == ("go_mm", 320.0, 0.1)
+    assert calls[-1] == ("stop",)
+
+
 def test_mission_start_b_corner_flow() -> None:
-    """验证 mission.start_b 的检测开关无拼写错，且直角阶段按 150mm 轴心偏置直行并右转。"""
-    # 检查 mission.py 源码中已不存在拼写错误的 "meterial"
+    """验证 mission.start_b 仅通过 api 直角流程函数完成 B→C 直角转弯，且检测开关干净关闭。"""
+    # 检查 mission.py 源码中已不存在拼写错误的 "meterial"，且直接调用封装后的流程函数
     src = (HOST / "mission.py").read_text(encoding="utf-8")
     assert "meterial" not in src, "mission.py 中不应再有拼写错误的 'meterial'"
-    assert "CORNER_AXLE_OFFSET_MM = 150.0" in src
+    assert "seek_corner(" in src
+    assert "advance_to_corner(" in src
+    assert "turn_corner(" in src
 
-    # 桩测试：直接验证 detect_config 与直角段调用链
+    # 桩测试：验证 detect_config 与 start_b 完整直角段调用链
     detect_config.enable_only("qr")
     assert detect_config.enabled("blocks") is False
     assert detect_config.enabled("line") is False
 
-    # 用 monkeypatch 跳过 B 区前面抓物料步骤，专注校验 start_b 完整流程不会因开关名/参数报错
-    saved = {}
+    saved_mission = {}
+    saved_api = {}
     calls: list[tuple] = []
 
     def fake_wait_material(*args, **kwargs):
@@ -387,26 +464,35 @@ def test_mission_start_b_corner_flow() -> None:
 
     ctl = _FakeController()
     api.bind(ctl)
-    patches = {
+    mission_patches = {
         "wait_material": fake_wait_material,
         "align_three": fake_align_three,
         "go_mm": fake_go_mm,
         "turn_left": fake_turn_left,
         "turn_right": fake_turn_right,
         "arc_back_until_line": fake_arc_back_until_line,
-        "wait_corner": fake_wait_corner,
-        "turn_until_line": fake_turn_until_line,
         "wait": fake_wait,
         "lift_wait": fake_lift_wait,
     }
-    for name, fn in patches.items():
-        saved[name] = getattr(mission, name)
+    api_patches = {
+        "go_mm": fake_go_mm,
+        "wait_corner": fake_wait_corner,
+        "turn_until_line": fake_turn_until_line,
+        "wait": fake_wait,
+    }
+    for name, fn in mission_patches.items():
+        saved_mission[name] = getattr(mission, name)
         setattr(mission, name, fn)
+    for name, fn in api_patches.items():
+        saved_api[name] = getattr(api, name)
+        setattr(api, name, fn)
     try:
         mission.start_b(["green", "darkblue", "lightblue"])
     finally:
-        for name, fn in saved.items():
+        for name, fn in saved_mission.items():
             setattr(mission, name, fn)
+        for name, fn in saved_api.items():
+            setattr(api, name, fn)
 
     # 结束后 blocks 和 line 检测都应干净关闭
     assert detect_config.enabled("blocks") is False
@@ -424,6 +510,7 @@ def main() -> int:
         ("视觉直角检测与负样本拒识", test_vision_corner),
         ("api.corner / wait_corner", test_api_wait_corner),
         ("api.turn_until_line", test_api_turn_until_line),
+        ("api 直角流程封装", test_api_corner_flow_helpers),
         ("mission.start_b 直角流程", test_mission_start_b_corner_flow),
     ]
     failed = 0
