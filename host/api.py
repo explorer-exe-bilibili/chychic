@@ -1600,7 +1600,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
 
     return _servo(get, done, speed=speed, center_tol=center_tol,
                   timeout=timeout, w_max=0.55, aim_first=0.42,
-                  backoff_mm=float(backoff_mm), backoff_max=4, name=f"三点对准({kind})")
+                  backoff_mm=float(backoff_mm), backoff_max=10, name=f"三点对准({kind})")
 
 
 # ---- 升降 ------------------------------------------------------------
