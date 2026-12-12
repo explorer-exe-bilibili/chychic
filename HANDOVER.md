@@ -27,7 +27,7 @@
 
 > 注：文档写完后（约 20:53）PC teleop job 已结束，`http://127.0.0.1:8000/demo` 当前不可用；需要时按第 2.1 节命令重启。job 输出最后只有浏览器断开触发的 ConnectionResetError，不是 teleop 代码崩溃。
 >
-> **工作区另有未提交的 `host/vision/rings.py`、`host/tools/test_rings.py`**（c-ring 代理最后的数字锚点/部分环改动）；当前 PC C #2/#3 用的就是工作区版本。先跑测试，不要直接 `git checkout` 覆盖。
+> 工作区当前只有 `host/mission.py` 未提交；`rings.py` / `test_rings.py` 的代理改动已不在工作区，C 以当前 HEAD 为准。
 
 PC 服务：
 
@@ -485,7 +485,7 @@ robot/deploy/android/               手机部署/chroot
 ## 12. 当前交接快照
 
 - PC 服务：文档写作时 `--port sim --camera 3 --http-port 8000`，页面 200；20:53 后 job 结束，当前不可用，按第 2.1 节命令重启；
-- **工作区未提交**：`host/vision/rings.py`、`host/tools/test_rings.py` 还有 c-ring 代理的最后改动；PC 当前 C 结果就是基于工作区版本，不要直接 checkout；
+- 工作区当前只有 `host/mission.py` 未提交；`rings.py` / `test_rings.py` 的代理改动已不在工作区；
 - 页面：strict=true，detect=qr/blocks/rings/lanes 开，line/tags 关；
 - C：1/3（#2 cx≈450/cy≈190/r≈60，1/3 被物料挡）；
 - B：2/3（green/lightblue，深蓝不在画面）；
