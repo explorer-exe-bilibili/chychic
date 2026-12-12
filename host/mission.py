@@ -303,7 +303,7 @@ def start_b(targets=None) -> None:
         wait_material(all_colors, within_mm=400, min_width=0.02, seen=5, timeout=30)
         stop()
         res = align_three("material", colors=targets, near_mm=20, target=0, speed=0.05, timeout=100, visible_all=False)
-        go_mm(180, 0.03, 0.0)
+        go_mm(200, 0.03, 0.0)
         stop()
     finally:
         disable_detection("blocks")
@@ -444,8 +444,12 @@ def start_d() -> None:
     note("D 区：单线进双线")
     go_mm(-170, v=0.05)
     turn_right(90)
-    go_mm(280, v=0.1)
-    arc_back_until_line(min_deg=0, max_deg=120, sign=-1.0, v=0.08, w=0.11, bits=(3,2),timeout=30)
+    go_mm(250, v=0.1)
+    turn_left(90)
+    go_mm(40, v=0.1)
+    turn_right(90)
+    # arc_back_until_line(min_deg=10, max_deg=120, sign=-1.0, v=0.08, w=0.11, bits=(3,2),timeout=30)
+    note("D 区：沿单黑线循迹")
     track(speed_mm_s=100)
     wait(1)
 
@@ -458,10 +462,12 @@ def start_d() -> None:
             note("D 区：等待双线入口超时")
             return
         # 3. 无缝切入双线视觉循迹；看到蓝色启停区进入近端（或双线结束）即退出交接
+        note("D 区：沿双线循迹")
         moved = follow_lanes(
-            v=0.09, k=1.8, lookahead=0.25, lost_time=0.8,
+            v=0.09, k=1.8, lookahead=0.35, lost_time=0.8,
             stop_on_finish=True, timeout=60.0,
         )
+        note(f"D 区：沿双线走了 {moved:.0f}mm")
         # 4. 视觉瞄准蓝色启停区中心纠偏并精准停入 300×300mm 蓝框内
         if moved >= MIN_LANE_MM or finish_zone() is not None:
             enter_finish_zone(v=0.09, extra_mm=FINISH_EXTRA_MM)
