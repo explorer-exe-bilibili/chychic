@@ -1903,6 +1903,193 @@ def vision_track(mm: float = 150.0, offset: float = -0.2, v: float = 0.08,
     return moved_mm(enc0)
 
 
+def lanes() -> dict | None:
+    """D 区双边车道线检测结果（需先在剧本或网页打开 ``enable_detection("lanes")``）。
+
+    返回字典包含 ``left / right / center / width / confidence / rows / left_pts / right_pts``；
+    未开启或当前帧未检测到双/单边线时返回 ``None``。
+    其中 ``left / right / center`` 为 ``-1（最左）~ +1（最右）`` 归一化横坐标，
+    ``width`` 为两线间距占画面宽度的比例（也是 ``(right - left) / 2``）。
+    """
+    got = snapshot().get("lanes")
+    return dict(got) if isinstance(got, dict) else None
+
+
+def _lane_far_x(pts, frame_w: int) -> float | None:
+    """取一条边线点列最靠上方（远处前瞻）25% 点的中位归一化横坐标。"""
+    if not pts or len(pts) < 4 or frame_w <= 0:
+        return None
+    n = max(1, len(pts) // 4)
+    xs = sorted(float(pt[0]) for pt in pts[:n])
+    med_x = xs[len(xs) // 2]
+    half = frame_w * 0.5
+    return max(-1.2, min(1.2, (med_x - half) / half))
+
+
+def follow_lanes(
+    mm: float | None = None,
+    sec: float | None = None,
+    v: float = 0.10,
+    target: float = 0.0,
+    k: float = 1.2,
+    lookahead: float = 0.35,
+    w_max: float = 0.95,
+    min_conf: float = 0.25,
+    default_width: float = 0.55,
+    lost_time: float = 0.8,
+    timeout: float | None = None,
+    until_ir: bool = False,
+    ir_bits: tuple[int, ...] = LINE_BITS,
+    min_mm: float = 0.0,
+    then_track: bool = False,
+) -> float:
+    """**D 区双边车道线视觉循迹**（需先 ``enable_detection("lanes")``）。
+
+    工作原理：
+    * 双边都在时：用 ``center = (left + right) / 2`` 保持车身居中，并结合边线上端
+      前瞻点（``lookahead``）提前压入弯道，弯越急自动减速；同时持续更新车道宽度记忆；
+    * 陡弯里单侧黑线短暂出画面时：用「记忆宽度 + 另一侧黑线」推算虚拟中心
+      （``left + width`` 或 ``right - width``），不丢弯、不画龙；
+    * 两侧都丢失超过 ``lost_time`` 自动停车退出。
+
+    结束条件（可组合，满足任一即停）：
+    * ``mm``       : 走够指定距离（毫米，编码器闭环）
+    * ``sec``      : 跑够指定时长（秒）
+    * ``until_ir`` : 至少走过 ``min_mm`` 后，红外（``ir_bits``）压到黑线就停
+    * 全都不给时   : 一直沿双线走到丢线（``lost_time``）或 ``timeout``（默认 30s）
+
+    参数
+    ----
+    v             : 巡航前进速度 m/s（建议 D 区陡弯 0.08~0.12）
+    target        : 期望车道中心落在画面的横向位置（默认 0.0 正中）
+    k             : 偏差 → 角速度增益（正误差=车道中心在右 → 右转 w < 0）
+    lookahead     : 远处前瞻权重（0~0.7，默认 0.35；陡弯越大越提前转）
+    w_max         : 角速度上限 rad/s（默认 0.75）
+    min_conf      : 置信度低于此值当作当前帧无效
+    default_width : 尚未同时看到双边时的初始半宽估计（默认 0.55）
+    lost_time     : 连续丢线超过多少秒退出（默认 0.8s）
+    then_track    : 结束后是否自动调 ``track()`` 交回下位机红外循迹（默认 False）
+
+    返回
+    ----
+    实际走的距离（毫米，带符号）。
+    """
+    sign = -1.0 if (mm is not None and mm < 0) else 1.0
+    target_mm = abs(float(mm)) if mm is not None else None
+    target_sec = float(sec) if sec is not None else None
+    speed = max(0.02, abs(float(v)))
+    look = max(0.0, min(0.7, float(lookahead)))
+    if timeout is None:
+        if target_mm is not None:
+            timeout = target_mm / 1000.0 / speed * 3.0 + 4.0
+        elif target_sec is not None:
+            timeout = target_sec + 2.0
+        else:
+            timeout = 30.0
+
+    enc0 = enc()
+    t0 = time.monotonic()
+    lost_at: float | None = None
+    lane_w = max(0.15, min(0.85, float(default_width)))
+    far_w = lane_w * 0.75
+    err_filt: float | None = None
+
+    while True:
+        alive()
+        now = time.monotonic()
+        moved = moved_mm(enc0) * sign
+        if target_mm is not None and moved >= target_mm:
+            break
+        if target_sec is not None and (now - t0) >= target_sec:
+            break
+        if until_ir and moved >= float(min_mm) and on_line(bits=ir_bits):
+            note(f"双线循迹：红外压线结束（{moved:.0f}mm）")
+            break
+        if (now - t0) > float(timeout):
+            note(f"双线循迹超时（走了 {moved:.0f}mm）")
+            break
+
+        snap = snapshot()
+        ln = snap.get("lanes")
+        fw = int(snap.get("w") or _frame_w())
+        valid = False
+        near_c = 0.0
+        far_c = 0.0
+
+        if isinstance(ln, dict):
+            conf = float(ln.get("confidence") or 0.0)
+            left = ln.get("left")
+            right = ln.get("right")
+            if conf >= min_conf and (left is not None or right is not None):
+                valid = True
+                lpts = ln.get("left_pts") or ()
+                rpts = ln.get("right_pts") or ()
+                fl = _lane_far_x(lpts, fw)
+                fr = _lane_far_x(rpts, fw)
+
+                upper_la = ln.get("lookahead")
+                if left is not None and right is not None:
+                    lf, rf = float(left), float(right)
+                    near_c = float(ln["center"]) if ln.get("center") is not None else 0.5 * (lf + rf)
+                    cur_w = float(ln["width"]) if ln.get("width") is not None else 0.5 * (rf - lf)
+                    if 0.15 <= cur_w <= 0.85:
+                        lane_w = 0.25 * cur_w + 0.75 * lane_w
+                    if upper_la is not None:
+                        far_c = float(upper_la)
+                    elif fl is not None and fr is not None:
+                        far_c = 0.5 * (fl + fr)
+                        cur_fw = 0.5 * (fr - fl)
+                        if 0.08 <= cur_fw <= 0.85:
+                            far_w = 0.25 * cur_fw + 0.75 * far_w
+                    else:
+                        far_c = near_c
+                elif left is not None:
+                    near_c = float(left) + lane_w
+                    if upper_la is not None:
+                        far_c = float(upper_la)
+                    else:
+                        far_c = (fl + far_w) if fl is not None else near_c
+                else:
+                    near_c = float(right) - lane_w
+                    if upper_la is not None:
+                        far_c = float(upper_la)
+                    else:
+                        far_c = (fr - far_w) if fr is not None else near_c
+
+        if not valid:
+            err_filt = None
+            _c().go(0.0, 0.0)
+            if lost_at is None:
+                lost_at = now
+            elif (now - lost_at) > float(lost_time):
+                note(f"双线循迹：丢线结束（走了 {moved:.0f}mm）")
+                break
+            time.sleep(0.02)
+            continue
+
+        lost_at = None
+        near_err = max(-1.2, min(1.2, near_c - float(target)))
+        far_err = max(-1.2, min(1.2, far_c - float(target)))
+        # 近处居中（紧贴机翼前方）+ 中距切向斜率（ahead - near）前馈：
+        # 既不因看得太远提前切弯顶，又能在 D 区窄走廊急折弯里给出足够大的转向角速度。
+        slope = far_err - near_err
+        raw_sig = 2.5 * near_err + (4.5 * look) * slope
+        sig = raw_sig if err_filt is None else (0.80 * raw_sig + 0.20 * err_filt)
+        err_filt = sig
+
+        w_cmd = max(-float(w_max), min(float(w_max), -float(k) * sig))
+        turn_load = min(1.0, (abs(near_err) + abs(slope)) / 0.25)
+        vv = speed * (1.0 - 0.65 * turn_load)
+        vv = max(min(speed, 0.05), vv)
+        _c().go(sign * vv, w_cmd)
+        time.sleep(0.02)
+
+    _c().go(0.0, 0.0)
+    if then_track:
+        track()
+    return moved_mm(enc0)
+
+
 def ir() -> int:
     """下位机五路红外的位图：bit0 最左，1 = 那一路压到黑线。"""
     return _c().line_mask()
@@ -2012,7 +2199,7 @@ __all__ = [
     "enc", "moved_mm", "go_mm", "follow_vision", "turned_deg",
     "yaw_deg", "yaw_age", "yaw_ready", "reset_yaw", "turn_sensor", "turn_left", "turn_right", "turn_until_line", "turn_to", "push_arc",
     "arc_back", "arc_back_until_line", "approach_until", "lift_to", "lift_wait",
-    "snapshot", "blocks", "find_block", "wait_block", "rings", "line", "corner", "wait_corner", "vision_track",
+    "snapshot", "blocks", "find_block", "wait_block", "rings", "line", "lanes", "follow_lanes", "corner", "wait_corner", "vision_track",
     "ir", "ir_bits", "on_line", "LINE_BITS", "vision_age",
     "tags", "find_tag", "wait_tag", "tag_distance_mm", "qr", "wait_qr",
     "wait_material", "align_tag", "align_material", "align_ring", "align_three", "AlignResult",

@@ -769,6 +769,8 @@ class DualLane:
     rows: int
     left_pts: tuple[tuple[float, float], ...] = ()
     right_pts: tuple[tuple[float, float], ...] = ()
+    # 上半画面中距（0.28H~ROI顶边）前瞻车道中心（-1..1），供 D 区急弯提前压弯；无前瞻时为 None
+    lookahead: float | None = None
 
 
 def _as_gray(frame_bgr: np.ndarray) -> np.ndarray | None:
@@ -1717,6 +1719,103 @@ def _find_single_reference(
     return None
 
 
+def _trace_upper_lookahead(
+    gray: np.ndarray,
+    left_pts: tuple[tuple[float, float], ...],
+    right_pts: tuple[tuple[float, float], ...],
+    lane_width: float | None,
+    threshold: int,
+) -> float | None:
+    """从 ROI 顶边沿左右黑带向上轻量续追到 0.28H，提前看到 D 区急弯切向中心。
+
+    只追到 0.28H（约车前 25cm）：既能提前感知即将到达的折弯方向，又不会看得
+    太远越过当前弯顶看到下一段反向弯；只做 ~15 行一维暗带跟踪（<0.4ms），
+    出口蓝垫/别车挡路时自动停步不串线。
+    """
+    if not left_pts and not right_pts:
+        return None
+    h, w = int(gray.shape[0]), int(gray.shape[1])
+    if h < 40 or w < 40:
+        return None
+    min_bw = max(2, int(round(w * 0.008)))
+    max_bw = max(10, int(round(w * 0.11)))
+    max_jump = max(12.0, w * 0.085)
+    step = max(3, h // 120)
+    y_stop = int(round(h * 0.26))
+
+    def _walk(pts: tuple[tuple[float, float], ...], is_left: bool) -> list[tuple[float, float]]:
+        if len(pts) < 4:
+            return []
+        x_cur = float(pts[0][0])
+        y_cur = int(round(pts[0][1]))
+        if y_cur <= y_stop + step:
+            return []
+        ref_i = min(5, len(pts) - 1)
+        x_ref, y_ref = float(pts[ref_i][0]), float(pts[ref_i][1])
+        dx_dy = (x_cur - x_ref) / max(1.0, y_cur - y_ref)
+        dx_dy = max(-1.5, min(1.5, dx_dy))
+        out: list[tuple[float, float]] = []
+        miss = 0
+        for y in range(y_cur - step, y_stop - 1, -step):
+            row = gray[y]
+            dark = row < threshold
+            if int(dark.sum()) > 0.45 * w:
+                break
+            padded = np.empty(w + 2, dtype=np.bool_)
+            padded[0] = False
+            padded[1:-1] = dark
+            padded[-1] = False
+            diff = np.diff(padded.astype(np.int8))
+            starts = np.flatnonzero(diff == 1)
+            ends = np.flatnonzero(diff == -1)
+            pred = x_cur - dx_dy * step
+            best: float | None = None
+            best_d = max_jump
+            for s, e in zip(starts, ends):
+                bw = int(e - s)
+                if bw < min_bw or bw > max_bw:
+                    continue
+                ex = float(e - 1) if is_left else float(s)
+                d = abs(ex - pred)
+                if d < best_d:
+                    best_d = d
+                    best = ex
+            if best is None:
+                miss += 1
+                if miss >= 3:
+                    break
+                continue
+            miss = 0
+            dx_dy = max(-1.5, min(1.5, 0.5 * ((x_cur - best) / step) + 0.5 * dx_dy))
+            x_cur = best
+            out.append((x_cur, float(y)))
+        return out
+
+    ul = _walk(left_pts, True)
+    ur = _walk(right_pts, False)
+    if not ul and not ur:
+        return None
+    half = w * 0.5
+    if len(ul) >= 3 and len(ur) >= 3:
+        y_lo = max(ul[-1][1], ur[-1][1])
+        y_hi = min(ul[0][1], ur[0][1])
+        if y_hi > y_lo + 4.0:
+            ymid = y_lo + 0.50 * (y_hi - y_lo)
+            ls = [x for x, y in ul if y <= ymid] or [ul[-1][0]]
+            rs = [x for x, y in ur if y <= ymid] or [ur[-1][0]]
+            lx = float(np.median(ls))
+            rx = float(np.median(rs))
+            return float(np.clip((0.5 * (lx + rx) - half) / half, -1.0, 1.0))
+    if lane_width is not None and 0.15 <= lane_width <= 0.85:
+        if len(ul) >= 3:
+            lx = float(np.median([x for x, _ in ul[-max(3, len(ul) // 2):]]))
+            return float(np.clip((lx - half) / half + lane_width * 0.88, -1.0, 1.0))
+        if len(ur) >= 3:
+            rx = float(np.median([x for x, _ in ur[-max(3, len(ur) // 2):]]))
+            return float(np.clip((rx - half) / half - lane_width * 0.88, -1.0, 1.0))
+    return None
+
+
 def _detect_dual_lanes_in_roi(
     gray: np.ndarray,
     roi_top: float,
@@ -1908,6 +2007,9 @@ def _detect_dual_lanes_in_roi(
     if width is not None and confidence < _MIN_DUAL_CONFIDENCE:
         return None
 
+    l_pts = () if left is None else left.pts
+    r_pts = () if right is None else right.pts
+    far_look = _trace_upper_lookahead(gray, l_pts, r_pts, width, threshold)
     return DualLane(
         left=None if left_x is None else _norm(left_x),
         right=None if right_x is None else _norm(right_x),
@@ -1915,8 +2017,9 @@ def _detect_dual_lanes_in_roi(
         width=width,
         confidence=confidence,
         rows=int(rows),
-        left_pts=() if left is None else left.pts,
-        right_pts=() if right is None else right.pts,
+        left_pts=l_pts,
+        right_pts=r_pts,
+        lookahead=far_look,
     )
 
 

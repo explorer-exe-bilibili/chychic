@@ -160,8 +160,11 @@ def start_all() -> None:
         raise Aborted("没扫到二维码")
     log("任务码", task["raw"], task["colors"], task["rings"])
     start_a()
+    track()  # 交给循迹模块沿黑线开到 B 区
     start_b(task.get("colors"))
+    track()  # 交给循迹模块沿黑线开到 C 区
     start_c()
+    track()  # 交给循迹模块沿黑线开到 D 区
     start_d()
     note("整个任务结束")
 
@@ -199,7 +202,7 @@ def start_a() -> None:
     got= push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
     note(f"A 区：回正（推了 {got:.0f}°）")
     back = arc_back_until_line(min_deg=55.0, max_deg=max(90.0, got),
-                               sign=sign, v=-0.10, w=0.4,bits=(1,2,3))
+                               sign=sign, v=-0.10, w=0.4,bits=(3,))
     note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
     wait(0.8)                #     # 让循迹模块把车拉回线中央
     note(f"A 区：推完黄色，寻找红色方块")
@@ -216,7 +219,7 @@ def start_a() -> None:
     got= push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
     note(f"A 区：回正（推了 {got:.0f}°）")
     back = arc_back_until_line(min_deg=55.0, max_deg=max(90.0, got),
-                               sign=sign, v=-0.10, w=0.4,bits=(1,2,3))
+                               sign=sign, v=-0.10, w=0.4,bits=(1,))
     note(f"A 区：回正 {back:.0f}° 就压到线了，交给循迹")
 
     track()                      # 交给下位机循迹，先沿黑线开
@@ -460,11 +463,9 @@ def start_c() -> None:
 
 def start_d() -> None:
     note("D 区：临时动作")
-    go_mm(-200, v=0.05)
-    turn_right(90)
-    go_mm(280,v=0.1)
-    arc_back_until_line(min_deg=0,max_deg=120,sign=-1.0,v=0.1,w=0.15,bits=(3,))
-    note("找到线，继续循迹")
-    track()
-    wait(15)
+    enable_detection("lanes")  # 开车道检测，别关掉
+    wait(1)
+    follow_lanes(v=0.10, k=1.2, lookahead=0.35, lost_time=0.8)
+    wait(20)
+    disable_detection("lanes")
     stop()

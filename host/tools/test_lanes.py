@@ -894,6 +894,150 @@ def main() -> int:
         f"mean={float(np.mean(s_times)):.2f}ms max={s_times[-1]:.2f}ms",
     )
 
+    # ---- 14. 剧本双线循迹 api.lanes() / api.follow_lanes() + snapshot ----
+    import math
+    import api
+    import teleop as _teleop
+
+    # 14a) MissionLink.snapshot() 透传 lanes 字典
+    prev_lanes = _teleop._vision.get("lanes")
+    try:
+        _teleop._vision["lanes"] = lane
+        ml = _teleop.MissionLink(None)
+        msnap = ml.snapshot()
+        check(
+            "MissionLink.snapshot 透传 lanes 字段",
+            isinstance(msnap.get("lanes"), dict)
+            and msnap["lanes"]["left"] is not None
+            and msnap["lanes"]["right"] is not None,
+            str(msnap.get("lanes", {}) and {k: msnap["lanes"][k] for k in ("left", "right", "center", "width")}),
+        )
+    finally:
+        _teleop._vision["lanes"] = prev_lanes
+
+    # 14b) 闭环 S 弯 + 单边丢线宽度记忆 + until_ir 停止
+    class LaneSimCtl:
+        """2D 双边 S 弯车道仿真（车沿着 x_center(y) = 120*sin(y/260) 开 800mm）。"""
+
+        def __init__(self, drop_right_band: tuple[float, float] = (300.0, 480.0), ir_at_y: float | None = None):
+            self.x = 60.0        # 故意偏右 60mm 起步
+            self.y = 0.0
+            self.phi = 0.0
+            self.el = 0.0
+            self.er = 0.0
+            self.dt = 0.02
+            self.drop_band = drop_right_band
+            self.ir_at_y = ir_at_y
+            self.max_err_after_150 = 0.0
+            self.tracked = False
+
+        @staticmethod
+        def track_x(y_mm: float) -> float:
+            return 120.0 * math.sin(y_mm / 260.0)
+
+        def running(self) -> bool:
+            return True
+
+        def halt(self) -> None:
+            pass
+
+        def set_note(self, text: str) -> None:
+            pass
+
+        def track(self, speed_mm_s=None) -> None:
+            self.tracked = True
+
+        def enc(self) -> tuple[int, int]:
+            return (int(self.el), int(self.er))
+
+        def yaw(self) -> tuple[float, float]:
+            return (math.degrees(-self.phi), 0.01)
+
+        def line_mask(self) -> int:
+            if self.ir_at_y is not None and self.y >= self.ir_at_y:
+                return 0b00100
+            return 0
+
+        def go(self, v: float, w: float) -> None:
+            v_mm = float(v) * 1000.0
+            self.x += v_mm * math.sin(self.phi) * self.dt
+            self.y += v_mm * math.cos(self.phi) * self.dt
+            self.phi -= float(w) * self.dt
+            ds = v_mm * self.dt
+            self.el += ds * 7.3579
+            self.er += ds * 7.3579
+            if self.y >= 150.0:
+                self.max_err_after_150 = max(
+                    self.max_err_after_150, abs(self.x - self.track_x(self.y))
+                )
+
+        def snapshot(self) -> dict:
+            # 把前方 200mm（近）和 420mm（远）两处赛道中心投影到归一化坐标
+            half_w_mm = 160.0
+            cp, sp = math.cos(self.phi), math.sin(self.phi)
+
+            def proj(look_mm: float, side_dx: float) -> float:
+                wy = self.y + look_mm
+                wx = self.track_x(wy) + side_dx
+                dx, dy = wx - self.x, wy - self.y
+                xr = dx * cp - dy * sp
+                yr = max(80.0, dx * sp + dy * cp)
+                return max(-1.2, min(1.2, 1.15 * xr / yr))
+
+            near_l = proj(220.0, -half_w_mm)
+            near_r = proj(220.0, +half_w_mm)
+            far_l = proj(420.0, -half_w_mm)
+            far_r = proj(420.0, +half_w_mm)
+            drop_r = self.drop_band[0] <= self.y <= self.drop_band[1]
+            lpts = [[640.0 * (1.0 + far_l + (near_l - far_l) * i / 7.0), 260.0 + i * 45.0] for i in range(8)]
+            rpts = [] if drop_r else [
+                [640.0 * (1.0 + far_r + (near_r - far_r) * i / 7.0), 260.0 + i * 45.0] for i in range(8)
+            ]
+            lane_d = {
+                "left": near_l,
+                "right": None if drop_r else near_r,
+                "center": None if drop_r else 0.5 * (near_l + near_r),
+                "width": None if drop_r else 0.5 * (near_r - near_l),
+                "confidence": 0.85,
+                "rows": 80,
+                "left_pts": lpts,
+                "right_pts": rpts,
+            }
+            return {
+                "w": 1280, "h": 720, "blocks": [], "rings": [], "tags": [],
+                "line": None, "conf": 0.0, "lanes": lane_d, "qr": "", "seq": 1, "age": 0.01,
+            }
+
+    orig_sleep = api.time.sleep
+    orig_mono = api.time.monotonic
+    sim_t = [0.0]
+    try:
+        api.time.sleep = lambda dt: sim_t.__setitem__(0, sim_t[0] + dt)
+        api.time.monotonic = lambda: sim_t[0]
+
+        sctl = LaneSimCtl()
+        api.bind(sctl)
+        check("api.lanes() 返回当前双线字典", api.lanes() is not None and api.lanes()["rows"] == 80)
+        moved = api.follow_lanes(mm=800.0, v=0.10, k=1.2, lookahead=0.35)
+        check(
+            "api.follow_lanes S弯+单边丢线闭环收敛",
+            moved >= 790.0 and sctl.max_err_after_150 < 45.0,
+            f"moved={moved:.0f}mm max_lat_err={sctl.max_err_after_150:.1f}mm",
+        )
+
+        sim_t[0] = 0.0
+        sctl_ir = LaneSimCtl(ir_at_y=300.0)
+        api.bind(sctl_ir)
+        moved_ir = api.follow_lanes(until_ir=True, min_mm=100.0, then_track=True, v=0.10)
+        check(
+            "api.follow_lanes until_ir 压线即停并切回 track()",
+            280.0 <= moved_ir <= 360.0 and sctl_ir.tracked,
+            f"moved={moved_ir:.0f}mm tracked={sctl_ir.tracked}",
+        )
+    finally:
+        api.time.sleep = orig_sleep
+        api.time.monotonic = orig_mono
+
     print()
     if failures:
         print(f"失败 {len(failures)} 项：" + "、".join(failures))
