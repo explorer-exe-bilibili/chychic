@@ -2016,7 +2016,7 @@ CORNER_TRIGGER_DIST_MM: float = 220.0
 #: CORNER_TRIGGER_MIN_Y：无地面标定时的兜底触发行号（0 顶部 ~ 1 底部，越大越近）
 CORNER_TRIGGER_MIN_Y: float = 0.52
 #: CORNER_AXLE_OFFSET_MM：叉子前端（地面标定 0 点）到左右驱动轮轴心的距离（mm）
-CORNER_AXLE_OFFSET_MM: float = 140.0
+CORNER_AXLE_OFFSET_MM: float = 130.0
 #: CORNER_LATENCY_COMP_MM：相机延迟（约 110ms）与减速余量补偿（mm）
 CORNER_LATENCY_COMP_MM: float = 15.0
 #: CORNER_FALLBACK_FORWARD_MM：无地面标定时触发后默认直行到拐点上方的距离（mm）

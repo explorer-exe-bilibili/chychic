@@ -171,7 +171,6 @@ def start_all() -> None:
     start_b(task.get("colors"))
     track()  # 交给循迹模块沿黑线开到 C 区
     start_c()
-    track()  # 交给循迹模块沿黑线开到 D 区
     start_d()
     note("整个任务结束")
 
@@ -423,11 +422,6 @@ def start_c() -> None:
     lift_wait(10.0)
     wait(5)
     note("C 区：倒车把物料留在环里")
-    go_mm(-200, v=0.05)
-    turn_right(90)
-    go_mm(280, v=0.1)
-    arc_back_until_line(min_deg=10, max_deg=120, sign=-1.0, v=0.10, w=0.15, bits=(3,))
-    wait(1)
 
     stop()
 
@@ -448,6 +442,13 @@ def start_d() -> None:
     MIN_LANE_MM = 400.0       # 至少沿双线走过这么多才触发蓝区归位，防刚进区丢线盲冲
 
     note("D 区：单线进双线")
+    go_mm(-170, v=0.05)
+    turn_right(90)
+    go_mm(280, v=0.1)
+    arc_back_until_line(min_deg=00, max_deg=120, sign=-1.0, v=0.10, w=0.15, bits=(3,2))
+    track(speed_mm_s=100)
+    wait(1)
+
     set_detection("lanes")
     track(speed_mm_s=100)                              # 1. 先靠下位机沿中间单黑线开到入口
     try:
@@ -466,7 +467,4 @@ def start_d() -> None:
             enter_finish_zone(v=0.09, extra_mm=FINISH_EXTRA_MM)
     finally:
         disable_detection("lanes")
-        stop()
-
-        turn_right(104)
         stop()
