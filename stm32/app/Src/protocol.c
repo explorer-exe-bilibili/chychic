@@ -82,6 +82,7 @@ static void reset_parser(proto_t *p)
     p->state = PS_SOF1;
     p->len = 0;
     p->idx = 0;
+    p->test_cmd = 0;
     p->crc_rx = 0;
 }
 
@@ -188,11 +189,33 @@ void proto_feed(proto_t *p, uint8_t byte)
         break;
 
     case PS_SOF2:
-        /* AA AA 55 时不能把第二个 AA 吞掉，否则会丢一次同步机会 */
+        /* AA AA 55 或 AA AA 01 FF 时不能把第二个 AA 吞掉，否则会丢一次同步机会 */
         if (byte == PROTO_SOF2) {
             p->state = PS_SEQ;
+        } else if (p->cb.on_serial_test != NULL &&
+                   (byte == PROTO_TEST_CMD_0 || byte == PROTO_TEST_CMD_1)) {
+            /* 检录测试短帧第二字节为 0x01 或 0x02，与主协议 0x55 互斥 */
+            p->test_cmd = byte;
+            p->state = PS_TEST_END;
         } else if (byte != PROTO_SOF1) {
             p->state = PS_SOF1;
+        }
+        break;
+
+    case PS_TEST_END:
+        if (byte == PROTO_TEST_END) {
+            uint8_t reply_byte =
+                (p->test_cmd == PROTO_TEST_CMD_0) ? PROTO_TEST_REPLY_0 : PROTO_TEST_REPLY_1;
+            reset_parser(p);
+            if (p->cb.on_serial_test != NULL) {
+                p->cb.on_serial_test(reply_byte);
+            }
+        } else if (byte == PROTO_SOF1) {
+            /* 兼容半截指令后紧跟新帧头：如 AA 01 AA 55 ... 或 AA 01 AA 02 FF */
+            p->test_cmd = 0;
+            p->state = PS_SOF2;
+        } else {
+            reset_parser(p);
         }
         break;
 

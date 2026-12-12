@@ -78,9 +78,85 @@ static void test_plot_format(void) {
                               2U) == 0);
 }
 
+/* 记录检录短帧回调收到的回复字节序列。 */
+static uint8_t s_test_replies[8];
+static size_t s_test_reply_count;
+
+/** capture_serial_test：记录协议解析器触发的检录单字节回复。reply_byte 为回复码。 */
+static void capture_serial_test(uint8_t reply_byte) {
+    assert(s_test_reply_count < sizeof(s_test_replies));
+    s_test_replies[s_test_reply_count++] = reply_byte;
+}
+
+/** 验证检录短帧 AA 01 FF / AA 02 FF、边界容错、载荷防误触发、文本交错与回退行为。 */
+static void test_serial_inspection(void) {
+    comm_text_rx_t rx = {0};
+    proto_t binary;
+    const proto_cb_t callbacks = {.on_serial_test = capture_serial_test};
+    proto_init(&binary, &callbacks);
+    s_test_reply_count = 0U;
+
+    /* 1. 两条标准检录指令及其连续发送 */
+    const uint8_t cmd0[] = {0xAA, 0x01, 0xFF};
+    const uint8_t cmd1[] = {0xAA, 0x02, 0xFF};
+    (void)feed(&rx, &binary, cmd0, sizeof(cmd0));
+    (void)feed(&rx, &binary, cmd1, sizeof(cmd1));
+    assert(s_test_reply_count == 2U);
+    assert(s_test_replies[0] == 0x00U && s_test_replies[1] == 0x01U);
+    assert(binary.rx_frames == 0U && binary.crc_errors == 0U);
+
+    /* 2. 非法命令与错误帧尾不应触发回复 */
+    const uint8_t invalid_cmds[] = {0xAA, 0x03, 0xFF, 0xAA, 0x00, 0xFF, 0xAA, 0x01, 0xFE, 0xAA,
+                                    0x02, 0x00};
+    (void)feed(&rx, &binary, invalid_cmds, sizeof(invalid_cmds));
+    assert(s_test_reply_count == 2U);
+
+    /* 3. 前导重复 AA、半截检录帧后紧跟新检录帧、半截检录帧后紧跟主协议帧 */
+    const uint8_t dup_sof[] = {0xAA, 0xAA, 0x01, 0xFF};
+    const uint8_t aborted_then_cmd1[] = {0xAA, 0x01, 0xAA, 0x02, 0xFF};
+    (void)feed(&rx, &binary, dup_sof, sizeof(dup_sof));
+    (void)feed(&rx, &binary, aborted_then_cmd1, sizeof(aborted_then_cmd1));
+    assert(s_test_reply_count == 4U);
+    assert(s_test_replies[2] == 0x00U && s_test_replies[3] == 0x01U);
+
+    uint8_t aborted_then_ping[] = {0xAA, 0x01, 0xAA, 0x55, 0x01, CMD_PING, 0x00, 0x00, 0x00};
+    uint16_t crc = proto_crc16(&aborted_then_ping[4], 3U);
+    aborted_then_ping[7] = (uint8_t)(crc >> 8);
+    aborted_then_ping[8] = (uint8_t)crc;
+    (void)feed(&rx, &binary, aborted_then_ping, sizeof(aborted_then_ping));
+    assert(s_test_reply_count == 4U && binary.rx_frames == 1U);
+
+    /* 4. 主协议二进制载荷内嵌 AA 01 FF / AA 02 FF 不得误触发检录回复 */
+    uint8_t payload_frame[] = {0xAA, 0x55, 0x02, CMD_VEL, 8,    0xAA, 0x01, 0xFF,
+                               0xAA, 0x02, 0xFF, 0x00,    0x00, 0x00, 0x00};
+    crc = proto_crc16(&payload_frame[2], 11U);
+    payload_frame[13] = (uint8_t)(crc >> 8);
+    payload_frame[14] = (uint8_t)crc;
+    (void)feed(&rx, &binary, payload_frame, sizeof(payload_frame));
+    assert(s_test_reply_count == 4U && binary.rx_frames == 2U);
+
+    /* 5. 未闭合文本命令可被检录短帧打断，且检录短帧之后可继续接收文本命令 */
+    const char partial_text[] = "!speed ";
+    (void)feed(&rx, &binary, partial_text, strlen(partial_text));
+    (void)feed(&rx, &binary, cmd0, sizeof(cmd0));
+    assert(s_test_reply_count == 5U && s_test_replies[4] == 0x00U);
+    const char plot_on[] = "!plot on#";
+    assert(feed(&rx, &binary, plot_on, strlen(plot_on)).action == COMM_TEXT_PLOT_ON);
+
+    /* 6. 回退兼容：未注册 on_serial_test 回调时，检录短帧被忽略且不干扰后续文本命令 */
+    proto_t fallback_binary;
+    proto_init(&fallback_binary, NULL);
+    comm_text_rx_t fallback_rx = {0};
+    const uint8_t prefix_then_text[] = {0xAA, 0x01, '!', 'i', 'd', 'l', 'e', '#'};
+    assert(feed(&fallback_rx, &fallback_binary, prefix_then_text, sizeof(prefix_then_text))
+               .action == COMM_TEXT_IDLE);
+    assert(s_test_reply_count == 5U);
+}
+
 int main(void) {
     test_commands();
     test_binary_interleaving();
     test_plot_format();
+    test_serial_inspection();
     return 0;
 }

@@ -22,6 +22,17 @@
 #define APP_COMM_TELEMETRY_MS 50u
 
 /**
+ * APP_COMM_INSPECTION_TEST_ENABLE：赛前检录串口通讯测试开关。
+ * 设为 1 时：上电默认静默不主动发送 20Hz 遥测，收到检录短帧 AA 01 FF 回复 0x00、
+ * 收到 AA 02 FF 回复 0x01；收到上位机合法二进制帧（AA 55 ...）或文本指令（!plot on# 等）后
+ * 自动开启正常遥测，再次收到检录短帧时重新静默。
+ * 设为 0 时：完全回退到原始行为（上电即以 20Hz 发送二进制遥测，不响应检录短帧）。
+ */
+#ifndef APP_COMM_INSPECTION_TEST_ENABLE
+#define APP_COMM_INSPECTION_TEST_ENABLE 1
+#endif
+
+/**
  * app_comm_init：绑定串口、启动循环 DMA 接收、复位协议状态。
  * huart：已由 MX_USART1_UART_Init 初始化的串口句柄，不可为 NULL。
  * 返回：无。应在 MX_USART1_UART_Init 之后、主循环之前调用一次。

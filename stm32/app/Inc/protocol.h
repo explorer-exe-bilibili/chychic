@@ -19,6 +19,13 @@
 #define PROTO_SOF2 0x55u
 #define PROTO_MAX_PAYLOAD 64u
 
+/* 赛前检录串口通讯测试短帧（3 字节：AA 01 FF -> 回复 00；AA 02 FF -> 回复 01） */
+#define PROTO_TEST_CMD_0 0x01u   /* 检录测试指令 0：对应回复 0x00 */
+#define PROTO_TEST_CMD_1 0x02u   /* 检录测试指令 1：对应回复 0x01 */
+#define PROTO_TEST_END 0xFFu     /* 检录测试短帧尾字节 */
+#define PROTO_TEST_REPLY_0 0x00u /* 收到 AA 01 FF 时的单字节回复 */
+#define PROTO_TEST_REPLY_1 0x01u /* 收到 AA 02 FF 时的单字节回复 */
+
 /* 上位机 -> 下位机 */
 #define CMD_VEL 0x10u   /* <float32 v_mm_s, float32 w_rad_s>，仅 MANUAL 模式有效 */
 #define CMD_MODE 0x11u  /* <uint8 mode> */
@@ -70,6 +77,12 @@ typedef struct {
     void (*on_lift_command)(uint8_t cmd, float counts_per_mm, uint16_t mm);
     /** on_lf_speed：收到循迹速度设置，speed_mm_s 为毫米/秒。 */
     void (*on_lf_speed)(float speed_mm_s);
+    /**
+     * on_serial_test：收到检录串口测试短帧（AA 01 FF 或 AA 02 FF）后的回调。
+     * reply_byte：需原样发回的单字节十六进制码（PROTO_TEST_REPLY_0=0x00 或
+     * PROTO_TEST_REPLY_1=0x01）。为 NULL 时不启用检录短帧解析，保持原协议行为。
+     */
+    void (*on_serial_test)(uint8_t reply_byte);
 } proto_cb_t;
 
 /** proto_state_t：逐字节解析器的当前状态。 */
@@ -82,6 +95,7 @@ typedef enum {
     PS_PAYLOAD,
     PS_CRC_H,
     PS_CRC_L,
+    PS_TEST_END, /* 已收到 AA 01 或 AA 02，等待检录测试帧尾 FF */
 } proto_state_t;
 
 /** proto_t：解析器上下文；一个串口一份，不要跨上下文并发使用。 */
@@ -91,6 +105,7 @@ typedef struct {
     uint8_t cmd;         /* 当前帧命令字 */
     uint8_t len;         /* 当前帧 payload 长度 */
     uint8_t idx;         /* payload 写入位置 */
+    uint8_t test_cmd;    /* 检录测试短帧的中间命令字节（0x01 或 0x02） */
     uint16_t crc_rx;     /* 收到帧携带的 CRC */
     uint8_t payload[PROTO_MAX_PAYLOAD]; /* payload 缓存 */
     proto_cb_t cb;       /* 回调集合 */

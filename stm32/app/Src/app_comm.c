@@ -29,6 +29,10 @@
 #define APP_COMM_RX_BUF 128u
 /* 容纳二进制反馈帧，或一组轮速及探头电平数据和一行文本应答。 */
 #define APP_COMM_TX_BUF 384u
+#if APP_COMM_INSPECTION_TEST_ENABLE
+/** 检录串口测试待发回复队列深度，字节；支持连续收到多条检录码或在 DMA 忙时排队等待。 */
+#define APP_COMM_TEST_REPLY_BUF 16u
+#endif
 
 static UART_HandleTypeDef *s_huart;              /* 绑定的串口句柄 */
 static proto_t s_proto;                          /* 协议解析器 */
@@ -66,6 +70,11 @@ typedef enum {
 static comm_text_rx_t s_text_rx;  /* 文本命令的分片接收状态。 */
 static bool s_plot_mode;         /* true 表示 UART1 使用文本遥测。 */
 static text_reply_t s_text_reply; /* 待发送的最近一条应答。 */
+#if APP_COMM_INSPECTION_TEST_ENABLE
+static bool s_telemetry_active; /* true 表示已收到上位机有效通信，允许发送 20Hz 遥测。 */
+static uint8_t s_test_reply_buf[APP_COMM_TEST_REPLY_BUF]; /* 待发送的检录回复字节缓冲。 */
+static uint8_t s_test_reply_count; /* 当前排队等待发送的检录回复字节数。 */
+#endif
 
 /* ---- 内部：模式切换 ---------------------------------------------------- */
 
@@ -187,6 +196,43 @@ static void on_lf_speed(float speed_mm_s)
 {
     app_line_follow_set_speed(speed_mm_s);
 }
+
+#if APP_COMM_INSPECTION_TEST_ENABLE
+/**
+ * on_serial_test：处理赛前检录串口通讯测试短帧（AA 01 FF / AA 02 FF）。
+ * reply_byte：应回复的单字节十六进制码（0x00 或 0x01）。返回：无。
+ * 收到后立刻关闭周期遥测与文本绘图，避免串口助手刷屏，并将回复字节入队等待立即发送。
+ */
+static void on_serial_test(uint8_t reply_byte)
+{
+    s_telemetry_active = false;
+    s_plot_mode = false;
+    s_text_reply = TEXT_REPLY_NONE;
+    if (s_test_reply_count < APP_COMM_TEST_REPLY_BUF) {
+        s_test_reply_buf[s_test_reply_count++] = reply_byte;
+    }
+}
+
+/**
+ * flush_test_replies：将队列中待发的检录回复字节通过 DMA 发出。
+ * 参数：无。返回：无。
+ * 串口忙时保留队列内容，在主循环下一次轮询且 DMA 释放后立即补发，避免丢弃回复。
+ */
+static void flush_test_replies(void)
+{
+    if (s_test_reply_count == 0u || s_huart == NULL ||
+        s_huart->gState != HAL_UART_STATE_READY) {
+        return;
+    }
+
+    uint8_t count = s_test_reply_count;
+    memcpy(s_tx_buf, s_test_reply_buf, count);
+    if (HAL_UART_Transmit_DMA(s_huart, s_tx_buf, count) == HAL_OK) {
+        s_test_reply_count = 0u;
+        s_tx_frames += count;
+    }
+}
+#endif
 
 /** 执行以文本结束符收齐的 line，返回命令是否有效。 */
 static bool on_text_command(char *line)
@@ -348,6 +394,12 @@ static uint16_t build_plot_telemetry(const motor_feedback_t *feedback_left,
 /** now_ms 为当前毫秒计数。通过 DMA 发送到期的遥测，串口忙时跳过。 */
 static void send_telemetry(uint32_t now_ms)
 {
+#if APP_COMM_INSPECTION_TEST_ENABLE
+    flush_test_replies();
+    if (!s_telemetry_active || s_test_reply_count > 0u) {
+        return;
+    }
+#endif
     if ((uint32_t)(now_ms - s_last_tx_ms) < APP_COMM_TELEMETRY_MS) {
         return;
     }
@@ -380,6 +432,11 @@ void app_comm_init(UART_HandleTypeDef *huart)
     s_text_rx = (comm_text_rx_t){0};
     s_plot_mode = false;
     s_text_reply = TEXT_REPLY_NONE;
+#if APP_COMM_INSPECTION_TEST_ENABLE
+    /* 上电默认静默，等上位机发来合法帧或文本命令后再开启 20Hz 遥测，避免检录刷屏。 */
+    s_telemetry_active = false;
+    s_test_reply_count = 0u;
+#endif
     s_rx_tail = 0;
     s_it_rx_head = 0;
     s_tx_seq = 0;
@@ -399,6 +456,9 @@ void app_comm_init(UART_HandleTypeDef *huart)
         .on_estop = on_estop,
         .on_lift_command = on_lift_command,
         .on_lf_speed = on_lf_speed,
+#if APP_COMM_INSPECTION_TEST_ENABLE
+        .on_serial_test = on_serial_test,
+#endif
     };
     proto_init(&s_proto, &callbacks);
 
@@ -445,9 +505,21 @@ void app_comm_poll(void)
         if (app_comm_text_feed(&s_text_rx, byte, s_proto.state == PS_SOF1, &line)) {
             if (line != NULL && on_text_command(line)) {
                 valid_text_command = true;
+#if APP_COMM_INSPECTION_TEST_ENABLE
+                s_telemetry_active = true;
+#endif
             }
         } else {
+#if APP_COMM_INSPECTION_TEST_ENABLE
+            uint32_t prev_frames = s_proto.rx_frames;
             proto_feed(&s_proto, byte);
+            if (s_proto.rx_frames != prev_frames) {
+                /* 收到任意合法上位机二进制帧（含 CMD_PING），自动开启 20Hz 遥测。 */
+                s_telemetry_active = true;
+            }
+#else
+            proto_feed(&s_proto, byte);
+#endif
         }
     }
 
@@ -456,6 +528,11 @@ void app_comm_poll(void)
         s_last_rx_ms = Get_tick();
         s_status &= (uint8_t)~ST_WATCHDOG;
     }
+
+#if APP_COMM_INSPECTION_TEST_ENABLE
+    /* 轮询末尾立即发送检录回复，无需等待下一个控制周期，串口忙则下圈自动重试。 */
+    flush_test_replies();
+#endif
 
     /* 防御：NVIC 没开 USART1 全局中断时，溢出标志没人清，会一直置位。
        读 SR 再读 DR 即可清除；顺带统计，便于发现波特率不匹配。 */
