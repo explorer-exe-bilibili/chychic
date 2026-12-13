@@ -151,9 +151,9 @@ flowchart TD
         A1["enable_detection('blocks')\ngo_mm(30) → track() 沿黑线巡航"]
         A2["wait_block('yellow', min_width=0.10, seen=3)"]
         A3["approach_until('yellow', width_frac=0.30)\n比例视觉瞄准贴近"]
-        A4["push_arc(deg=90, v=0.10, w=0.45, sign=-1)\n右转圆弧将黄块推向赛道左侧"]
-        A5["arc_back_until_line(min=55°, bits=(3,))\n反向圆弧倒回，红外压线交回 track()"]
-        A6["wait_block('red') → approach_until('red')\n→ push_arc(sign=+1 左转推向右侧)\n→ arc_back_until_line(bits=(1,))"]
+        A4["push_arc(deg=90, v=0.10, w=0.45, sign=+1)\n左转圆弧将黄块推向赛道左侧"]
+        A5["arc_back_until_line(min=55°, bits=(1, 2))\n反向圆弧倒回，红外压线交回 track()"]
+        A6["wait_block('red') → approach_until('red')\n→ push_arc(sign=-1 右转推向右侧)\n→ arc_back_until_line(bits=(2, 3))"]
         A7["track() 稳线 0.8s → disable_detection('blocks')"]
         A1 --> A2 --> A3 --> A4 --> A5 --> A6 --> A7
     end
