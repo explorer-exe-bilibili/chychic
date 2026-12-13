@@ -65,8 +65,9 @@ _CALLBACK = ctypes.CFUNCTYPE(None, ctypes.POINTER(_Frame), ctypes.c_void_p)
 class UvcCamera:
     """和 vision.Camera 同样的接口：read() 返回 (最新帧, 帧序号)。
 
-    解码放在 libuvc 的回调线程里做，控制回路只拿成品 BGR 图，
-    和内置相机那条路完全一样，上层不用区分。
+    libuvc 回调线程只保存最新一帧的原始 MJPEG 字节，真正需要消费时才在
+    read() 里按需软解为 BGR 图：既避免 30fps 无效解码把手机 CPU 打满，
+    又保证视觉线程永远拿到最新一帧、不排队积压。
     """
 
     def __init__(
@@ -82,8 +83,10 @@ class UvcCamera:
 
         self._cv2 = cv2
         self._lock = threading.Lock()
-        self._frame: np.ndarray | None = None
+        self._raw_buf: bytes | None = None
         self._seq = 0
+        self._decoded_seq = 0
+        self._decoded_frame: np.ndarray | None = None
         self._decode_errors = 0
         self._frames_cb = 0
 
@@ -188,30 +191,47 @@ class UvcCamera:
 
     # -- libuvc 回调（跑在 libuvc 自己的线程里）--------------------------
     def _on_frame(self, frame_ptr, _user) -> None:
+        """libuvc 帧回调：仅拷贝压缩后的 MJPEG 字节，避免在 30fps 回调里做无效软解。"""
         frame = frame_ptr.contents
         if not frame.data or frame.data_bytes == 0:
             return
         self._frames_cb += 1
         try:
             buf = ctypes.string_at(frame.data, frame.data_bytes)
-            img = self._cv2.imdecode(np.frombuffer(buf, np.uint8), self._cv2.IMREAD_COLOR)
         except Exception:  # noqa: BLE001
             self._decode_errors += 1
             return
-        if img is None:
-            self._decode_errors += 1
-            return
         with self._lock:
-            self._frame = img
+            self._raw_buf = buf
             self._seq += 1
 
     # -- 对外接口 -------------------------------------------------------
     def read(self) -> tuple[np.ndarray | None, int]:
-        """返回 (最新帧, 帧序号)，和 vision.Camera 一致。"""
+        """按需解码并返回 (最新 BGR 帧, 帧序号)，和 vision.Camera 接口一致。
+
+        参数：
+            无。
+        返回：
+            (np.ndarray | None, int)：最新解码画面与递增帧号；无画面或解码失败返回 (None, 0)。
+        """
         with self._lock:
-            if self._frame is None:
-                return None, 0
-            return self._frame.copy(), self._seq
+            raw_buf = self._raw_buf
+            seq = self._seq
+        if raw_buf is None or seq == 0:
+            return None, 0
+        if seq == self._decoded_seq and self._decoded_frame is not None:
+            return self._decoded_frame, seq
+        try:
+            img = self._cv2.imdecode(np.frombuffer(raw_buf, np.uint8), self._cv2.IMREAD_COLOR)
+        except Exception:  # noqa: BLE001
+            self._decode_errors += 1
+            return self._decoded_frame, self._decoded_seq
+        if img is None:
+            self._decode_errors += 1
+            return self._decoded_frame, self._decoded_seq
+        self._decoded_frame = img
+        self._decoded_seq = seq
+        return img, seq
 
     @property
     def size(self) -> tuple[int, int, int]:

@@ -331,7 +331,7 @@ def test_api_turn_until_line() -> None:
 
 def test_api_corner_flow_helpers() -> None:
     """测试 api.seek_corner / advance_to_corner / turn_corner 三个流程封装。"""
-    assert api.CORNER_AXLE_OFFSET_MM == 150.0
+    expected_fwd = round(180.0 + float(api.CORNER_AXLE_OFFSET_MM) - float(api.CORNER_LATENCY_COMP_MM), 1)
     ctl = _FakeController()
     api.bind(ctl)
 
@@ -388,13 +388,13 @@ def test_api_corner_flow_helpers() -> None:
         for name, fn in saved.items():
             setattr(api, name, fn)
 
-    assert moved == 315.0, f"180 + 150 - 15 应为 315.0，实际 {moved}"
+    assert moved == expected_fwd, f"180 + axle - comp 应为 {expected_fwd}，实际 {moved}"
     assert turned == 88.0
     assert fallback_moved == 320.0
     assert calls[:7] == [
         ("track", 100.0),
         ("wait_corner", "right", 220.0, 0.52),
-        ("go_mm", 315.0, 0.1),
+        ("go_mm", expected_fwd, 0.1),
         ("turn_until_line", "right", 65.0, 105.0),
         ("track", 100.0),
         ("wait", 1.0),
@@ -498,10 +498,11 @@ def test_mission_start_b_corner_flow() -> None:
     assert detect_config.enabled("blocks") is False
     assert detect_config.enabled("line") is False
 
-    # 验证直角段关键动作顺序：wait_corner("right") -> go_mm(180 + 150 - 15 = 315.0) -> turn_until_line("right")
+    # 验证直角段关键动作顺序：wait_corner("right") -> go_mm(180 + axle - comp) -> turn_until_line("right")
+    expected_fwd = round(180.0 + float(api.CORNER_AXLE_OFFSET_MM) - float(api.CORNER_LATENCY_COMP_MM), 1)
     wc_idx = next(i for i, c in enumerate(calls) if c[0] == "wait_corner")
     assert calls[wc_idx] == ("wait_corner", "right", 220.0)
-    assert calls[wc_idx + 1] == ("go_mm", 315.0, 0.1)
+    assert calls[wc_idx + 1] == ("go_mm", expected_fwd, 0.1)
     assert calls[wc_idx + 2] == ("turn_until_line", "right", 65.0, 105.0)
 
 

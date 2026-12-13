@@ -44,14 +44,22 @@ bool app_comm_text_feed(comm_text_rx_t *rx, uint8_t byte, bool at_frame_boundary
 comm_text_command_t app_comm_text_parse(char *line);
 
 /**
- * 将左右轮的目标和实测速度（毫米/秒）与循迹原始/滤波状态格式化为一行。
- * raw_line_levels 的 bit0～bit4 对应 OUT1～OUT5，1 为高电平；
- * filtered_line_mask 为滤波归一化后的黑线位图（bit0 最左～bit4 最右）；
- * line_error 为平滑后的位置偏差；line_state 为循迹状态枚举值。
- * out/capacity 为输出缓冲及容量。返回可发送的字节数，容量不足时返回 0。
+ * app_comm_text_plot：将左右轮目标/实测速度（mm/s）与循迹原始/滤波状态格式化为一行文本。
+ * 采用整数定点转换输出两位小数，避免链接 _printf_float 占用大量 Flash。
+ * out/capacity：输出缓冲及容量；其余参数分别为轮速与循迹状态。
+ * 返回：写入字节数（不含结尾 NUL）；容量不足时返回 0。
  */
 size_t app_comm_text_plot(char *out, size_t capacity, float left_target, float left_actual,
                           float right_target, float right_actual, uint8_t raw_line_levels,
                           uint8_t filtered_line_mask, float line_error, uint8_t line_state);
+
+/**
+ * app_comm_text_format_pid：将左右轮速度环 PID 参数格式化为文本应答行。
+ * 使用整数定点格式化并自动去除小数尾随零，避免依赖浮点 printf。
+ * out/capacity：输出缓冲及容量；left/right：左右轮 PID 参数指针（不可为 NULL）。
+ * 返回：写入字节数（不含结尾 NUL）；参数无效或容量不足时返回 0。
+ */
+size_t app_comm_text_format_pid(char *out, size_t capacity, const pid_gains_t *left,
+                                const pid_gains_t *right);
 
 #endif

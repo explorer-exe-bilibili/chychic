@@ -31,9 +31,8 @@ COLOR_CN = {"green": "绿色", "darkblue": "深蓝色", "lightblue": "浅蓝色"
 RING_ORDER = "reversed"
 
 #: 单次 read() 花在「预处理变体」上的时间预算（毫秒）。
-#: 超了就直接放弃这一帧，别把视觉线程卡住；teleop 只在没拿到码时每
-#: QR_EVERY 帧调一次，所以偶尔多花几十毫秒是划算的。
-QR_BUDGET_MS = 80.0
+#: 控在 40ms 内避免手机端空画面持续烧 CPU；需要远距放大时在便宜变体之后兜底。
+QR_BUDGET_MS = 40.0
 
 #: 变体统一在这么宽的工作图上跑。1280x720 缩到 960x540，后面的 2 倍放大
 #: 也才 1920x1080，手机（cv2 4.5.4）扛得住。
@@ -249,8 +248,9 @@ class QRReader:
         def invert(_work, gray):
             return cv2.bitwise_not(gray)
 
+        # 先跑轻量的滤波与二值化变体，最后才用最耗时的 2x 放大（1080p）兜底，
+        # 避免画面无二维码时每帧都被 1080p INTER_CUBIC + QRCodeDetector 拉高负载。
         return [
-            ("up2x", up2x),
             ("blur3", blur3),
             ("otsu", otsu),
             ("ada31_5", adaptive(31, 5)),
@@ -258,6 +258,7 @@ class QRReader:
             ("ada31_10", adaptive(31, 10)),
             ("ada51_10", adaptive(51, 10)),
             ("inv", invert),
+            ("up2x", up2x),
         ]
 
     def _decode_multi(self, gray: np.ndarray) -> str | None:

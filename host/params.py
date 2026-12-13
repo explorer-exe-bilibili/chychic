@@ -95,6 +95,33 @@ LIFT_MAX_MM = 90
 #: 没实测之前，这个系数是唯一能让「转多少度」准起来的旋钮。
 TURN_GAIN = 1.0
 
+# ==========================================================================
+#  赛场高频微调参数（集中管理，也可在 params.json 中覆盖，换场地无需改剧本）
+# ==========================================================================
+
+#: B→C 90° 直角弯逼近与稳线时的下位机循迹速度（mm/s）
+CORNER_TRACK_SPEED_MM_S = 100.0
+#: B→C 直角弯地面标定触发距离（mm）
+CORNER_TRIGGER_DIST_MM = 220.0
+#: B→C 直角弯无地面标定时的兜底触发纵坐标下限（0~1）
+CORNER_TRIGGER_MIN_Y = 0.52
+#: 叉子前端（地面标定 0 点）到驱动轮轴心的距离（mm，实测值）
+CORNER_AXLE_OFFSET_MM = 130.0
+#: 视觉延迟与减速余量补偿（mm）
+CORNER_LATENCY_COMP_MM = 15.0
+#: 无地面标定时触发直角后默认直行对轴距离（mm）
+CORNER_FALLBACK_FORWARD_MM = 320.0
+
+#: C 区三环对准停车距离（环近边到车，mm，需在地面标定有效区 >=150mm）
+C_STOP_NEAR_MM = 250.0
+#: C 区对准后相对 STOP_NEAR_MM 扣减的放置偏置（mm），盲走距离 = C_STOP_NEAR_MM - C_PUSH_OFFSET_MM
+C_PUSH_OFFSET_MM = 17.0
+
+#: D 区入蓝色启停区无标定时的兜底补直行距离（mm）
+D_FINISH_EXTRA_MM = 120.0
+#: D 区至少沿双线走过该距离后才允许触发蓝区归位（mm）
+D_MIN_LANE_MM = 400.0
+
 
 def as_dict() -> dict:
     return {

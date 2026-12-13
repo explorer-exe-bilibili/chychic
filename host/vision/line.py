@@ -528,6 +528,7 @@ def detect_corner(
     roi_bottom: float = _CORNER_ROI_BOTTOM,
     threshold: int = 120,
     min_arm_ratio: float = _CORNER_MIN_ARM_RATIO,
+    max_work_width: int = 640,
 ) -> CornerDetection | None:
     """检测画面前方的赛道 90° 直角转弯（L 型拐角）。
 
@@ -542,15 +543,29 @@ def detect_corner(
         roi_bottom：检测区域底沿（画面高度比例，默认 0.80，避开底部车头黑块）。
         threshold：黑线绝对灰度上限（默认 120）。
         min_arm_ratio：水平折臂相对画面宽度的最小伸出比例（默认 0.18）。
+        max_work_width：内部检测工作图最大宽度（默认 640，1280×720 自动缩至 640×360 提速 3~4 倍）。
     返回：
         CornerDetection | None：检测到符合条件的直角时返回拐点详情，否则返回 None。
     """
     gray = _as_gray(frame_bgr)
     if gray is None:
         return None
-    full_h, w = gray.shape[:2]
-    if full_h < 40 or w < 40:
+    orig_h, orig_w = gray.shape[:2]
+    if orig_h < 40 or orig_w < 40:
         return None
+
+    if max_work_width > 0 and orig_w > max_work_width:
+        import cv2
+
+        scale_x = orig_w / float(max_work_width)
+        work_h = max(40, int(round(orig_h / scale_x)))
+        gray = cv2.resize(gray, (max_work_width, work_h), interpolation=cv2.INTER_AREA)
+        scale_y = orig_h / float(work_h)
+    else:
+        scale_x = 1.0
+        scale_y = 1.0
+
+    full_h, w = gray.shape[:2]
 
     y0 = int(np.clip(round(full_h * float(roi_top)), 0, full_h - 10))
     y1 = int(np.clip(round(full_h * float(roi_bottom)), y0 + 10, full_h))
@@ -630,15 +645,15 @@ def detect_corner(
     ang_score = float(np.clip(1.0 - abs(cand["angle_deg"] - 90.0) / 30.0, 0.0, 1.0))
     conf = float(np.clip(0.45 * arm_score + 0.30 * cov_score + 0.25 * ang_score, 0.0, 1.0))
 
-    full_x = x_c
-    full_y = float(y0) + y_c
-    half_w = 0.5 * w
+    full_x = x_c * scale_x
+    full_y = (float(y0) + y_c) * scale_y
+    half_w = 0.5 * float(orig_w)
     return CornerDetection(
         direction=str(cand["side"]),
         x=full_x,
         y=full_y,
-        x_frac=float(np.clip(full_x / float(w), 0.0, 1.0)),
-        y_frac=float(np.clip(full_y / float(full_h), 0.0, 1.0)),
+        x_frac=float(np.clip(full_x / float(orig_w), 0.0, 1.0)),
+        y_frac=float(np.clip(full_y / float(orig_h), 0.0, 1.0)),
         offset=float(np.clip((full_x - half_w) / max(1.0, half_w), -1.0, 1.0)),
         angle_deg=float(cand["angle_deg"]),
         arm_ratio=float(cand["arm_ratio"]),

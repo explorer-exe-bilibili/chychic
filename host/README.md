@@ -2,7 +2,7 @@
 
 本项目是基于 **STM32F103C8T6 下位机 + Python 上位机（视觉感知 / 闭环运动控制 / Web 遥控与调试）** 的竞赛智能小车上位机工程。
 
-> **架构流程图与详细算法说明**：请参阅同目录下的 [ARCHITECTURE.md](./ARCHITECTURE.md)（含 5 张 Mermaid 架构/算法流程图与完整数学原理推导），以及可直接预览/附带提交的矢量总图 [architecture_flowchart.svg](./architecture_flowchart.svg)。
+> **架构流程图与详细算法说明**：请参阅同目录下的 [ARCHITECTURE.md](./ARCHITECTURE.md)（含 5 张 Mermaid 架构/算法流程图与完整数学原理推导）、[API_REFERENCE.md](./API_REFERENCE.md)（`api.py` 全部剧本原语函数对照速查手册），以及可直接预览/附带提交的矢量总图 [architecture_flowchart.svg](./architecture_flowchart.svg)。
 
 ---
 
@@ -49,20 +49,21 @@ host/
 ├── mission.py                 # 【人工编写】比赛剧本：start_all / start_a / start_b / start_c / start_d
 ├── api.py                     # 【AI 封装】剧本原语库：运动控制、视觉伺服 align_three、直角弯、车道循迹、感知查询
 ├── api_errors.py              # 剧本控制异常（Stopped / Aborted），独立永不热加载以保证异常身份一致
-├── teleop.py                  # 主入口：50Hz 控制主循环、MissionLink 桥接、视觉线程、热加载、Web 控制台与调参页
+├── teleop.py                  # 主入口：50Hz 控制主循环、MissionLink 桥接、视觉线程、热加载、黑匣子与 HTTP 服务
+├── web_pages.py               # Web 前端页面模板（主遥控页 / 标定页 / 中期考核调试页，含视频预览开关与故障告警）
 ├── mcu.py                     # STM32 高层接口（IDLE / LINE_FOLLOW / MANUAL / ESTOP 模式与丝杆控制）
 ├── protocol.py                # 上下位机大端二进制协议与 CRC-16/CCITT-FALSE 编解码
 ├── link.py                    # 通信链路抽象：SerialLink（串口/TCP 桥）与 SimLink（无硬件仿真）
 ├── ble_link.py                # Windows/通用平台 BLE 蓝牙直连链路（asyncio 后台收发 + 自动重连）
 ├── android_ch340.py           # Android 端 USB CH340 串口直连驱动
 ├── imu.py                     # 手机 IMU 航向跟踪器（加速度计低通估重力轴 + 陀螺投影积分 + 静置零偏估计）
-├── params.py / params.json    # 全车实测物理参数（轮距、每米编码器脉冲、升降脉冲/mm 等，启动自动覆盖）
+├── params.py / params.json    # 全车实测物理参数与赛场高频微调参数（启动自动覆盖）
 ├── floor_calib.json           # 地面单应分式测距标定结果（底边归一化行号 → 真实毫米距离）
 ├── calibration_result.npz     # 相机内参与畸变系数标定结果（OpenCV 棋盘格标定）
-├── pid.py / line_follow.py    # 通用 PID 控制器与上位机单线循迹参考实现
 ├── start_teleop.ps1 / .bat    # Windows 一键启动脚本（自动扫描相机并打开 Web 控制台）
 ├── requirements.txt           # Python 依赖清单
 ├── README.md                  # 本工程说明文档
+├── API_REFERENCE.md           # api.py 剧本原语函数对照与速查手册
 ├── ARCHITECTURE.md            # 软件架构流程图（Mermaid）与详细算法思路说明
 ├── architecture_flowchart.svg # 独立高清晰度软件架构与算法总流程图（可直接预览/作为邮件附件）
 ├── vision/                    # 视觉感知子系统
@@ -149,7 +150,7 @@ python3 teleop.py --port sim --camera logs/output.mp4
 
 根据算法部分提交要求，打包提交时可直接包含以下内容：
 
-- [x] **代码工程文件**：完整 `host/`（及关联 `stm32/`）代码工程压缩包
+- [x] **代码工程文件**：完整 `host/` 上位机算法代码工程压缩包（下位机 STM32 代码单独审核，不包含在本包中）
 - [x] **软件架构流程图与详细算法思路**：
   - [ARCHITECTURE.md](./ARCHITECTURE.md)（包含 5 张结构化 Mermaid 流程图与完整算法文字说明，可在 Typora / VS Code 中直接导出为 PDF）
   - [architecture_flowchart.svg](./architecture_flowchart.svg)（独立矢量软件架构总流程图，浏览器直接打开即可查看或转存高清 PNG）

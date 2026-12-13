@@ -533,12 +533,16 @@ class BlockDetector:
         open_ksize: int = 3,
         close_ksize: int = 5,
         colors: tuple[str, ...] | None = None,
+        max_work_width: int = 640,
     ) -> None:
         self.min_area_frac = min_area_frac
         self.min_fill = min_fill
         self.max_aspect = max_aspect
         self.roi_top = roi_top
         self.colors = tuple(colors) if colors else tuple(COLOR_RANGES)
+        # 内部检测工作图最大宽度：1280x720 缩到 640x360 后像素量降为 1/4，
+        # HSV + 形态学耗时降约 3~4 倍，结果坐标自动换算回原图尺度。
+        self.max_work_width = int(max_work_width)
         self._open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_ksize, open_ksize))
         self._close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_ksize, close_ksize))
 
@@ -577,9 +581,22 @@ class BlockDetector:
         合并成一张 blue 掩膜找轮廓，一个蓝色物体只出一个框；再按轮廓内部
         蓝色像素的色相 H 中位数分深蓝/浅蓝（H 抗光照/阴影/曝光波动）。
         """
-        h, w = frame_bgr.shape[:2]
+        orig_h, orig_w = frame_bgr.shape[:2]
+        if self.max_work_width > 0 and orig_w > self.max_work_width:
+            scale_x = orig_w / float(self.max_work_width)
+            work_h = max(1, int(round(orig_h / scale_x)))
+            work_bgr = cv2.resize(
+                frame_bgr, (self.max_work_width, work_h), interpolation=cv2.INTER_AREA
+            )
+            scale_y = orig_h / float(work_h)
+        else:
+            work_bgr = frame_bgr
+            scale_x = 1.0
+            scale_y = 1.0
+
+        h, w = work_bgr.shape[:2]
         min_area = max(1, int(w * h * self.min_area_frac))
-        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+        hsv = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2HSV)
         masks = self._masks_from_hsv(hsv)
         found: list[Block] = []
 
@@ -655,6 +672,23 @@ class BlockDetector:
         found = _dedupe_blocks(found)
         found = [_recolor_blue(hsv, block) for block in found]
         found = _classify_blue_blocks(found, hsv)
+        if scale_x != 1.0 or scale_y != 1.0:
+            area_scale = scale_x * scale_y
+            found = [
+                Block(
+                    color=b.color,
+                    cx=b.cx * scale_x,
+                    cy=b.cy * scale_y,
+                    width=max(1, int(round(b.width * scale_x))),
+                    height=max(1, int(round(b.height * scale_y))),
+                    area=max(1, int(round(b.area * area_scale))),
+                    fill=b.fill,
+                    median_v=b.median_v,
+                    median_h=b.median_h,
+                    median_s=b.median_s,
+                )
+                for b in found
+            ]
         found.sort(key=lambda b: b.area, reverse=True)
         return found
 
@@ -675,10 +709,12 @@ class BlockDetector:
 
 
 def draw(frame_bgr: np.ndarray, blocks: list[Block]) -> np.ndarray:
-    """在画面上画出检测结果，调试和调参用。返回新图，不改原图。
+    """在画面上画出检测结果，调试和调参用。有目标时返回新图，不改原图；空列表直接返回原图省拷贝。
 
     标签只用 ASCII：cv2.putText 的 Hershey 字体画不出中文，写中文会变成方块。
     """
+    if not blocks:
+        return frame_bgr
     out = frame_bgr.copy()
     h, w = out.shape[:2]
     palette = {

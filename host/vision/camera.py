@@ -153,11 +153,15 @@ class Camera:
                 time.sleep(1.0 / max(1.0, self._video_fps))
 
     def read(self) -> tuple[np.ndarray | None, int]:
-        """返回 (最新帧, 帧序号)。帧序号用来判断视觉是否卡住。"""
+        """返回 (最新帧, 帧序号)。帧序号用来判断视觉是否卡住。
+
+        _loop 每次 cap.read() 都会产出新数组且不就地修改旧帧，下游也按只读使用，
+        因此直接返回引用避免 720p 每帧无意义整图拷贝。
+        """
         with self._lock:
             if self._frame is None:
                 return None, 0
-            return self._frame.copy(), self._seq
+            return self._frame, self._seq
 
     def close(self) -> None:
         self._alive = False

@@ -115,15 +115,18 @@ class TagDetector:
 
 
 def draw(frame, tags: list[Tag]):
-    """在画面上画出检测到的 tag（调试/网页预览用）。"""
+    """在画面上画出检测到的 tag（调试/网页预览用）。空列表直接返回原图，有目标时返回副本不改原图。"""
+    if not tags:
+        return frame
     import cv2
 
+    out = frame.copy()
     for tag in tags:
         pts = np.asarray(tag.corners, dtype=np.int32).reshape(-1, 1, 2)
-        cv2.polylines(frame, [pts], True, (0, 220, 255), 2)
+        cv2.polylines(out, [pts], True, (0, 220, 255), 2)
         x, y = int(tag.cx), int(tag.cy)
-        cv2.putText(frame, f"tag{tag.tag_id}", (x - 24, y + 22),
+        cv2.putText(out, f"tag{tag.tag_id}", (x - 24, y + 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
-        cv2.putText(frame, f"tag{tag.tag_id}", (x - 24, y + 22),
+        cv2.putText(out, f"tag{tag.tag_id}", (x - 24, y + 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1)
-    return frame
+    return out

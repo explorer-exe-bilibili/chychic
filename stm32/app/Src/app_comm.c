@@ -22,7 +22,6 @@
 #include "protocol.h"
 
 #include <math.h>
-#include <stdio.h>
 #include <string.h>
 
 /** 接收环形缓冲大小，字节。20Hz × 11 字节远小于此值，留足余量。 */
@@ -365,30 +364,31 @@ static uint16_t build_plot_telemetry(const motor_feedback_t *feedback_left,
     }
 
     size_t remaining = sizeof(s_tx_buf) - length;
-    int reply_length;
+    size_t reply_length = 0U;
     if (s_text_reply == TEXT_REPLY_PID) {
         pid_gains_t left = {0};
         pid_gains_t right = {0};
         (void)app_motor_get_speed_pid(MOTOR_LEFT, &left);
         (void)app_motor_get_speed_pid(MOTOR_RIGHT, &right);
-        /* 括号内的参数不会被网页识别为绘图用的数值。 */
-        reply_length = snprintf(out + length, remaining,
-                                "OK PID left kp(%.9g) ki(%.9g) kd(%.9g) "
-                                "right kp(%.9g) ki(%.9g) kd(%.9g)\n",
-                                (double)left.kp, (double)left.ki, (double)left.kd,
-                                (double)right.kp, (double)right.ki, (double)right.kd);
+        /* 括号内的参数不会被网页识别为绘图用的数值；使用定点格式化避免 _printf_float。 */
+        reply_length = app_comm_text_format_pid(out + length, remaining, &left, &right);
+        if (reply_length == 0U) {
+            return 0U;
+        }
     } else {
         static const char *const replies[] = {
             [TEXT_REPLY_PLOT_ON] = "OK PLOT ON\n",
             [TEXT_REPLY_INVALID] = "ERR INVALID COMMAND OR VALUE\n",
             [TEXT_REPLY_ESTOP] = "ERR ESTOP SEND !idle#\n",
         };
-        reply_length = snprintf(out + length, remaining, "%s", replies[s_text_reply]);
+        const char *reply_text = replies[s_text_reply];
+        reply_length = strlen(reply_text);
+        if (reply_length >= remaining) {
+            return 0U;
+        }
+        memcpy(out + length, reply_text, reply_length + 1U);
     }
-    if (reply_length < 0 || (size_t)reply_length >= remaining) {
-        return 0;
-    }
-    return (uint16_t)(length + (size_t)reply_length);
+    return (uint16_t)(length + reply_length);
 }
 
 /** now_ms 为当前毫秒计数。通过 DMA 发送到期的遥测，串口忙时跳过。 */

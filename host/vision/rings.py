@@ -337,6 +337,7 @@ class RingDetector:
         hold_seconds: float = 0.25,
         max_partial: int = 2,
         no_digits: bool = False,
+        fallback_interval: int = 2,
     ) -> None:
         self.target_short = int(target_short)
         self.downscale = None if downscale is None else float(downscale)
@@ -371,6 +372,9 @@ class RingDetector:
         self.hold_seconds = max(0.0, float(hold_seconds))
         self.max_partial = max(0, int(max_partial))
         self.no_digits = bool(no_digits)
+        # 梯度投票回退节流间隔：默认每 2 帧跑一次回退（第 1 帧必跑，兼容单帧离线测试），
+        # 连续寻环且画面无环时省掉一半回退算力。
+        self.fallback_interval = max(1, int(fallback_interval))
 
         self._clahe = cv2.createCLAHE(
             clipLimit=self.digit_clahe_clip, tileGridSize=(8, 8)
@@ -554,12 +558,20 @@ class RingDetector:
                 }
                 return [numbered_ring]
 
-        # ---- 5. 环组回退（数字全被遮挡或远景无字时） ----
-        t3 = time.monotonic()
-        fallback = self._fallback_rings(gray, debug)
-        debug["timings"]["fallback"] = (time.monotonic() - t3) * 1000.0
-        if fallback:
-            return fallback
+        # ---- 5. 环组回退（数字全被遮挡或远景无字时；连续空帧按 fallback_interval 隔帧节流） ----
+        run_fallback = (
+            self.fallback_interval <= 1
+            or self._calls <= 1
+            or (self._calls % self.fallback_interval == 1)
+        )
+        if run_fallback:
+            t3 = time.monotonic()
+            fallback = self._fallback_rings(gray, debug)
+            debug["timings"]["fallback"] = (time.monotonic() - t3) * 1000.0
+            if fallback:
+                return fallback
+        else:
+            debug["timings"]["fallback"] = 0.0
         if deduped and self.max_partial >= 1:
             ring = deduped[0][0]
             debug["mode"] = "digit_partial"
@@ -1768,7 +1780,9 @@ def _digit_ring_dict(ring: Ring | None, digit: _Digit) -> dict:
 
 
 def draw(frame_bgr: np.ndarray, rings: list[Ring]) -> np.ndarray:
-    """画出检测到的放置点，调试用。标签只用 ASCII。"""
+    """画出检测到的放置点，调试用。空列表直接返回原图避免无意义拷贝；标签只用 ASCII。"""
+    if not rings:
+        return frame_bgr
     out = frame_bgr.copy()
     width = out.shape[1]
 

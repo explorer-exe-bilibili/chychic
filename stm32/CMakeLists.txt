@@ -96,8 +96,8 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
 # Remove wrong libob.a library dependency when using cpp files
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 
-# Enable float formatting in newlib-nano for the UART plot and PID readback.
-target_link_options(${CMAKE_PROJECT_NAME} PRIVATE "LINKER:-u,_printf_float")
+# 串口文本绘图与 PID 回显已改为整数定点格式化（见 app_comm_text.c），
+# 不再链接 _printf_float，可节省约 14~20 KB Flash。
 
 # Add linked libraries
 target_link_libraries(${CMAKE_PROJECT_NAME}

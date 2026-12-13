@@ -76,6 +76,16 @@ static void test_plot_format(void) {
     assert(strcmp(line, expected) == 0);
     assert(app_comm_text_plot(line, length, 100.0f, 92.5f, -100.0f, -94.25f, 0x09U, 0x04U, -0.5f,
                               2U) == 0);
+
+    const pid_gains_t left = {.kp = 2.0f, .ki = 0.25f, .kd = 0.005f};
+    const pid_gains_t right = {.kp = 1.5f, .ki = 0.1f, .kd = 0.0f};
+    const char pid_expected[] =
+        "OK PID left kp(2) ki(0.25) kd(0.005) right kp(1.5) ki(0.1) kd(0)\n";
+    char pid_line[sizeof(pid_expected)];
+    size_t pid_len = app_comm_text_format_pid(pid_line, sizeof(pid_line), &left, &right);
+    assert(pid_len == sizeof(pid_expected) - 1U);
+    assert(strcmp(pid_line, pid_expected) == 0);
+    assert(app_comm_text_format_pid(pid_line, pid_len, &left, &right) == 0U);
 }
 
 /* 记录检录短帧回调收到的回复字节序列。 */
