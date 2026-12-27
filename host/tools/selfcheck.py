@@ -46,7 +46,9 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         fail("protocol", repr(exc))
 
-    for name in ("link", "mcu", "line_follow", "params", "pid", "imu"):
+    # line_follow / pid 是 STM32 固件 C 模块（stm32/app/Inc），host 侧已无同名
+    # Python 模块；精简代码删掉旧 host 文件后不应再把它们当作 host 必检项。
+    for name in ("link", "mcu", "params", "imu"):
         try:
             __import__(name)
             ok(name)
