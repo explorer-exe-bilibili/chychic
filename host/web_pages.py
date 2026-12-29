@@ -144,6 +144,9 @@ input[type=number]{width:78px;background:#0f1418;color:var(--text);
         <label class="muted" style="display:flex;align-items:center;gap:4px">
           <input type="checkbox" id="ringov" checked> 画环（只画实际用的三个）
         </label>
+        <label class="muted" style="display:flex;align-items:center;gap:4px">
+          <input type="checkbox" id="usegyro"> 使用陀螺仪转向（默认编码器）
+        </label>
       </div>
       <div class="row">
         <span class="muted" id="imuLine">IMU —</span>
@@ -168,9 +171,13 @@ input[type=number]{width:78px;background:#0f1418;color:var(--text);
         <button id="qrclr">清二维码</button>
         <button id="bbdump">导出黑匣子</button>
       </div>
-      <div class="row">
+      <div class="row wrap">
         <button id="lfon">基础循迹</button>
         <button id="lfoff">循迹停</button>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;"
+               title="手动循迹模式下连续脱线超时自动刹车，用相机在有限扇区内找回黑线">
+          <input type="checkbox" id="lfrec"> 脱线相机找线
+        </label>
       </div>
       <div class="msg" id="mmsg">改完 mission.py 保存，点「重新加载」即可，不用重启</div>
       <div class="note" id="mnote"></div>
@@ -606,6 +613,8 @@ function drawLF() {
 const MODE_CN = { 0: '空闲', 1: '循迹', 2: '手动', 3: '急停' };
 
 let stateInFlight = false;
+let gyroUpdating = false;
+let lfRecUpdating = false;
 async function pollState() {
   if (document.hidden || stateInFlight) return;
   stateInFlight = true;
@@ -620,7 +629,11 @@ async function pollState() {
     if (s.lf) pushLF(s.lf);
     showFaults(s.faults);
     showVision(s.vision);
-    showImu(s.imu);
+    showImu(s.imu, s.use_gyro);
+    const lfrec = $('lfrec');
+    if (lfrec && typeof s.lf_recover === 'boolean' && !lfRecUpdating) {
+      lfrec.checked = s.lf_recover;
+    }
     showMission(s.mission);
     showLift(s.lift);
   } catch (e) {
@@ -646,12 +659,33 @@ function showVision(x) {
   el.className = 'muted';
 }
 
-function showImu(im) {
+function showImu(im, useGyro) {
   const el = $('imuLine');
-  if (!im) { el.textContent = 'IMU —（电脑直连时用编码器转向）'; el.className = 'muted'; return; }
-  el.textContent = `IMU 航向 ${im.yaw.toFixed(1)}°  年龄 ${im.age.toFixed(2)}s  零偏 ${im.bias_dps.toFixed(2)}°/s`
-    + (im.ready ? '' : '（不可用）');
-  el.className = 'muted ' + (im.ready ? 'ok' : 'warn');
+  const cb = $('usegyro');
+  if (cb && typeof useGyro === 'boolean' && !gyroUpdating) {
+    cb.checked = useGyro;
+  }
+  const wantGyro = Boolean(useGyro);
+  if (!im) {
+    el.textContent = 'IMU —（转向：编码器）';
+    el.className = 'muted';
+    return;
+  }
+  if (im.age === null || im.age === undefined || im.age >= 1e6) {
+    el.textContent = 'IMU 未收到数据（转向：编码器）';
+    el.className = 'muted warn';
+    return;
+  }
+  let modeTxt;
+  if (!wantGyro) {
+    modeTxt = '（转向：编码器）';
+  } else if (im.ready) {
+    modeTxt = '（转向：陀螺仪）';
+  } else {
+    modeTxt = '（陀螺仪不可用，退回编码器）';
+  }
+  el.textContent = `IMU 航向 ${im.yaw.toFixed(1)}°  年龄 ${im.age.toFixed(2)}s  零偏 ${im.bias_dps.toFixed(2)}°/s${modeTxt}`;
+  el.className = 'muted ' + ((wantGyro && !im.ready) ? 'warn' : (im.ready ? 'ok' : 'warn'));
 }
 
 function showFaults(f) {
@@ -723,13 +757,33 @@ $('bbdump').onclick = async () => {
   } catch (e) { mmsg.textContent = '断连'; }
 };
 $('lfon').onclick = async () => {
-  try { await fetch('/lf/start', { method: 'POST' }); mmsg.textContent = '基础循迹已开启（下位机）'; }
-  catch (e) { mmsg.textContent = '断连'; }
+  try {
+    const r = await (await fetch('/lf/start', { method: 'POST' })).json();
+    mmsg.textContent = r.ok
+      ? (r.lf_recover ? '保护循迹已开启（脱线自动相机找线）' : '基础循迹已开启（下位机）')
+      : ('开启失败：' + (r.msg || '未知错误'));
+  } catch (e) { mmsg.textContent = '断连'; }
 };
 $('lfoff').onclick = async () => {
   try { await fetch('/lf/stop', { method: 'POST' }); mmsg.textContent = '循迹已停'; }
   catch (e) { mmsg.textContent = '断连'; }
 };
+if ($('lfrec')) {
+  $('lfrec').onchange = async () => {
+    lfRecUpdating = true;
+    try {
+      const on = $('lfrec').checked ? 1 : 0;
+      const r = await (await fetch('/lf/recover?on=' + on, { method: 'POST' })).json();
+      mmsg.textContent = r.ok
+        ? (r.lf_recover ? '已开启：循迹脱线自动相机找线' : '已关闭：仅使用下位机循迹')
+        : ('切换失败：' + (r.msg || '未知错误'));
+    } catch (e) {
+      mmsg.textContent = '断连';
+    } finally {
+      lfRecUpdating = false;
+    }
+  };
+}
 
 /* ---------------- 升降 ---------------- */
 document.querySelectorAll('[data-lift]').forEach(b => {
@@ -790,6 +844,24 @@ if (ringov) {
   ringov.onchange = async () => {
     try { await fetch('/overlay?rings=' + (ringov.checked ? 1 : 0), {method: 'POST'}); }
     catch (e) {}
+  };
+}
+
+// 陀螺仪转向开关：默认关（用编码器），勾选后服务端切到 gyro
+const usegyro = $('usegyro');
+if (usegyro) {
+  usegyro.onchange = async () => {
+    gyroUpdating = true;
+    try {
+      const resp = await fetch('/imu/gyro?on=' + (usegyro.checked ? 1 : 0), {method: 'POST'});
+      if (resp.ok) {
+        const d = await resp.json();
+        usegyro.checked = Boolean(d.use_gyro);
+      }
+    } catch (e) {
+    } finally {
+      gyroUpdating = false;
+    }
   };
 }
 let recActive = null, recChunks = [], recStartT = 0, recTimerId = 0, recRafId = 0;

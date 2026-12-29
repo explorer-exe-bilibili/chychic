@@ -45,6 +45,12 @@ class YawTracker:
         """喂一拍 IMU。imu 要有 ax/ay/az/gx/gy/gz/tick_ms。"""
         import numpy as np
 
+        tick_ms = int(imu.tick_ms)
+        # 主循环每 20ms 会重复读取同一份 link.imu；旧帧直接跳过，
+        # 防止断流后假刷新 _updated 导致假在线超时，并避免旧样本灌满零偏缓冲。
+        if self._t_ms is not None and tick_ms == self._t_ms:
+            return
+
         acc = np.array([imu.ax, imu.ay, imu.az], dtype=float)
         gyr = np.array([imu.gx, imu.gy, imu.gz], dtype=float)
         mag = float(np.linalg.norm(acc))
@@ -66,11 +72,11 @@ class YawTracker:
         rate = float(np.dot(gyr, self._g))
 
         if self._t_ms is not None:
-            dt = ((int(imu.tick_ms) - self._t_ms) & 0xFFFFFFFF) / 1000.0
+            dt = ((tick_ms - self._t_ms) & 0xFFFFFFFF) / 1000.0
             # 间隔合理才积分：断线/重启时 dt 会跳变，别把垃圾积进去
             if 0.0 < dt < 0.4:
                 self._yaw += math.degrees((rate - self.bias) * dt) * self.sign
-        self._t_ms = int(imu.tick_ms)
+        self._t_ms = tick_ms
         self._updated = time.monotonic()
 
         # 静置时估零偏：角速度很小就攒样本

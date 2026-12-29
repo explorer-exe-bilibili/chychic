@@ -33,7 +33,7 @@ flowchart TB
         direction TB
         A_MOTION["基础闭环运动：go / go_mm / track / turn_left / turn_right / push_arc / arc_back_until_line"]
         A_SERVO["视觉伺服核心：_servo 通用回充状态机 / align_three 三点几何对准 / align_material / align_ring"]
-        A_NAV["复合导航原语：seek_corner + advance_to_corner + turn_corner / follow_lanes / follow_vision"]
+        A_NAV["复合导航原语：seek_corner + advance_to_corner + turn_corner / rejoin_line / track_guarded / follow_lanes"]
         A_PERCEPT["感知与防抖查询：wait_qr / wait_block / wait_material / wait_corner / rings / ir / dist_of"]
         A_SAFE["安全中断协议：alive() 轮询打断 + AlignResult 结构化失败原因 + api_errors.Stopped/Aborted"]
     end
@@ -166,7 +166,7 @@ flowchart TD
         B2["机位平移对正：turn_left(90) → go_mm(-300)\n→ turn_right(90) → go_mm(350) → turn_left(90)\n使三个托盘横向正对车头 (间距 150mm)"]
         B3["前进搜索 wait_material(within_mm=400)\n→ align_three('material', colors=targets, near_mm=20)\n三点几何同时对准三缺口"]
         B4["慢速进叉 go_mm(180, v=0.03) → stop()\ndisable_detection('blocks')"]
-        B5["丝杆抬升 lift_to(50) + lift_wait(10.0)\narc_back_until_line 回正黑线"]
+        B5["丝杆抬升 lift_to(50) + lift_wait(20.0)\narc_back_until_line(min=45°, bit2防圆环) 失败自动 rejoin_line 兜底"]
         B6["enable_detection('line') 视觉直角三步过弯：\n1. seek_corner('right') 低速寻直角\n2. advance_to_corner() 地面测距直行对转轴\n3. turn_corner('right') 盲转65°+中红外抓新线稳线\ndisable_detection('line')"]
         B1 --> B2 --> B3 --> B4 --> B5 --> B6
     end
@@ -181,7 +181,7 @@ flowchart TD
         C4{"对准是否成功?"}
         C5["编码器直行盲走 PUSH_MM (233mm) 至放置点\nstop() → disable_detection('rings')"]
         C6["丝杆降落 lift_to(0) + lift_wait(10.0) + wait(5)\n倒车脱叉 go_mm(-200) → turn_right(90)"]
-        C7["go_mm(280) → arc_back_until_line 回线稳车"]
+        C7["绕出物料后 turn_corner(right, stop_after=True)\n未压线自动 rejoin_line 找回 C→D 单黑线"]
         C1 --> C2 --> C3 --> C4
         C4 -->|"成功 (ok)"| C5 --> C6 --> C7
         C4 -->|"失败 (close_misaligned/lost/timeout)"| C_FAIL(["安全停车退出，不强行前冲"])
@@ -277,6 +277,9 @@ flowchart TD
   - `imu.py::YawTracker` 用低通滤波后的加速度计向量估计真实重力竖直轴 $\hat{g}$，将三维陀螺仪角速度投影至竖直轴 $\omega_z = \vec{\omega} \cdot \hat{g}$ 积分航向，手机斜装也能精准测角；上电静置攒 400 样本自动消除零漂；首次转向若发现方向与命令相反自动翻转 `sign`。
   - 当电脑 BLE 直连无手机 IMU 时，`turn_sensor()` 自动无缝回退至编码器差速闭环，剧本零修改。
 - **A 区圆弧推块与回线（`push_arc` + `arc_back_until_line`）**：原地转无法给方块施加横向位移，因此以带线速度的圆弧切入推离赛道；推完后反向倒退圆弧，转够最小角度 `min_deg` 避免被旧线误触发，一旦指定红外通道压线即刻停车并 `track()` 交还下位机循迹。
+- **抗干扰视觉限角找线上线（`rejoin_line` + `track_guarded`）**：
+  - 针对 B 区抓完物料回线（防左下圆环误触）、C→D 盲走绕料回线偏移、以及网页手动基础循迹勾选「脱线相机找线」（`/lf/recover`）时的脱线自救，构建三阶段纯编码器闭环：**① 临时开启 `"line"` 开关并在 `±max_deg`（默认 90°~110°，杜绝 180° 掉头逆行）内脉冲慢扫防模糊 → ② 视觉伺服引导低速前进逼近黑胶带（黑线滑出画面底部盲区时慢补最多 150mm） → ③ 五路红外连续确认压线后交还下位机低速稳线，退出自动还原检测开关**。
+  - 视觉底座 `vision/line.py::detect_line_band` 先裁 ROI 再单次缩放到 320px 宽（电脑 ~2.2ms、手机 ~7~12ms），结合单带宽度、圆环分叉行拒识、左右双侧亮白底对比度与低色度无彩色校验，彻底过滤圆环、数字 `1/2/3`、夹持中的彩色物料与场外贴边黑缝。
 - **B→C 视觉直角三步闭环（`seek_corner` → `advance_to_corner` → `turn_corner`）**：
   1. 低速循迹逼近，需连续 3 个**不同视觉帧号 `seq`** 均检测到有效右直角且进入触发距离（`≤ 220mm` 或兜底 `y_frac ≥ 0.52`），避免缓存帧重复计数；
   2. 按公式 `forward_mm = dist + AXLE_OFFSET(150mm) - LATENCY_COMP(15mm)` 用 `go_mm` 精确将驱动轮轴心送至直角交点正上方；
@@ -300,7 +303,7 @@ flowchart LR
     SW -->|"qr=True\n(每5帧且未扫码)"| M_QR["QRReader 多级变体链\n原图 → 四边形透视矫正\n→ 2x放大/高斯/Otsu/自适应阈值\n(80ms 时间预算)"]
     SW -->|"blocks=True"| M_BLK["BlockDetector\n双段红色HSV合并\n+ 蓝区合并后按轮廓内H中位数\n稳定区分深蓝/浅蓝\n+ 面积/填充率/贴边过滤"]
     SW -->|"rings=True"| M_RNG["RingDetector\n1. 白纸低色度数字锚点\n2. 40射线最内连续环带径向验证\n3. 多角度/压缩比 24x24 模板认号\n4. 三点共线等距+EMA / 梯度投票回退"]
-    SW -->|"line=True"| M_LN["LineDetector\n1. 下半ROI自适应阈值质心+曲率\n2. detect_corner L型直角四重校验\n(主干/横臂/65~115°/压线/断头白底)"]
+    SW -->|"line=True"| M_LN["LineDetector\n1. detect_line_band 320px抗干扰黑带(排圆环/物料/贴边)\n2. detect_corner L型直角四重校验\n(主干/横臂/65~115°/压线/断头白底)"]
     SW -->|"lanes=True"| M_LANE["detect_dual_lanes\n自适应Canny + 跳过车头黑块\n+ 逐行暗带追踪 + 鲁棒曲线拟合内沿\n+ 自适应参考行 + 上半画面前瞻"]
     SW -->|"tags=True"| M_TAG["TagDetector\nArUco tag36h11 + 亚像素角点精修"]
 
@@ -327,6 +330,6 @@ flowchart LR
 | **二维码 `qr.py`** | 手机屏幕反光、摩尔纹、斜拍导致 OpenCV 直接解码失败 | 从廉价到昂贵的渐进预处理链（原图 → 定位四边形透视拉正 2x → 降采样 960 宽后依次尝试放大、高斯去摩尔纹、Otsu、多窗口自适应二值化），设置 80ms 预算不卡线程；支持官方规则映射顺序配置 `RING_ORDER`。 |
 | **物块检测 `blocks.py`** | 暖白灯光下 RGB 失效；深蓝/浅蓝光照下亮度反光易混淆；高处横幅/背景误检 | 全 HSV 检测 + 红色跨 0° 双段掩膜合并；先合并蓝色掩膜避免单物体出双框，再计算轮廓内部蓝色像素 **H 色相中位数**区分深浅蓝（对乘性照度与白光反光不敏感）；支持 Web 标定页现采 `color_calib.json` 覆盖。 |
 | **圆环识别 `rings.py`** | 彩色物料顶孔易被霍夫圆误认；水磨石地面斑点拉爆外半径；斜视压缩+部分遮挡 | ① 利用白纸外围低色度（chroma ≤ 52）直接从源头剔除彩色物料顶孔；② 沿 40 方向径向找暗谷并聚类取**最内侧连续环带簇**，切掉靶标外地面噪声，辅以象限覆盖与对径成对校验排除偏心点；③ 预生成 -24°~+24°、0.7~1.5 横向压缩比的 24×24 归一化数字模板，单次矩阵乘（<0.03ms）实现 1/2/3 联合认号；④ 极模糊时自动回退至低分辨率梯度投票。 |
-| **直角弯 `line.py::detect_corner`** | 普通拐角容易把大圆弧、十字路口或车头阴影误认为 90° 直角 | ROI 避开底部车头与顶部场外 → 提取底部连通竖直黑线主干 → 分解主干直线与水平折臂直线 → 四重校验：**夹角 65°~115°**、**交点落在黑线连通域上**（排除圆弧）、**交点正上方为干净白底**（排除直线/十字）、**另一侧无等长横臂**（排除 T 路口）。 |
+| **直角弯与抗干扰黑带 `line.py`** | 普通拐角容易把大圆弧、十字路口或车头阴影误认为 90° 直角；脱线找线时易误认圆环、数字、彩色物料与贴边黑缝 | 直角弯：ROI 避开底部车头与顶部场外 → 底部连通竖直黑线主干 + 横臂四重校验（夹角 65°~115°、交点压线、上方白底断头、排除 T 路口）。抗干扰黑带 `detect_line_band`：先裁 ROI 缩至 320px 宽 → 宽度过滤 + 分叉行拒识圆环 + 左右双侧亮白底拒识贴边黑缝 + 低色度校验拒识彩色物料。 |
 | **双边陡弯 `line.py::detect_dual_lanes`** | D 区窄走廊急弯单边出画面、底部车体黑块遮挡、断档误拼曲线 | 向量化跳过底部车体暗行 → 自适应 Canny + 逐行提取黑带内沿 → 向上追踪最长连续段做鲁棒曲线拟合 → 自底向上搜索合法双边参考行（间距 0.15~0.69），失败则保留更强单边，同时提取上半画面中距前瞻中心供急弯提前切入。 |
 | **地面测距 `distance.py`** | 相机 35° 斜装时，传统宽度小孔测距存在斜距缩短与画面边缘径向虚胖误差 | 通过 3 点实测标定最小二乘拟合分式单应映射 $D = \frac{a v + b}{c v + 1}$（$v$ 为目标触地底边归一化行号），将相机高度、俯角与畸变全部隐式吸收，仅在标定有效区间内输出，越界自动返回 `None` 触发安全回退。 |

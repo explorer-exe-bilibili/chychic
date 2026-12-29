@@ -29,8 +29,7 @@ def main() -> int:
     ap.add_argument("--video", required=True)
     ap.add_argument("--sheet", default="lane_sheet.png", help="对比图输出路径")
     ap.add_argument("--samples", type=int, default=6, help="对比图抽几帧")
-    ap.add_argument("--threshold", type=int, default=90, help="灰度阈值")
-    ap.add_argument("--fixed", action="store_true", help="改用固定阈值（默认自适应）")
+    ap.add_argument("--threshold", type=int, default=120, help="黑胶带灰度上限")
     ap.add_argument("--max-frames", type=int, default=0, help="只处理前 N 帧（0=全部）")
     args = ap.parse_args()
 
@@ -46,9 +45,9 @@ def main() -> int:
     limit = total if args.max_frames <= 0 else min(total, args.max_frames)
 
     print(f"视频 {w}x{h}  {fps:.1f}fps  {total} 帧（约 {total / fps:.1f}s）")
-    print(f"检测器 阈值={args.threshold}  自适应={not args.fixed}\n")
+    print(f"抗干扰黑带检测器 灰度上限={args.threshold}\n")
 
-    det = LineDetector(threshold=args.threshold, use_adaptive=not args.fixed)
+    det = LineDetector(threshold=args.threshold)
     pick = {int(limit * i / max(1, args.samples - 1) / 1) for i in range(args.samples)}
     pick = {min(p, limit - 1) for p in pick}
 

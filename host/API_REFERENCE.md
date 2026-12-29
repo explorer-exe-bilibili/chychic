@@ -15,12 +15,12 @@
 | :--- | :--- | :--- |
 | **一、系统控制与日志** | `alive` / `note` / `log` / `Stopped` / `Aborted` | 全程 |
 | **二、视觉开关（`mission.py`）** | `set_detection` / `enable_detection` / `disable_detection` / `detection_state` | 进/出各区 |
-| **三、基础运动与编码器** | `go` / `stop` / `track` / `wait` / `go_mm` / `enc` / `moved_mm` / `turned_deg` | 全程 |
-| **四、转向、圆弧与 IMU** | `turn_left` / `turn_right` / `turn_until_line` / `push_arc` / `arc_back_until_line` / `yaw_deg` / `yaw_ready` / `reset_yaw` / `turn_sensor` | 启动区 / A / B / C |
+| **三、基础运动与编码器** | `go` / `stop` / `track` / `track_until_turn` / `track_guarded` / `wait` / `go_mm` / `enc` / `moved_mm` / `turned_deg` | 全程 |
+| **四、转向、圆弧与回线** | `turn_left` / `turn_right` / `turn_until_line` / `push_arc` / `arc_back_until_line` / `rejoin_line` / `yaw_deg` / `yaw_ready` / `reset_yaw` / `turn_sensor` | 启动区 / A / B / C |
 | **五、视觉接近与三点对准** | `approach_until` / `align_three` / `AlignResult` | A 区推块 / B 区抓料 / C 区放环 |
 | **六、丝杆升降** | `lift_ready` / `lift_to` / `lift_wait` | B 区抬升 / C 区降落 |
 | **七、二维码与目标等待** | `qr` / `reset_qr` / `wait_qr` / `blocks` / `find_block` / `wait_block` / `wait_material` / `rings` | 启动区 / A / B / C |
-| **八、90° 视觉直角弯** | `seek_corner` / `advance_to_corner` / `turn_corner` / `corner` / `wait_corner` / `line` | B→C 直角弯 |
+| **八、90° 视觉直角弯与黑带找线** | `seek_corner` / `advance_to_corner` / `turn_corner` / `corner` / `wait_corner` / `line_band` / `rejoin_line` | B→C 直角弯 / 脱线回线 |
 | **九、D 区双边车道与入框** | `lanes` / `finish_zone` / `wait_lanes` / `follow_lanes` / `enter_finish_zone` | D 区陡弯与终点蓝框 |
 | **十、红外与原始快照** | `ir` / `ir_bits` / `on_line` / `snapshot` | 过线/交接判断 |
 
@@ -58,6 +58,8 @@
 | `go` | `go(v, w=0.0)` | 设定期望线速度 `v`（m/s）与角速度 `w`（rad/s，左正右负），立即返回并由 50Hz 主循环持续下发。 | 车会一直按此速度走，直到再调 `go` / `stop` / `track`。 |
 | `stop` | `stop()` | 立即停车（下位机切 `IDLE`）。 | `None` |
 | `track` | `track(speed_mm_s=None)` | 切回 **STM32 下位机五路红外自主循迹**。`speed_mm_s` 合法范围 20~400 mm/s，`None` 用默认速度。 | 非阻塞，下位机持续自己循迹直到你调用 `stop()` / `go()` / `go_mm()`。 |
+| `track_until_turn` | `track_until_turn(deg=70.0, direction='right', speed_mm_s=None, min_mm=250.0, max_mm=1300.0, after_mm=0.0, timeout=20.0, gyro=None, stop_after=False)` | **按净转角+里程门控的下位机循迹**（如 A→B 绕过右下 90° 圆弧弯）：直道微调正负抵消不累加，仅真实过弯时达标；含最小/最大里程与超时兜底，替代不安全的固定 `wait`。 | `(实际净转角_度, 实际里程_mm)` |
+| `track_guarded` | `track_guarded(speed_mm_s=None, lost_sec=0.7, max_deg=105.0, max_retries=2, duration=None, stop_after=False)` | **带脱线相机找线保护的下位机循迹**：红外连续全白超过 `lost_sec` 秒立刻刹车（防下位机寻线前冲），按脱线前偏向调用 `rejoin_line` 找回黑线再恢复循迹。⚠️ 严禁用于 D 区入口等刻意脱线段。 | `True`（完成 `duration`）/ `False`（连续恢复失败已停车）；网页勾选「脱线相机找线」后点「基础循迹」即运行此函数。 |
 | `wait` | `wait(sec)` | 可打断延时 `sec` 秒（内部每 20ms 查 `alive()`，主循环照常发包不触发看门狗）。 | `None` |
 | `go_mm` | `go_mm(mm, v=0.15, w=0.0, tol_mm=6.0, timeout=None)` | **编码器闭环定距直行**：`mm > 0` 前进、`mm < 0` 后退。末端 60mm 自动减速，`w=0` 时自动启用编码器直行航向纠偏。 | 返回实际走过的带符号毫米数 `float`。 |
 | `enc` | `enc()` | 读取左右轮当前累计编码器计数。 | `(enc_l, enc_r)` |
@@ -66,9 +68,9 @@
 
 ---
 
-## 四、转向、圆弧推块与 IMU 航向
+## 四、转向、圆弧推块与回线
 
-> `turn_left` / `turn_right` / `turn_until_line` 在手机 IMU 在线时自动走**陀螺仪闭环**（不怕打滑），电脑 BLE 直连无 IMU 时自动退回**编码器闭环**，剧本无需改动。
+> 默认 `params.TURN_SENSOR = "encoder"`，转向统一走**编码器闭环**（零延迟、不受手机支架惯性晃动影响）；若在 WebUI 手动开启陀螺仪且手机 IMU 在线，则 `turn_left` / `turn_right` / `turn_until_line` 切至陀螺仪闭环。
 
 | 函数 | 签名与默认参数 | 作用说明 | 返回值 |
 | :--- | :--- | :--- | :--- |
@@ -76,7 +78,8 @@
 | `turn_right` | `turn_right(deg=90.0, w=0.9, timeout=None)` | 原地右转指定角度（度），快到位自动减速。 | 实际转过角度 `float`（度） |
 | `turn_until_line` | `turn_until_line(direction='right', min_deg=65.0, max_deg=105.0, w=0.8, timeout=None, handover=True, bits=(2,), need_all=False, gyro=None)` | 原地转向过弯：前 `min_deg` 忽略红外避开旧线，超过后降速搜线，红外 `bits` 压到新直道立刻停转，若 `handover=True` 直接 `track()` 稳线。 | 实际转过角度 `float` |
 | `push_arc` | `push_arc(deg=100.0, v=0.2, w=0.9, sign=1.0, timeout=None)` | **A 区推方块专用**：边前进边转圆弧（`sign=+1` 左转把方块推向右侧，`sign=-1` 右转把方块推向左侧），转够 `deg` 度停。 | 实际转过角度 `float` |
-| `arc_back_until_line` | `arc_back_until_line(min_deg=90.0, max_deg=100.0, sign=1.0, v=-0.16, w=0.9, timeout=None, handover=True, bits=(2,), need_all=False)` | 推块/抓料后的**反向圆弧回正**：按 `-sign` 方向倒转，转够 `min_deg` 且红外 `bits` 压线就立刻停并交回 `track()`。 | 实际回正角度 `float` |
+| `arc_back_until_line` | `arc_back_until_line(min_deg=90.0, max_deg=100.0, sign=1.0, v=-0.16, w=0.9, timeout=None, handover=True, bits=(2,), need_all=False, confirm_ticks=1, max_active=5)` | 推块/抓料后的**反向圆弧回正**：按 `-sign` 方向倒转，转够 `min_deg` 且红外 `bits` 压线即停。`confirm_ticks` 为连续确认拍数（默认 1 不漏线，B 区低速可用 2）；`max_active` 可过滤 4~5 路大片黑块（如传 3）。 | 实际回正角度 `float` |
+| `rejoin_line` | `rejoin_line(direction='auto', max_deg=110.0, search_w=0.50, approach_v=0.08, max_approach_mm=420.0, blind_mm=150.0, min_conf=0.30, bits=(0,1,2,3,4), confirm_ticks=2, max_active=3, stabilize_sec=0.6, stabilize_speed_mm_s=80.0, handover=True, timeout=12.0)` | **视觉限角找线上线（纯编码器控角）**：临时打开 `"line"` 开关（退出自动还原）→ 在 `±max_deg` 内脉冲慢扫找抗干扰黑胶带（防模糊与 180° 逆行）→ 原地对中 → 视觉引导前进压线（含近端盲区续行 `blind_mm`）→ 交还 `track()` 稳线。用于 B 区/C→D 回线兜底与 `track_guarded`。 | `True`（已压线）/ `False`（未找到或超时，已停车） |
 | `yaw_deg` | `yaw_deg()` | 读取手机陀螺仪积分航向（度，左转为正）；无 IMU 恒为 0。 | `float` |
 | `yaw_ready` | `yaw_ready(max_age=0.3)` | 判断手机 IMU 是否在线且数据新鲜（可用于闭环转向）。 | `bool` |
 | `reset_yaw` | `reset_yaw(deg=0.0)` | 将当前航向重置为 `deg`（启动区归零用）。 | `None` |
@@ -124,7 +127,7 @@ if not res:
 | `blocks` | `blocks(color=None, min_width=0.0)` | 读取当前帧所有色块列表（按面积从大到小）；可按颜色和最小宽度比例过滤。 | `list[dict]`（含 `color/cx/cy/width/height/offset/bottom`） |
 | `find_block` | `find_block(*colors, min_width=0.0, max_offset=None)` | 挑出当前帧最宽的符合条件色块；`max_offset` 可屏蔽画面边角杂物。 | `dict | None` |
 | `wait_block` | `wait_block(*colors, min_width=0.0, seen=1, timeout=20.0, max_offset=None)` | **A 区寻块**：等待指定颜色连续 `seen` 帧出现（防闪烁误触发）。 | 命中的色块 `dict` 或 `None` |
-| `wait_material` | `wait_material(color=None, within_mm=None, min_width=0.0, seen=3, timeout=20.0)` | **B 区寻料**：等待指定颜色（可传颜色元组）进入地面标定距离 `within_mm` 且连续命中 `seen` 帧。 | 命中的物料 `dict` 或 `None` |
+| `wait_material` | `wait_material(color=None, within_mm=None, min_width=0.0, seen=3, timeout=20.0, max_width=None, min_aspect=None)` | **B 区寻料**：等待指定颜色（可传颜色元组）进入地面标定距离 `within_mm` 且连续命中 `seen` 帧；可选 `max_width` / `min_aspect` 过滤大片或扁平蓝色地面误检。 | 命中的物料 `dict` 或 `None` |
 | `rings` | `rings()` | 读取当前帧圆环靶标列表（已带地面标定距离 `dist` 和模板认号 `number`）。 | `list[dict]`（含 `number/cx/cy/radius/circles/score/offset/dist`） |
 
 ---
@@ -138,7 +141,7 @@ if not res:
 | `turn_corner` | `turn_corner(direction='right', min_deg=65.0, max_deg=105.0, w=0.8, bits=(2,), stabilize_sec=1.0, stabilize_speed_mm_s=100.0, stop_after=True)` | **第 3 步**：调用 `turn_until_line` 原地转过直角并用中红外抓新线，再低速稳线 `stabilize_sec` 秒。 | 实际转过角度 `float`（度） |
 | `corner` | `corner(direction=None, min_conf=0.0)` | 读取最新一帧的直角拐角检测结果（不等待）。 | `dict | None` |
 | `wait_corner` | `wait_corner(direction='right', within_mm=220.0, min_y=0.5, min_conf=0.35, seen=3, timeout=20.0)` | `seek_corner` 底层等待函数：只对递增视觉帧号 `seq` 计数防重复。 | `dict | None` |
-| `line` | `line()` | 读取视觉黑线横向偏移（-1~+1）与置信度。 | `(offset | None, conf)` |
+| `line_band` | `line_band(min_conf=0.30)` | 读取最新一帧**抗干扰黑胶带**检测结果（需开 `"line"` 开关，已统一替换旧版质心检测，滤除圆环、中心数字、彩色物料与贴边场外黑缝）。 | `dict | None`（含 `offset/far_offset/y_bottom/y_top/span_y/width_frac/angle_deg/conf/rows`） |
 | `CORNER_*` 常量 | `CORNER_TRACK_SPEED_MM_S` / `CORNER_TRIGGER_DIST_MM` / `CORNER_TRIGGER_MIN_Y` / `CORNER_AXLE_OFFSET_MM` / `CORNER_LATENCY_COMP_MM` / `CORNER_FALLBACK_FORWARD_MM` | 直角弯默认参数（均统一从 `params.py` 读取，支持在 `params.json` 覆盖）。 | `float` |
 
 **典型三行写法**：
@@ -174,4 +177,4 @@ finally:
 | `ir_bits` | `ir_bits()` | 将 `ir()` 展开成 5 个布尔值列表，调试打印更直观。 | `list[bool]` |
 | `on_line` | `on_line(bits=(2,), need_all=False)` | 判断指定红外通道是否压线（默认仅认正中通道 `bit2`）；`need_all=True` 要求全部压线。 | `bool` |
 | `LINE_BITS` | `(2,)` | 默认认线通道常量（正中那一路）。 | `tuple[int, ...]` |
-| `snapshot` | `snapshot()` | 读取最新一帧完整视觉字典（含 `blocks/rings/tags/qr/line/lanes/finish/corner/seq/w/h/age`）。 | `dict` |
+| `snapshot` | `snapshot()` | 读取最新一帧完整视觉字典（含 `blocks/rings/tags/qr/line/line_band/lanes/finish/corner/seq/w/h/age`）。 | `dict` |

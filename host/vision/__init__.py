@@ -2,7 +2,7 @@
 
 from .blocks import Block, BlockDetector
 from .camera import Camera
-from .line import CornerDetection, Detection, LineDetector, detect_corner
+from .line import CornerDetection, LineBand, LineDetector, detect_corner, detect_line_band
 from .qr import QRReader, Task, parse_task
 from .rings import Ring, RingDetector
 from .tags import Tag, TagDetector
@@ -12,9 +12,10 @@ __all__ = [
     "BlockDetector",
     "Camera",
     "CornerDetection",
-    "Detection",
+    "LineBand",
     "LineDetector",
     "detect_corner",
+    "detect_line_band",
     "QRReader",
     "Ring",
     "RingDetector",

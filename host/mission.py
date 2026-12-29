@@ -115,7 +115,6 @@ def start_all() -> None:
         raise Aborted("没扫到二维码")
     log("任务码", task["raw"], task["colors"], task["rings"])
     start_a()
-    track()  # 交给循迹模块沿黑线开到 B 区
     start_b(task.get("colors"))
     track()  # 交给循迹模块沿黑线开到 C 区
     start_c()
@@ -165,21 +164,30 @@ def start_a() -> None:
                 raise Aborted(f"A 区：接近第 {idx} 个方块（{color}）丢失/超时")
 
             note(f"A 区：推第 {idx} 块 {color}")
-            got = push_arc(deg=90.0, v=0.10, w=0.45, sign=sign)
+            v=float(getattr(params, "A_V", 0.10))
+            w=float(getattr(params, "A_W", 0.45))
+            got = push_arc(deg=90.0, v=v, w=w, sign=sign)
             note(f"A 区：回正（推了 {got:.0f}°）")
             back = arc_back_until_line(
                 min_deg=55.0, max_deg=max(90.0, got),
-                sign=sign, v=-0.10, w=0.40, bits=back_bits,
+                sign=sign, v=-v, w=w, bits=back_bits,
             )
             note(f"A 区：第 {idx} 块回正 {back:.0f}° 压线，交给循迹")
             wait(0.8)  # 让循迹模块把车拉回线中央
 
-        track()        # 交给下位机循迹，离开 A 区
+        track()        # 交给下位机循迹，离开 A 区并确保车身在右侧直道拉正
         wait(0.8)      # 让循迹模块把车拉回线中央
-        # 先关掉物料检测再沿黑线走过 A→B 之间的蓝色区域，防止蓝色区域被误识别成 B 区物料
+        
+        # A→B：关闭方块视觉检测，沿黑线循迹直到绕过右下 90° 圆弧弯（净转角+里程双门控），
+        # 彻底替代纯时间 wait(7)，避免蓝色地面误识别且不受电量/速度/A区终点浮动影响。
         disable_detection("blocks")
-        track()
-        wait(7)
+        track_until_turn(
+            deg=float(getattr(params, "AB_TURN_DEG", 50.0)),
+            direction="right",
+            min_mm=float(getattr(params, "AB_MIN_MM", 250.0)),
+            max_mm=float(getattr(params, "AB_MAX_MM", 1300.0)),
+            after_mm=float(getattr(params, "AB_AFTER_TURN_MM", 0.0)),
+        )
     finally:
         disable_detection("blocks")
         stop()
@@ -208,7 +216,11 @@ def start_b(targets=None) -> None:
         # 避免因 targets[0] 随机排在首/尾位导致停车点沿赛道错位 ±150~300mm。
         all_colors = tuple(targets)
         track()
-        b = wait_material(all_colors, within_mm=340, min_width=0.02, seen=5, timeout=30)
+        # 叠加宽度上限与最小高宽比过滤，防止大片/扁平蓝色地面被误认成深蓝色立柱物料
+        b = wait_material(
+            all_colors, within_mm=340, min_width=0.02,
+            max_width=0.25, min_aspect=0.60, seen=5, timeout=30,
+        )
         if b is None:
             raise Aborted("没看到物料")
         turn_left(90)
@@ -227,8 +239,22 @@ def start_b(targets=None) -> None:
     lift_to(50)
     lift_wait(20.0)
     note("B 区：抓完物料，准备去 C 区")
-    arc_back_until_line(min_deg=20.0, max_deg=120.0, sign=-1.0, v=-0.03, w=-0.15, bits=(1,))
-    wait(0.5)
+    # 黑线位于倒车顺时针约 3~6 点钟方向，3 号圆环位于车头左下方（bit0/bit1 侧）：
+    # 拉高 min_deg=45° 先转离圆环区，仅认正中 bit2 并加 confirm_ticks=2（40ms）+ max_active=3，
+    # 避开左下圆环误触；w=-0.15 约 8.6°/s，显式给足 timeout=16s 防止未转到线就超时退出。
+    v=float(getattr(params, "B_V", 0.03))
+    w=float(getattr(params, "B_W", 0.15))
+    arc_back_until_line(
+        min_deg=45.0, max_deg=120.0, sign=-1.0, v=-v, w=-w,
+        timeout=16.0, bits=(2,), confirm_ticks=2, max_active=3, handover=False,
+    )
+    stop()
+    if on_line(bits=(0, 1, 2, 3, 4)):
+        track(speed_mm_s=80)
+        wait(0.6)
+    else:
+        note("B 区：倒弧未压到黑线，启用相机找线")
+        rejoin_line(direction="right", max_deg=100.0, stabilize_sec=0.6, stabilize_speed_mm_s=80.0)
     stop()
 
     # ---- B 区 → C 区：视觉检测 90° 右转直角弯 ------------------------------
@@ -303,9 +329,16 @@ def start_c() -> None:
     go_mm(250, v=0.1)
     turn_left(90)
     go_mm(40, v=0.1)
-    turn_right(90)
-    track(speed_mm_s=100)
-    wait(1.0)
+    # 先只原地右转不急着冲出：若前面盲走偏了几厘米，右转完黑线就在正前方偏左/偏右，
+    # 停稳后一旦发现未压线立即改由相机找线并引导红外压实，避免盲目 track 脱线跑飞。
+    turn_corner(direction="right", stabilize_sec=0.0, stop_after=True)
+    if on_line(bits=(0, 1, 2, 3, 4)):
+        track(speed_mm_s=100)
+        wait(1.0)
+    else:
+        note("C→D：右转后未压到黑线，启用相机找线")
+        if not rejoin_line(direction="auto", max_deg=90.0, stabilize_sec=0.8, stabilize_speed_mm_s=80.0):
+            raise Aborted("C→D：视觉找线回线失败")
     stop()
 
 # ==========================================================================

@@ -348,7 +348,98 @@ def main() -> int:
                 f"ok={bool(sres)} reason={sres.reason} x={end_x:+.1f}mm phi={end_phi:+.1f}deg flips={flips}",
             )
 
-        # 8. go_mm 直行航向保持（模拟右轮比左轮快 20%，直走 205mm 航向漂移应 < 1.5°）
+        # 8. C 区接缝专项回归：
+        #    (a) 中环存在接缝固有 skew=+0.013、微倾 tilt=+0.017 但已居中到位，应直接判到位不打摆
+        sim_clk[0] = 0.0
+        ctl_seam = FakeCtl([
+            {**ring(1, -0.50, radius=80.0, dist=225.0), "cy": 256.0},
+            {**ring(2, +0.002, radius=80.0, dist=221.0), "cy": 244.0},
+            {**ring(3, +0.476, radius=80.0, dist=223.0), "cy": 246.0},
+        ])
+        api.bind(ctl_seam)
+        res_seam = api.align_three(
+            "ring", near_mm=250.0, near=0.13, k_skew=0.7, visible_all=True, timeout=1.0
+        )
+        check(
+            "C 区接缝固有小 skew(+0.013) 居中时应直接到位",
+            bool(res_seam) and all(abs(w) < 1e-6 for _v, w in ctl_seam.calls),
+            f"ok={bool(res_seam)} reason={res_seam.reason} calls={ctl_seam.calls[:4]}",
+        )
+
+        #    (b) 225~250mm 临界距离处 #2 被接缝吃掉只剩 #1/#3，绝不误触发 ±0.45 反打掉头
+        sim_clk[0] = 0.0
+        ctl_drop2 = FakeCtl([
+            {**ring(1, -0.49, radius=76.0, dist=240.0), "cy": 250.0},
+            {**ring(3, +0.48, radius=76.0, dist=240.0), "cy": 250.0},
+        ])
+        api.bind(ctl_drop2)
+        res_drop2 = api.align_three(
+            "ring", near_mm=250.0, near=0.13, k_skew=0.7, visible_all=True, timeout=1.0
+        )
+        check(
+            "C 区临界距离丢 #2 只剩 #1/#3 不误触发反打倒车且到位",
+            bool(res_drop2) and all(v >= -1e-6 and abs(w) < 1e-6 for v, w in ctl_drop2.calls),
+            f"ok={bool(res_drop2)} reason={res_drop2.reason} calls={ctl_drop2.calls[:4]}",
+        )
+
+        #    (c) 满三环进入近距后偶发 1~2 帧只剩单环 #3(+0.47)，应停稳等帧而非立刻三点掉头
+        class TransientDropCtl(FakeCtl):
+            def __init__(self):
+                super().__init__()
+                self.n_snaps = 0
+                self.full = [
+                    {**ring(1, -0.49, radius=80.0, dist=235.0), "cy": 250.0},
+                    {**ring(2, +0.00, radius=80.0, dist=235.0), "cy": 250.0},
+                    {**ring(3, +0.49, radius=80.0, dist=235.0), "cy": 250.0},
+                ]
+            def snapshot(self) -> dict:
+                self.n_snaps += 1
+                # 第 1 次为 _frame_w()，第 2 次为首帧满三环，第 3~4 帧模拟点动模糊只剩 #3(+0.49)，第 5 帧起恢复三环
+                rs = [self.full[2]] if self.n_snaps in (3, 4) else self.full
+                return {"w": 1280, "h": 720, "rings": [dict(r) for r in rs], "blocks": [], "tags": []}
+        sim_clk[0] = 0.0
+        ctl_trans = TransientDropCtl()
+        api.bind(ctl_trans)
+        res_trans = api.align_three(
+            "ring", near_mm=250.0, near=0.13, k_skew=0.7, visible_all=True, timeout=1.0
+        )
+        check(
+            "近距满三环后短暂单帧丢成单边环应停稳等待而非反打倒车",
+            bool(res_trans) and all(v >= -1e-6 and abs(w) < 1e-6 for v, w in ctl_trans.calls),
+            f"ok={bool(res_trans)} reason={res_trans.reason} calls={ctl_trans.calls[:6]}",
+        )
+
+        #    (d) 3D 闭环模拟 C 区接缝（#2 固有右偏 +0.012 且 40% 帧丢 #2）仍稳定收敛
+        class SeamSim3DCtl(Sim3DCtl):
+            def __init__(self, x_mm: float, y_mm: float, phi_deg: float):
+                super().__init__(x_mm, y_mm, phi_deg, kind="ring")
+                self.step_no = 0
+            def snapshot(self) -> dict:
+                self.step_no += 1
+                snap = super().snapshot()
+                out = []
+                for r in snap["rings"]:
+                    if r["number"] == 2:
+                        if self.step_no % 5 in (1, 3):
+                            continue  # 模拟 40% 帧 #2 被接缝吞掉
+                        r["offset"] += 0.012
+                        r["cx"] += 0.012 * 640.0
+                    out.append(r)
+                snap["rings"] = out
+                return snap
+        sim_clk[0] = 0.0
+        seam_ctl = SeamSim3DCtl(-75.0, -480.0, 8.0)
+        api.bind(seam_ctl)
+        seam_res = api.align_three(
+            "ring", near_mm=250.0, near=0.13, k_skew=0.7, visible_all=True, timeout=30.0
+        )
+        check(
+            "闭环 C 区接缝偏置 + 40% 丢中环仍稳定收敛",
+            bool(seam_res) and abs(seam_ctl.x) <= 18.0 and abs(math.degrees(seam_ctl.phi)) <= 3.5,
+            f"ok={bool(seam_res)} reason={seam_res.reason} x={seam_ctl.x:+.1f}mm phi={math.degrees(seam_ctl.phi):+.1f}deg retries={seam_res.retries}",
+        )
+
+        # 9. go_mm 直行航向保持（模拟右轮比左轮快 20%，直走 205mm 航向漂移应 < 1.5°）
         class AsymCtl:
             def __init__(self):
                 self.el = 0.0

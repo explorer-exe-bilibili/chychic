@@ -1,9 +1,9 @@
-"""赛道黑线检测。
+"""赛道黑线检测：抗干扰单黑胶带找线、90° L 型直角拐点、D 区双边车道线。
 
-策略：只看画面下半部分的 ROI，按行取暗像素加权质心，取底部三行的平均作为
-横向偏差，顶部几行给出曲率提示（用于提前转向）。
-
-比"整幅图找最大轮廓"稳，因为场地边缘、影子、其他队伍的道具不会干扰底部 ROI。
+单黑线统一使用 :func:`detect_line_band`（先裁 ROI 缩至 320px 宽，结合宽度过滤、
+圆环分叉行拒识、左右双侧亮白底对比度与低色度无彩色校验），用于脱线回线与
+Web 状态栏展示；90° 直角与双边车道分别由 :func:`detect_corner` 和
+:func:`detect_dual_lanes` 独立实现。
 """
 
 from __future__ import annotations
@@ -13,82 +13,43 @@ from dataclasses import dataclass
 import numpy as np
 
 
-@dataclass
-class Detection:
-    offset: float       # [-1, 1]，正 = 线在画面右侧
-    confidence: float   # [0, 1]
-    curve: float        # [-1, 1]，正 = 赛道向右弯
-    rows: int           # 实际参与计算的行数
-
-
 class LineDetector:
+    """赛道黑线与直角弯统一视觉检测入口。
+
+    参数：
+        roi_top：黑带检测区域顶沿（画面高度比例，默认 0.20）。
+        roi_bottom：黑带检测区域底沿（画面高度比例，默认 0.84，避开底部车头黑块）。
+        threshold：黑胶带绝对灰度上限（默认 120）。
+        max_work_width：内部工作图最大宽度（默认 320）。
+    """
+
     def __init__(
         self,
-        roi_top: float = 0.55,
-        threshold: int = 90,
-        use_adaptive: bool = True,   # 实测：真实赛道丢线率 3.8% vs 固定阈值 10.5%
-        min_pixels: int = 25,
+        roi_top: float = 0.20,
+        roi_bottom: float = 0.84,
+        threshold: int = 120,
+        max_work_width: int = 320,
     ) -> None:
         self.roi_top = roi_top
+        self.roi_bottom = roi_bottom
         self.threshold = threshold
-        self.use_adaptive = use_adaptive
-        self.min_pixels = min_pixels
+        self.max_work_width = max_work_width
 
-    def _mask(self, gray: np.ndarray, cv2) -> np.ndarray:
-        if self.use_adaptive:
-            mask = cv2.adaptiveThreshold(
-                gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 10
-            )
-        else:
-            _, mask = cv2.threshold(gray, self.threshold, 255, cv2.THRESH_BINARY_INV)
-        # 去掉细小噪点
-        kernel = np.ones((3, 3), np.uint8)
-        return cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    def detect(self, frame_bgr: np.ndarray) -> "LineBand | None":
+        """检测画面中的抗干扰单黑胶带（用于脱线找线与状态栏展示）。
 
-    @staticmethod
-    def _row_centroid(mask: np.ndarray, row: np.ndarray, min_pixels: int) -> float | None:
-        idx = np.flatnonzero(row)
-        if idx.size < min_pixels:
-            return None
-        weights = row[idx].astype(np.float32)
-        return float((idx * weights).sum() / weights.sum())
-
-    def detect(self, frame_bgr: np.ndarray) -> Detection | None:
-        import cv2
-
-        h, w = frame_bgr.shape[:2]
-        y0 = int(h * self.roi_top)
-        roi = frame_bgr[y0:, :]
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        mask = self._mask(gray, cv2)
-
-        rh = mask.shape[0]
-        half = w / 2.0
-
-        # 底部 20% 的几行 -> 当前偏差
-        near_rows = range(int(rh * 0.80), rh, max(1, rh // 60))
-        # 顶部 20% 的几行 -> 曲率
-        far_rows = range(int(rh * 0.05), int(rh * 0.30), max(1, rh // 60))
-
-        near = [c for r in near_rows if (c := self._row_centroid(mask, mask[r], self.min_pixels))]
-        far = [c for r in far_rows if (c := self._row_centroid(mask, mask[r], self.min_pixels))]
-
-        if not near:
-            return None
-
-        cx_near = float(np.median(near))
-        offset = (cx_near - half) / half
-        offset = float(np.clip(offset, -1.0, 1.0))
-
-        curve = 0.0
-        if far:
-            cx_far = float(np.median(far))
-            curve = float(np.clip((cx_far - cx_near) / half, -1.0, 1.0))
-
-        pixels = int(np.count_nonzero(mask[-int(rh * 0.25):, :]))
-        conf = float(np.clip(pixels / 400.0, 0.0, 1.0))
-
-        return Detection(offset=offset, confidence=conf, curve=curve, rows=len(near))
+        参数：
+            frame_bgr：原始 BGR（或灰度）图像。
+        返回：
+            LineBand | None：检出有效黑胶带时返回结果，否则返回 None。
+        """
+        return detect_line_band(
+            frame_bgr,
+            roi_top=self.roi_top,
+            roi_bottom=self.roi_bottom,
+            threshold=self.threshold,
+            max_work_width=self.max_work_width,
+        )
 
     def detect_corner(
         self,
@@ -659,6 +620,303 @@ def detect_corner(
         arm_ratio=float(cand["arm_ratio"]),
         confidence=conf,
     )
+
+
+# ---------------------------------------------------------------------------
+# 抗干扰单黑带检测（视觉找线 / 回线引导：区分黑胶带与圆环/阴影/车头黑块）
+# ---------------------------------------------------------------------------
+#
+# 核心校验：
+#   1. ROI 避开底部车头黑块（0.20H~0.84H）与顶部场外杂物，先裁 ROI 缩至 320px 宽；
+#   2. 同时满足局部自适应偏暗与相对白底明显偏暗；
+#   3. 逐行单暗段宽度落在黑胶带合理区间（0.018W~0.15W），且多段分叉行占比低
+#      （直接拒识圆环——圆环横切大部分行会出现左右两段分离暗弧）；
+#   4. 具有足够纵向/几何长度、左右双侧亮白底对比度与低色度无彩色特征。
+
+#: 黑带找线默认 ROI 顶沿与底沿（画面高度比例，避开顶部场外和底部车头黑块）
+_BAND_ROI_TOP = 0.20
+_BAND_ROI_BOTTOM = 0.84
+#: 黑胶带中位宽度占画面宽度的允许区间（单行允许远端透视缩窄至 0.007W，整条中位需 >= 0.014W）
+_BAND_SINGLE_MIN_W = 0.014
+_BAND_SINGLE_MAX_W = 0.15
+#: 同一连通域允许出现 >=2 段分离暗行的最大比例（大于该值多为圆环/分叉杂物）
+_BAND_MAX_SPLIT_RATIO = 0.28
+#: 黑带左右双侧白底相对黑带内部的最小灰度差（双侧校验同时滤除贴边场外黑地板）
+_BAND_MIN_CONTRAST = 24.0
+#: 黑胶带内部允许的最大色度（max(B,G,R)-min(B,G,R)），滤除深蓝/绿色物料等彩色暗物
+_BAND_MAX_CHROMA = 45.0
+
+
+@dataclass(frozen=True)
+class LineBand:
+    """抗干扰单黑胶带检测结果（detect_line_band 的返回值）。
+
+    字段说明：
+        offset      黑带近端（底部 25% 行中位数）相对画面中线的横向偏移，[-1, 1]，正=右侧
+        far_offset  黑带远端（顶部 25% 行中位数）相对画面中线的横向偏移，[-1, 1]，正=右侧
+        y_bottom    黑带最靠底部像素的归一化纵坐标，[0, 1]（越大说明黑线离车越近）
+        y_top       黑带最靠顶部像素的归一化纵坐标，[0, 1]
+        span_y      黑带纵向跨度（y_bottom - y_top），[0, 1]
+        width_frac  黑带中位像素宽度占画面宽度的比例，(0, 1)
+        angle_deg   黑带自近向远相对竖直向上的偏角（度，正=向右倾，负=向左倾）
+        confidence  综合置信度，[0, 1]
+        rows        参与统计的有效单带采样行数
+    """
+
+    offset: float
+    far_offset: float
+    y_bottom: float
+    y_top: float
+    span_y: float
+    width_frac: float
+    angle_deg: float
+    confidence: float
+    rows: int
+
+    @property
+    def curve(self) -> float:
+        """远端相对近端的横向偏移差（[-1, 1]，正=向右弯），供状态栏与分析脚本读取。"""
+        return float(np.clip(self.far_offset - self.offset, -1.0, 1.0))
+
+
+def detect_line_band(
+    frame_bgr: np.ndarray,
+    roi_top: float = _BAND_ROI_TOP,
+    roi_bottom: float = _BAND_ROI_BOTTOM,
+    threshold: int = 120,
+    min_w_ratio: float = _BAND_SINGLE_MIN_W,
+    max_w_ratio: float = _BAND_SINGLE_MAX_W,
+    max_work_width: int = 320,
+) -> LineBand | None:
+    """检测画面中用于视觉回线的连续黑胶带（抗圆环、数字、彩色物料、贴边暗区与阴影干扰）。
+
+    针对手机 ARM 算力优化：先裁剪 ROI 再单次缩放到 320px 宽，单帧耗时 ~1ms（电脑）/ ~3~5ms（手机）。
+
+    参数：
+        frame_bgr：输入 BGR（或灰度）图像。
+        roi_top：检测区域顶沿（画面高度比例，默认 0.20）。
+        roi_bottom：检测区域底沿（画面高度比例，默认 0.84，避开底部车头黑块）。
+        threshold：黑线绝对灰度上限（默认 120）。
+        min_w_ratio：允许的最小黑带宽度占画面宽度比例（默认 0.018）。
+        max_w_ratio：允许的最大黑带宽度占画面宽度比例（默认 0.15）。
+        max_work_width：内部工作图最大宽度（默认 320，精度与 640 一致且提速 4~5 倍）。
+    返回：
+        LineBand | None：检出最可信的黑胶带，未检出时返回 None。
+    """
+    import cv2
+
+    if frame_bgr is None or not isinstance(frame_bgr, np.ndarray) or frame_bgr.size == 0:
+        return None
+    orig_h, orig_w = frame_bgr.shape[:2]
+    if orig_h < 40 or orig_w < 40:
+        return None
+
+    # 先在原图上按比例裁出 ROI，避免对上下非 ROI 区域做无谓的缩放和色彩转换
+    orig_y0 = int(np.clip(round(orig_h * float(roi_top)), 0, orig_h - 10))
+    orig_y1 = int(np.clip(round(orig_h * float(roi_bottom)), orig_y0 + 10, orig_h))
+    roi_src = frame_bgr[orig_y0:orig_y1, :]
+
+    if max_work_width > 0 and orig_w > max_work_width:
+        scale_x = orig_w / float(max_work_width)
+        work_rh = max(24, int(round(roi_src.shape[0] / scale_x)))
+        roi_work = cv2.resize(roi_src, (max_work_width, work_rh), interpolation=cv2.INTER_AREA)
+    else:
+        roi_work = roi_src
+
+    if roi_work.ndim == 3 and roi_work.shape[2] >= 3:
+        roi_bgr: np.ndarray | None = roi_work[:, :, :3]
+        if roi_bgr.dtype != np.uint8:
+            roi_bgr = np.clip(roi_bgr, 0, 255).astype(np.uint8)
+        roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+    else:
+        roi_bgr = None
+        roi_gray = _as_gray(roi_work)
+        if roi_gray is None:
+            return None
+
+    rh, w = roi_gray.shape[:2]
+    roi_span_norm = max(1e-3, float(orig_y1 - orig_y0) / float(orig_h))
+    roi_top_norm = float(orig_y0) / float(orig_h)
+    # 隔行隔列采样估计白底 70 分位亮度，速度快 4 倍且误差 < 1 灰度级
+    floor_ref = float(np.percentile(roi_gray[::2, ::2], 70))
+    if floor_ref < 60.0:
+        # 整幅画面过暗（纯黑/镜头被遮），不输出假黑线
+        return None
+
+    mask = _corner_binary_mask(roi_gray, threshold=int(threshold))
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num_labels <= 1:
+        return None
+
+    min_area = max(30, int(0.0025 * rh * w))
+    # 单行下限允许透视远端变细（如 0.006W），整条黑带再按 min_w_ratio 校验中位宽度
+    row_min_w = max(2.0, min(0.006, 0.5 * float(min_w_ratio)) * w)
+    max_run_w = max(row_min_w + 2.0, float(max_w_ratio) * w)
+    min_valid_rows = max(6, int(round(0.11 * rh)))
+    min_geom_len = max(24.0, 0.24 * float(min(rh, w)))
+    min_span_y = 0.12
+    half_w = 0.5 * float(w)
+
+    best_score = -1.0
+    best_band: LineBand | None = None
+
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < min_area or area > int(0.30 * rh * w):
+            continue
+        bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        by = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        # 过滤过扁过短（如圆环数字 1/2/3、水磨石斑点）
+        if bh < min_valid_rows and bw < int(min_geom_len):
+            continue
+
+        # 仅在该连通域外接框内抽样扫描（最多 ~28 行，兼顾精度与手机端极速）
+        sub_lbl = labels[by : by + bh, bx : bx + bw]
+        row_step = max(1, bh // 28)
+        min_sampled_valid = max(5, int(round(min_valid_rows / float(row_step))))
+        total_nonempty = 0
+        split_rows = 0
+        valid_xs: list[float] = []
+        valid_ys: list[float] = []
+        valid_ws: list[float] = []
+        band_luma_list: list[float] = []
+        left_luma_list: list[float] = []
+        right_luma_list: list[float] = []
+        sample_rows_gx: list[tuple[int, int, int]] = []
+
+        for lr in range(0, bh, row_step):
+            row_bool = sub_lbl[lr] == lbl
+            runs = _find_runs(row_bool)
+            if not runs:
+                continue
+            total_nonempty += 1
+            if len(runs) >= 2:
+                split_rows += 1
+                continue
+            rx0, rx1 = runs[0]
+            run_w = float(rx1 - rx0 + 1)
+            if run_w < row_min_w or run_w > max_run_w:
+                continue
+            gx0 = bx + rx0
+            gx1 = bx + rx1
+            gy = by + lr
+            valid_xs.append(0.5 * (gx0 + gx1))
+            valid_ys.append(float(gy))
+            valid_ws.append(run_w)
+            sample_rows_gx.append((gy, gx0, gx1))
+
+            row_g = roi_gray[gy]
+            band_luma_list.append(float(row_g[gx0 : gx1 + 1].mean()))
+            # 分别采集左右两侧邻近白底亮度（双侧校验，滤除贴边场外黑缝）
+            pad = max(4, int(round(0.9 * run_w)))
+            if gx0 - 3 >= 0:
+                left_slice = row_g[max(0, gx0 - pad - 3) : max(1, gx0 - 1)]
+                if left_slice.size >= 2:
+                    left_luma_list.append(float(left_slice.mean()))
+            if gx1 + 3 < w:
+                right_slice = row_g[min(w - 1, gx1 + 2) : min(w, gx1 + pad + 4)]
+                if right_slice.size >= 2:
+                    right_luma_list.append(float(right_slice.mean()))
+
+        if total_nonempty < min_sampled_valid:
+            continue
+        # 圆环/U形/大块杂物横切常出现 >=2 段，直接拒识
+        split_ratio = float(split_rows) / float(total_nonempty)
+        if split_ratio > _BAND_MAX_SPLIT_RATIO:
+            continue
+        valid_ratio = float(len(valid_ys)) / float(total_nonempty)
+        if len(valid_ys) < min_sampled_valid or valid_ratio < 0.62:
+            continue
+
+        xs_arr = np.asarray(valid_xs, dtype=np.float64)
+        ys_arr = np.asarray(valid_ys, dtype=np.float64)
+        geom_len = float(np.hypot(float(xs_arr.max() - xs_arr.min()), float(ys_arr.max() - ys_arr.min())))
+        if geom_len < min_geom_len:
+            continue
+
+        # 线性度检验：黑胶带应近似一条平滑直线/缓弯，剔除扭曲杂斑与门框角落
+        fit = _fit_line_robust(ys_arr, xs_arr)
+        if fit is None:
+            continue
+        _slope, _intercept, rms = fit
+        med_w = float(np.median(valid_ws))
+        if med_w < float(min_w_ratio) * w:
+            continue
+        if rms > max(4.5, 1.20 * med_w, 0.04 * w):
+            continue
+
+        # 双侧亮白底对比度检验：必须左右两侧都有足够有效白底，先于色度检验提前剪枝
+        min_side_rows = max(3, len(valid_ys) // 2)
+        if len(left_luma_list) < min_side_rows or len(right_luma_list) < min_side_rows:
+            continue
+        left_mean = float(np.median(left_luma_list))
+        right_mean = float(np.median(right_luma_list))
+        band_mean = float(np.median(band_luma_list))
+        min_side_luma = min(left_mean, right_mean)
+        contrast = min_side_luma - band_mean
+        if contrast < _BAND_MIN_CONTRAST or min_side_luma < 0.68 * floor_ref:
+            continue
+
+        # 无彩色检验（对通过几何与白底校验的极少数候选做左/中/右三点采样，
+        # 防止带黑顶孔的深蓝/绿色物料仅采中心孔洞绕过色度过滤）
+        if roi_bgr is not None and sample_rows_gx:
+            c_step = max(1, len(sample_rows_gx) // 8)
+            pts_y: list[int] = []
+            pts_x: list[int] = []
+            for gy_s, gx0_s, gx1_s in sample_rows_gx[::c_step]:
+                span_x = gx1_s - gx0_s
+                for px in (gx0_s + span_x // 4, (gx0_s + gx1_s) // 2, gx1_s - span_x // 4):
+                    pts_y.append(gy_s)
+                    pts_x.append(px)
+            pix = roi_bgr[pts_y, pts_x].astype(np.int16)
+            # 取 75 分位色度：只要物料侧壁带明显色彩就会被拦截，黑胶带整条均为无彩色
+            p75_chroma = float(np.percentile(pix.max(axis=1) - pix.min(axis=1), 75))
+            if p75_chroma > _BAND_MAX_CHROMA:
+                continue
+
+        # 按 y 从小到大（远到近）提取远端与近端横向偏移
+        n_pts = xs_arr.size
+        k_end = max(2, n_pts // 4)
+        far_cx = float(np.median(xs_arr[:k_end]))
+        near_cx = float(np.median(xs_arr[-k_end:]))
+        far_y = float(np.median(ys_arr[:k_end]))
+        near_y = float(np.median(ys_arr[-k_end:]))
+
+        offset = float(np.clip((near_cx - half_w) / max(1.0, half_w), -1.0, 1.0))
+        far_offset = float(np.clip((far_cx - half_w) / max(1.0, half_w), -1.0, 1.0))
+        y_top_norm = float(np.clip(roi_top_norm + (float(ys_arr[0]) / float(rh)) * roi_span_norm, 0.0, 1.0))
+        y_bot_norm = float(np.clip(roi_top_norm + (float(ys_arr[-1]) / float(rh)) * roi_span_norm, 0.0, 1.0))
+        span_y = max(0.0, y_bot_norm - y_top_norm)
+        if span_y < min_span_y and geom_len < 0.35 * float(w):
+            continue
+        angle_deg = float(np.degrees(np.arctan2(far_cx - near_cx, max(1.0, near_y - far_y))))
+
+        len_score = float(np.clip(geom_len / (0.45 * float(rh)), 0.0, 1.0))
+        contrast_score = float(np.clip((contrast - _BAND_MIN_CONTRAST) / 65.0, 0.0, 1.0))
+        clean_score = float(np.clip(valid_ratio * (1.0 - split_ratio), 0.0, 1.0))
+        conf = float(np.clip(0.45 * len_score + 0.30 * contrast_score + 0.25 * clean_score, 0.0, 1.0))
+
+        # 选优：优先选置信度高、靠近车头底部、居中且长的黑带
+        near_bonus = float(np.clip((y_bot_norm - roi_top) / max(0.1, roi_bottom - roi_top), 0.0, 1.0))
+        center_bonus = 1.0 - min(1.0, abs(offset))
+        score = 0.45 * conf + 0.35 * near_bonus + 0.20 * center_bonus
+        if score > best_score:
+            best_score = score
+            best_band = LineBand(
+                offset=offset,
+                far_offset=far_offset,
+                y_bottom=y_bot_norm,
+                y_top=y_top_norm,
+                span_y=span_y,
+                width_frac=float(med_w / float(w)),
+                angle_deg=angle_deg,
+                confidence=conf,
+                rows=len(valid_ys),
+            )
+
+    return best_band
 
 
 # ---------------------------------------------------------------------------

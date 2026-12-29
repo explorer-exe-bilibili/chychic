@@ -444,6 +444,7 @@ def test_mission_start_b_corner_flow() -> None:
 
     def fake_arc_back_until_line(*args, **kwargs):
         calls.append(("arc_back_until_line",))
+        ctl._line_mask = 0b00100
         return 85.0
 
     def fake_wait_corner(**kwargs):

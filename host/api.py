@@ -136,6 +136,117 @@ def track(speed_mm_s: float | None = None) -> None:
     _c().track(None if speed_mm_s is None else float(speed_mm_s))
 
 
+def track_until_turn(
+    deg: float = 70.0,
+    direction: str = "right",
+    speed_mm_s: float | None = None,
+    min_mm: float = 250.0,
+    max_mm: float | None = 1300.0,
+    after_mm: float = 0.0,
+    timeout: float = 20.0,
+    gyro: bool | None = None,
+    stop_after: bool = False,
+) -> tuple[float, float]:
+    """下位机循迹直到净航向累计转过指定角度（如 A→B 绕过右下 90° 圆弧弯）。
+
+    命名说明：``track_until_turn`` 表示「沿黑线循迹直到完成弯道转向」。
+    使用带符号的净转角（编码器差速 ``turned_deg`` 或手机陀螺 ``yaw_deg``）：
+    直道上为了对准黑线左右微调产生的一正一负角度会互相抵消，只有真正绕过弯道时
+    净转角才会单调累积达标，从而彻底摆脱 ``wait(秒)`` 受电量、车速和起点浮动影响的隐患。
+
+    参数：
+        deg：目标净转角幅值（度，正数；默认 70°，相对 90° 弯留 20° 余量防漂移）。
+        direction：期望转向方向，``"right"``（右转，默认）、``"left"``（左转）或 ``"any"``。
+        speed_mm_s：下位机循迹速度（mm/s）；None 表示沿用默认循迹速度。
+        min_mm：判定转角达标前至少需走过的编码器里程（mm），防起步微抖误触发。
+        max_mm：最大兜底里程（mm）；达到即退出，防止极端打滑时冲过目标区；None 表示不限。
+        after_mm：转角达标后再额外沿黑线循迹的距离（mm，默认 0）；用于跨过弯后干扰区。
+        timeout：最长等待时间（秒，默认 20.0）。
+        gyro：是否使用手机陀螺闭环测角；None 表示按 ``turn_sensor()`` 自动选择。
+        stop_after：结束时是否立刻停车（默认 False，保持循迹无缝衔接下一区）。
+    返回：
+        tuple[float, float]：``(实际净转角_度, 实际行驶里程_毫米)``，其中转角按 ``direction`` 方向为正。
+    """
+    dir_norm = str(direction).strip().lower()
+    if dir_norm == "right":
+        sign = -1.0
+        dir_cn = "右转"
+    elif dir_norm == "left":
+        sign = +1.0
+        dir_cn = "左转"
+    elif dir_norm == "any":
+        sign = 0.0
+        dir_cn = "转向"
+    else:
+        raise ValueError(f"direction 必须是 'left' / 'right' / 'any'，收到 {direction!r}")
+
+    target_deg = max(1.0, abs(float(deg)))
+    min_d = max(0.0, float(min_mm))
+    max_d = None if max_mm is None else max(min_d, float(max_mm))
+    extra_d = max(0.0, float(after_mm))
+    limit = max(0.5, float(timeout))
+    use_gyro = (turn_sensor() == "gyro") if gyro is None else bool(gyro)
+
+    track(speed_mm_s=speed_mm_s)
+    # 记下起点编码器与航向：左右轮差值是带符号净转角，直道微调正负抵消
+    enc0 = enc()
+    y0 = yaw_deg() if use_gyro else 0.0
+    t0 = time.monotonic()
+    tick = 0
+    got_deg = 0.0
+    moved = 0.0
+    reason = "timeout"
+
+    while True:
+        alive()
+        tick += 1
+        e = enc()
+        moved = (((e[0] - enc0[0]) + (e[1] - enc0[1])) / 2.0) * _mm_per_tick()
+        if use_gyro:
+            raw_deg = yaw_deg() - y0
+        else:
+            raw_deg = _deg_per_tick() * ((e[1] - enc0[1]) - (e[0] - enc0[0]))
+        got_deg = abs(raw_deg) if sign == 0.0 else (raw_deg * sign)
+
+        if tick % 25 == 0:
+            note(f"循迹过弯（{dir_cn} {got_deg:.0f}/{target_deg:.0f}° 里程 {moved:.0f}mm）")
+
+        if moved >= min_d and got_deg >= target_deg:
+            reason = "turn"
+            note(f"循迹过弯完成（{dir_cn} {got_deg:.0f}° 里程 {moved:.0f}mm）")
+            break
+        if max_d is not None and moved >= max_d:
+            reason = "max_mm"
+            note(f"循迹过弯触发里程兜底（{moved:.0f}mm，当前 {dir_cn} {got_deg:.0f}°）")
+            break
+        if (time.monotonic() - t0) >= limit:
+            reason = "timeout"
+            note(f"循迹过弯超时（{moved:.0f}mm，当前 {dir_cn} {got_deg:.0f}°）")
+            break
+        time.sleep(0.02)
+
+    # 若配置了弯后额外里程，仅在正常过弯达标后继续沿黑线补走一段（仍受 max_mm 与 timeout 约束）
+    if reason == "turn" and extra_d >= 1.0:
+        enc_after = enc()
+        while True:
+            alive()
+            moved = moved_mm(enc0)
+            after_moved = moved_mm(enc_after)
+            if after_moved >= extra_d:
+                break
+            if max_d is not None and moved >= max_d:
+                break
+            if (time.monotonic() - t0) >= limit:
+                break
+            time.sleep(0.02)
+        raw_deg = (yaw_deg() - y0) if use_gyro else turned_deg(enc0)
+        got_deg = abs(raw_deg) if sign == 0.0 else (raw_deg * sign)
+
+    if stop_after:
+        stop()
+    return float(got_deg), float(moved)
+
+
 def wait(sec: float) -> None:
     """等一段时间（可打断）。"""
     t0 = time.monotonic()
@@ -477,11 +588,64 @@ def push_arc(deg: float = 100.0, v: float = 0.20, w: float = 0.9, sign: float = 
     return got
 
 
+def _ir_hit(
+    mask: int,
+    bits: tuple[int, ...] = LINE_BITS,
+    need_all: bool = False,
+    max_active: int = 5,
+) -> bool:
+    """判断五路红外位图是否满足目标通道与有效探头数上限。
+
+    参数：
+        mask：五路红外位图（bit0~bit4）。
+        bits：参与判断的通道索引元组。
+        need_all：True 表示 bits 全部压线才算；False 表示任一路压线即算。
+        max_active：允许同时压线的最大通道数（如传 3 可过滤 4~5 路大黑块/阴影）。
+    返回：
+        bool：满足合法压线条件返回 True。
+    """
+    clean = int(mask) & 0x1F
+    active_cnt = bin(clean).count("1")
+    if active_cnt == 0 or active_cnt > max(1, int(max_active)):
+        return False
+    if need_all:
+        return all(clean & (1 << i) for i in bits)
+    return any(clean & (1 << i) for i in bits)
+
+
+def _ir_bias_direction(mask: int) -> str:
+    """根据五路红外位图估计黑线偏向，返回 'left' / 'right' / 'auto'。
+
+    参数：
+        mask：五路红外位图（bit0 最左，bit4 最右）。
+    返回：
+        str：偏向方向，用于脱线后决定视觉找线优先扫描侧。
+    """
+    clean = int(mask) & 0x1F
+    weights = (2.0, 1.0, 0.0, -1.0, -2.0)
+    score = 0.0
+    cnt = 0
+    for idx, w in enumerate(weights):
+        if clean & (1 << idx):
+            score += w
+            cnt += 1
+    if cnt == 0:
+        return "auto"
+    avg = score / float(cnt)
+    if avg >= 0.5:
+        return "left"
+    if avg <= -0.5:
+        return "right"
+    return "auto"
+
+
 def arc_back_until_line(min_deg: float = 90.0, max_deg: float = 100.0, sign: float = 1.0,
                         v: float = -0.16, w: float = 0.9,
                         timeout: float | None = None, handover: bool = True,
                         bits: tuple[int, ...] = LINE_BITS,
-                        need_all: bool = False) -> float:
+                        need_all: bool = False,
+                        confirm_ticks: int = 1,
+                        max_active: int = 5) -> float:
     """回正圆弧 + 一看到线就收手：转够 ``min_deg`` 度后，巡线模块报「看到黑线」
     就立刻停，然后把控制权交给循迹模块。
 
@@ -492,29 +656,34 @@ def arc_back_until_line(min_deg: float = 90.0, max_deg: float = 100.0, sign: flo
 
     参数
     ----
-    min_deg  : 至少回正到这个角度才开始认线（默认 90°）。没到 90° 就算
-               红外已经压线也不停，否则车还是斜的就把方向交出去。
-    max_deg  : 最多回正到这里（一般传推的角度），到点不管有没有线都停。
-    sign     : 当初推的方向（+1 左转推、-1 右转推），回正就反着转。
-    v, w     : 回正时的前进速度（负数=倒车）和角速度。
-    timeout  : 兜底秒数，编码器没反馈时别死等。
-    handover : 停手后是否直接 ``track()`` 把控制权交给循迹模块（默认是）。
-    bits     : 认哪几路红外，默认 ``LINE_BITS``＝只有正中那一路 (2,)。想更早
-               收手可以传中间三路 ``(1, 2, 3)``。
-    need_all : True = ``bits`` 里几路**都**要压线；默认任一路压线就算。
+    min_deg       : 至少回正到这个角度才开始认线（默认 90°）。没到 90° 就算
+                    红外已经压线也不停，否则车还是斜的就把方向交出去。
+    max_deg       : 最多回正到这里（一般传推的角度），到点不管有没有线都停。
+    sign          : 当初推的方向（+1 左转推、-1 右转推），回正就反着转。
+    v, w          : 回正时的前进速度（负数=倒车）和角速度。
+    timeout       : 兜底秒数，编码器没反馈时别死等。
+    handover      : 停手后是否直接 ``track()`` 把控制权交给循迹模块（默认是）。
+    bits          : 认哪几路红外，默认 ``LINE_BITS``＝只有正中那一路 (2,)。想更早
+                    收手可以传中间三路 ``(1, 2, 3)``。
+    need_all      : True = ``bits`` 里几路**都**要压线；默认任一路压线就算。
+    confirm_ticks : 连续满足压线条件的控制拍数（每拍 20ms，默认 1 保持最快响应；
+                    低速防圆环/毛刺误触场景可传 2~3）。
+    max_active    : 允许同时亮起的最多红外通道数（默认 5 不过滤；传 3 可滤除大片黑块）。
     返回
     ----
     实际回正的角度（度，正数）。
 
-    注意：「看到线」只看**最中间那一路红外**（bit2），边上两路和中间两路
-    都不算（见 ``LINE_BITS``）。相机那条线（``line()``）是另一个信号，车头
-    被挡/反光时容易抖，这里不用它。
+    注意：「看到线」默认只看**最中间那一路红外**（bit2），边上两路和中间两路
+    都不算（见 ``LINE_BITS``）。相机那条线（``line_band()``）留作脱线后的
+    视觉找线兜底，不直接混入红外倒弧判断。
     """
     enc0 = enc()
     t0 = time.monotonic()
     limit = float(timeout if timeout is not None else 8.0)
+    need_ticks = max(1, int(confirm_ticks))
     got = 0.0
     tick = 0
+    hit_streak = 0
     while True:
         alive()
         tick += 1
@@ -524,8 +693,12 @@ def arc_back_until_line(min_deg: float = 90.0, max_deg: float = 100.0, sign: flo
         # 是「角度不涨」（编码器/遥测没回来）还是「红外一直 0」（找不到线）。
         if tick % 25 == 0:
             note(f"回正 {got:.0f}/{min_deg:.0f}°  红外 {mask:05b}")
-        if got >= min_deg and on_line(bits=bits, need_all=need_all):
-            break
+        if got >= min_deg and _ir_hit(mask, bits=bits, need_all=need_all, max_active=max_active):
+            hit_streak += 1
+            if hit_streak >= need_ticks:
+                break
+        else:
+            hit_streak = 0
         if got >= max_deg or time.monotonic() - t0 > limit:
             note(f"回正到 {got:.0f}°（上限 {max_deg:.0f}°）红外 {mask:05b}")
             break
@@ -685,9 +858,17 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                     return AlignResult(True, "ok", err, retries, elapsed())
             elif close:
                 # 距离到了但没对正：**一步都不能往前**。
+                # 若刚从满三环偶发掉帧（接缝/点动模糊），先停稳抓清晰帧，绝不立刻触发三点掉头。
+                ok = 0
+                if bool(target.get("hold_still", False)):
+                    _c().go(0.0, 0.0)
+                    if elapsed() > timeout:
+                        note(f"{name}：超时")
+                        return AlignResult(False, "timeout", last_err, retries, elapsed())
+                    time.sleep(0.02)
+                    continue
                 # 纯航向误差（三点都在视野里且横向已对齐）→ 轻转回正（朝画面中线转，
                 # 不会把靶标转出视野）；否则存在真实横向偏差 → 直接三点掉头退开重来。
-                ok = 0
                 pure_yaw = bool(target.get("pure_yaw", False))
                 now_ts = time.monotonic()
                 if pure_yaw:
@@ -696,16 +877,17 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                         note(f"{name}：距离已到，纯航向微偏（{aim_err:+.2f}），点动转正")
                     if now_ts - rotating_since < max(rotate_time, 2.4):
                         # 视觉约 5~6Hz（170~200ms/帧），连续转会直接跨过 0° 窗口。
-                        # 改为“小脉冲点动（0.07~0.16s）+ 停稳 0.24s 等清晰帧”闭环微调。
+                        # 改为“小脉冲点动（0.04~0.10s）+ 停稳 0.25s 等清晰帧”闭环微调，
+                        # 避免单次最小脉冲转幅超过 center_tol（0.03）导致左右打摆。
                         yaw_now = float(target.get("yaw_err", 0.0))
                         # u2 已居中但仍有残余倾斜时，按 -yaw_now 方向微调把三环拉平
                         rot_err = aim_err if abs(aim_err) >= 0.025 else -yaw_now
                         if abs(rot_err) >= 0.012:
-                            w_step = spin_w(_steer(rot_err, w_gain, min(w_max, 0.36)), floor=0.28)
-                            pulse_s = min(0.16, max(0.07, abs(rot_err) * 0.65))
+                            w_step = spin_w(_steer(rot_err, w_gain, min(w_max, 0.34)), floor=0.25)
+                            pulse_s = min(0.10, max(0.04, abs(rot_err) * 0.38))
                             turn_in_place(w_step, pulse_s)
                         # 停稳等一帧无模糊新画面
-                        wait_until = time.monotonic() + 0.24
+                        wait_until = time.monotonic() + 0.25
                         while time.monotonic() < wait_until:
                             alive()
                             _c().go(0.0, 0.0)
@@ -739,20 +921,20 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                 lateral_backoff = abs(basis) > max(center_tol * 1.5, 0.04)
                 yaw_now = float(target.get("yaw_err", 0.0))
                 if lateral_backoff:
-                    turn_w = 0.45 if basis > 0 else -0.45
+                    turn_w = 0.38 if basis > 0 else -0.38
                     # 若当前航向与反打方向相反（如车偏左却朝右斜），必须先把当前歪角
                     # 转回 0 再多打一个侧移角，否则直退会越退越偏；退完只转回侧移角即可对正。
                     unwind = abs(yaw_now) if (basis * yaw_now > 0.0) else 0.0
-                    extra = min(0.38, max(0.10, 0.90 * abs(basis)))
-                    turn_time = min(2.00, (unwind + extra) / abs(turn_w))
-                    back_time = min(0.95, extra / abs(turn_w))
+                    extra = min(0.30, max(0.09, 0.82 * abs(basis)))
+                    turn_time = min(1.80, (unwind + extra) / abs(turn_w))
+                    back_time = min(0.80, extra / abs(turn_w))
                     note(f"{name}：横向偏 {basis:+.2f}，先反打 {turn_time:.2f}s 再倒车")
                     turn_in_place(turn_w, turn_time)
                 go_mm(-abs(backoff_mm), v=abs(backoff_v), w=0.0,
                       timeout=abs(backoff_mm) / 1000.0 / abs(backoff_v) * 3.0 + 2.0)
                 if lateral_backoff:
-                    # 退完先停稳看一帧：若退后本身已经基本拉平（|yaw|<=0.04），别盲目转回又转歪
-                    settle_until = time.monotonic() + 0.20
+                    # 退完先停稳看一帧：若退后本身已经基本拉平（|yaw|<=0.05），别盲目转回又转歪
+                    settle_until = time.monotonic() + 0.26
                     while time.monotonic() < settle_until:
                         alive()
                         _c().go(0.0, 0.0)
@@ -761,7 +943,7 @@ def _servo(get, done, *, speed: float = 0.12, center_tol: float = 0.05,
                     already_flat = (
                         after is not None
                         and int(after.get("count", 0)) >= 3
-                        and abs(float(after.get("yaw_err", 1.0))) <= 0.04
+                        and abs(float(after.get("yaw_err", 1.0))) <= 0.05
                     )
                     if not already_flat:
                         note(f"{name}：退完转回航向再接近")
@@ -943,6 +1125,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
     k_p = max(0.0, min(0.70 * k_a, 0.95 * float(k_skew)))
     yaw_tol = max(float(center_tol) * 1.6, 0.050)
     tilt_tol = 0.028
+    skew_tol = max(float(center_tol), 0.032)
 
     f_n = _norm_focal(_frame_w())
     yaw_filt: list[float | None] = [None]
@@ -988,17 +1171,80 @@ def align_three(kind: str = "material", colors=None, numbers=None,
             return None
 
         if visible_all and len(feats) < 3:
+            # 追踪缺环起始时刻，用于刚从满三环偶发掉帧时先停稳抓清晰帧，避免误触发三点掉头。
+            if miss_start_ts[0] is None:
+                miss_start_ts[0] = now
+                miss_pause_first[0] = (now - seen3_ts[0]) < 1.0
+            dt_miss = max(0.0, now - miss_start_ts[0])
+
+            # 特例：只丢了中环 #2（例如接缝反光/短暂模糊），左右两外环 #1/#3 都在。
+            # 两外环的中点和连线倾角与三环几何完全等价，绝不能把 #1(-0.49)/#3(+0.47) 的
+            # 偏移当成车身横向偏差去触发 ±0.45 反打掉头！
+            nums_seen = {int(f.get("number") or 0) for f in feats} if not is_mat else set()
+            if not is_mat and len(feats) == 2 and nums_seen == {1, 3}:
+                left_f, right_f = feats[0], feats[1]
+                u1 = float(left_f["offset"]) - target
+                u3 = float(right_f["offset"]) - target
+                u_mid = 0.5 * (u1 + u3)
+                dx_px = float(right_f["cx"]) - float(left_f["cx"])
+                tilt = -(float(right_f["cy"]) - float(left_f["cy"])) / dx_px if dx_px > 40.0 else 0.0
+                yaw_raw = max(-0.7, min(0.7, 2.0 * tilt))
+                yaw_est = yaw_raw if yaw_filt[0] is None else (0.70 * yaw_raw + 0.30 * yaw_filt[0])
+                yaw_filt[0] = yaw_est
+                u_mid_rad = u_mid / f_n
+                lat_est = -(u_mid_rad + yaw_est)
+                yaw_term = max(-0.26, min(0.26, k_p * yaw_est))
+                err = k_a * u_mid_rad + yaw_term
+                if u1 < -0.68 and err > 0.0:
+                    err *= max(0.0, (0.82 + u1) / 0.14)
+                elif u3 > 0.68 and err < 0.0:
+                    err *= max(0.0, (0.82 - u3) / 0.14)
+                d1, d3 = _ring_dist(left_f), _ring_dist(right_f)
+                if d1 is not None and d3 is not None:
+                    dist_mid = 0.5 * (float(d1) + float(d3))
+                else:
+                    dist_mid = d1 if d1 is not None else d3
+                size_mid = 0.5 * (size_of(left_f) + size_of(right_f))
+                aligned_mid = (
+                    abs(u_mid) <= center_tol
+                    and abs(yaw_est) <= yaw_tol
+                    and abs(tilt) <= tilt_tol
+                )
+                return {
+                    "offset": err,
+                    "aim_err": u_mid,
+                    "lat_basis": -lat_est,
+                    "yaw_err": yaw_est,
+                    "pure_yaw": (abs(lat_est) <= 0.075 and abs(u_mid) <= 0.42),
+                    "size": size_mid,
+                    "dist": dist_mid,
+                    "count": 2,
+                    "mean": u_mid,
+                    "skew": 0.0,
+                    "heading": u_mid,
+                    "aligned": bool(aligned_mid),
+                }
+
             yaw_filt[0] = None
-            # 近距离铲子可能会遮住边上的环：此时用离参考位置最近的那个 settle 停住。
+            # 近距离判定与 done() 保持完全同口径，防止 0.9*near_mm ~ near_mm 区间内
+            # get() 返回 ±0.45 寻环指令而 done() 判 close=True 触发误反打三点掉头。
             ref = pick_ref(feats)
             size = size_of(ref)
             dist = _ring_dist(ref) if not is_mat else None
             if near_mm is not None and dist is not None:
-                close = float(dist) <= float(near_mm) * 0.90
+                close = float(dist) <= float(near_mm)
             else:
-                close = size >= near * 1.05
+                close = size >= near
             if close:
-                miss_start_ts[0] = None
+                # 刚从满三环偶发掉帧（例如点动转正后的模糊帧）：先停稳最多 0.45s 等清晰三环，
+                # 绝不能把残存的单侧边环（如 #1/-0.49 或 #3/+0.47）当成横向偏差直接反打倒车。
+                if miss_pause_first[0] and dt_miss < 0.45:
+                    return {
+                        "offset": 0.0, "aim_err": 0.0, "lat_basis": 0.0,
+                        "hold_still": True, "size": size,
+                        "count": len(feats), "dist": dist, "mean": 0.0,
+                        "skew": 0.0, "heading": 0.0, "aligned": False,
+                    }
                 err = float(ref["offset"]) - target
                 tilt_ok = True
                 if len(feats) == 2:
@@ -1016,10 +1262,6 @@ def align_three(kind: str = "material", colors=None, numbers=None,
 
             # 脉冲寻环：如果刚从 3 环掉帧（多半是转动模糊），先停稳 0.22s 抓清晰帧；
             # 否则“轻转 0.28s + 停稳 0.20s 抓清晰帧”循环，防止高速连转把环糊没。
-            if miss_start_ts[0] is None:
-                miss_start_ts[0] = now
-                miss_pause_first[0] = (now - seen3_ts[0]) < 1.0
-            dt_miss = max(0.0, now - miss_start_ts[0])
             hold_still = False
             if miss_pause_first[0]:
                 if dt_miss < 0.22:
@@ -1035,7 +1277,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
             avg_off = sum(float(f["offset"]) - target for f in feats) / len(feats)
             search_err = 0.0
             if not is_mat:
-                nums = {int(f.get("number") or 0) for f in feats}
+                nums = nums_seen
                 left_off = float(feats[0]["offset"]) - target
                 right_off = float(feats[-1]["offset"]) - target
                 top_left = float(feats[0]["cy"]) / max(1.0, fh) < 0.26
@@ -1093,13 +1335,15 @@ def align_three(kind: str = "material", colors=None, numbers=None,
             tilt = -(y_r - y_l) / dx_px if dx_px > 40.0 else 0.0
 
             if abs(tilt) > 1e-3:
-                if yaw_skew * tilt >= 0.0:
-                    sig = tilt if abs(tilt) >= 0.5 * abs(yaw_skew) else yaw_skew
-                    sgn = 1.0 if sig >= 0.0 else -1.0
-                    yaw_raw = sgn * math.hypot(yaw_skew, tilt)
+                # 斜装相机（俯角 ~35°）下，左右两外环连线倾角 tilt 跨度宽且完全不受
+                # 2 号环接缝影响；场地拼接缝会让中环产生 ~0.01~0.015 的固有 skew 偏置
+                # （经 1/half_span² 放大 6 倍会误判航向），因此小 skew（<=0.020）时纯信
+                # 2.0*tilt，仅在显著 skew 且同号时轻融合 20% yaw_skew。
+                yaw_tilt = 2.0 * tilt
+                if yaw_skew * tilt >= 0.0 and abs(skew) > 0.020:
+                    yaw_raw = 0.80 * yaw_tilt + 0.20 * yaw_skew
                 else:
-                    # 边缘畸变导致 skew 与 tilt 反号时，tilt ≈ sin(pitch)·tan(phi) 更稳
-                    yaw_raw = 1.5 * tilt
+                    yaw_raw = yaw_tilt
             else:
                 yaw_raw = yaw_skew
             yaw_raw = max(-0.7, min(0.7, yaw_raw))
@@ -1107,7 +1351,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
             if yaw_filt[0] is None:
                 yaw_est = yaw_raw
             else:
-                yaw_est = 0.45 * yaw_raw + 0.55 * yaw_filt[0]
+                yaw_est = 0.70 * yaw_raw + 0.30 * yaw_filt[0]
             yaw_filt[0] = yaw_est
 
             u2_rad = u2 / f_n
@@ -1123,7 +1367,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
                 err *= max(0.0, (0.82 - u3) / 0.14)
             aligned = (
                 abs(u2) <= center_tol
-                and abs(skew) <= center_tol
+                and abs(skew) <= skew_tol
                 and abs(yaw_est) <= yaw_tol
                 and abs(tilt) <= tilt_tol
             )
@@ -1198,7 +1442,7 @@ def align_three(kind: str = "material", colors=None, numbers=None,
         return t["size"] >= near
 
     return _servo(get, done, speed=speed, center_tol=center_tol,
-                  timeout=timeout, w_max=0.55, aim_first=0.42,
+                  timeout=timeout, w_gain=1.05, w_max=0.46, aim_first=0.42,
                   backoff_mm=float(backoff_mm), backoff_max=10, name=f"三点对准({kind})")
 
 
@@ -1410,14 +1654,23 @@ def wait_qr(timeout: float = 60.0, poll: float = 0.05) -> dict | None:
 
 def wait_material(color: str | tuple[str, ...] | None = None,
                   within_mm: float | None = None, min_width: float = 0.0,
-                  seen: int = 3, timeout: float = 20.0) -> dict | None:
+                  seen: int = 3, timeout: float = 20.0,
+                  max_width: float | None = None,
+                  min_aspect: float | None = None) -> dict | None:
     """等某个颜色的哑铃物料出现（可选：近到 ``within_mm`` 以内），返回它。
 
-    color      : 颜色名或一组颜色；None = 任意颜色
-    within_mm  : 要求距离小于这个值（毫米）。距离走地面标定/fx 那套，
-                 没标定时这个条件**永远不满足**——先跑 tools/calib_floor.py。
-    min_width  : 至少占画面宽度这么多（0.05 = 5%），太小的当作没看见
-    seen       : 连续多少帧满足才算数（颜色检测会闪断）
+    参数：
+        color：颜色名或一组颜色；None 表示任意颜色。
+        within_mm：要求距离小于该值（毫米）。距离走地面标定/fx 那套，
+            没标定时该条件永远不满足（先跑 tools/calib_floor.py）。
+        min_width：最小宽度占比（0.05 = 5%），太小的当作噪声忽略。
+        seen：连续多少帧满足才算数（颜色检测会闪断）。
+        timeout：最长等待时间（秒）。
+        max_width：最大宽度占比上限（None 表示不限）；可过滤大片蓝色地面等超宽误检。
+        min_aspect：最小高宽比 ``height / width``（None 表示不限）；哑铃物料呈竖长形态，
+            设如 0.60 可过滤扁平的地面蓝条/色块。
+    返回：
+        dict | None：命中的物料字典，超时返回 None。
     """
     colors = None
     if color is not None:
@@ -1428,12 +1681,20 @@ def wait_material(color: str | tuple[str, ...] | None = None,
     while time.monotonic() - t0 < timeout:
         alive()
         snap = snapshot()
+        frame_w = max(1, int(snap["w"]))
         best = None
         for b in snap["blocks"]:
             if colors is not None and b["color"] not in colors:
                 continue
-            if b["width"] / max(1, snap["w"]) < min_width:
+            w_frac = float(b["width"]) / float(frame_w)
+            if w_frac < float(min_width):
                 continue
+            if max_width is not None and w_frac > float(max_width):
+                continue
+            if min_aspect is not None:
+                aspect = float(b["height"]) / max(1.0, float(b["width"]))
+                if aspect < float(min_aspect):
+                    continue
             if within_mm is not None:
                 d = _block_dist(b, snap)
                 if d is None or d > within_mm:
@@ -1466,10 +1727,415 @@ def _block_dist(block: dict, snap: dict) -> float | None:
         return None
 
 
-def line() -> tuple[float | None, float]:
-    """相机看到黑线的 (横向偏移 -1~+1, 置信度)。没看到就是 (None, 0.0)。"""
+def line_band(min_conf: float = 0.30) -> dict | None:
+    """读取最新一帧抗干扰黑胶带检测结果（需要打开 ``"line"`` 视觉开关）。
+
+    参数：
+        min_conf：最低置信度门限（0~1），低于此值当作未看到。
+    返回：
+        dict | None：包含 ``offset / far_offset / y_bottom / y_top / span_y /
+        width_frac / angle_deg / conf / rows`` 的字典；陈旧或未检测到返回 None。
+    """
     snap = snapshot()
-    return snap["line"], snap["conf"]
+    if float(snap.get("age", 0.0)) > 1.0:
+        return None
+    raw = snap.get("line_band")
+    if not isinstance(raw, dict):
+        return None
+    if float(raw.get("conf", 0.0)) < float(min_conf):
+        return None
+    return dict(raw)
+
+
+def _set_line_detect(enabled: bool) -> bool | None:
+    """尝试切换视觉 ``"line"`` 检测开关并返回切换前的原状态。
+
+    参数：
+        enabled：期望设置的布尔状态。
+    返回：
+        bool | None：切换前的原状态；若 vision.detect_config 不可用返回 None。
+    """
+    try:
+        from vision import detect_config
+
+        prev = bool(detect_config.enabled("line"))
+        if prev != bool(enabled):
+            detect_config.set_enabled("line", bool(enabled))
+        return prev
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _wait_fresh_band(
+    min_conf: float,
+    seen: int,
+    wait_sec: float,
+    bits: tuple[int, ...],
+    max_active: int,
+) -> tuple[dict | None, bool]:
+    """停稳等待新视觉帧，检查是否稳定看到黑胶带或脚下红外已压线。
+
+    参数：
+        min_conf：黑带最低置信度。
+        seen：需要连续命中的不同帧数（按 seq 去重）。
+        wait_sec：最长等待秒数。
+        bits：红外合法压线通道。
+        max_active：红外允许同时亮起的最大通道数。
+    返回：
+        (band_dict | None, ir_caught)：分别表示稳定检出的黑带字典与红外是否已压线。
+    """
+    end = time.monotonic() + max(0.04, float(wait_sec))
+    last_seq = -1
+    hits = 0
+    latest: dict | None = None
+    while time.monotonic() < end:
+        alive()
+        if _ir_hit(ir(), bits=bits, max_active=max_active):
+            return None, True
+        snap = snapshot()
+        seq = int(snap.get("seq", 0))
+        if seq == last_seq:
+            time.sleep(0.02)
+            continue
+        last_seq = seq
+        if float(snap.get("age", 0.0)) <= 1.0:
+            raw = snap.get("line_band")
+            if isinstance(raw, dict) and float(raw.get("conf", 0.0)) >= float(min_conf):
+                hits += 1
+                latest = dict(raw)
+                if hits >= max(1, int(seen)):
+                    return latest, False
+            else:
+                hits = 0
+                latest = None
+        time.sleep(0.02)
+    return None, False
+
+
+def rejoin_line(
+    direction: str = "auto",
+    max_deg: float = 110.0,
+    search_w: float = 0.50,
+    approach_v: float = 0.08,
+    max_approach_mm: float = 420.0,
+    blind_mm: float = 150.0,
+    min_conf: float = 0.30,
+    bits: tuple[int, ...] = (0, 1, 2, 3, 4),
+    confirm_ticks: int = 2,
+    max_active: int = 3,
+    stabilize_sec: float = 0.6,
+    stabilize_speed_mm_s: float = 80.0,
+    handover: bool = True,
+    timeout: float = 12.0,
+) -> bool:
+    """脱线/交接失败后，用相机在有限扇区内找回黑线并引导红外压线（纯编码器控角）。
+
+    分三阶段闭环：
+      1. 限角脉冲慢扫（不超过 ±max_deg，防止转到 180° 掉头逆行；短转+停稳防模糊），
+         检出抗干扰黑胶带（line_band）后原地微调对中；
+      2. 视觉伺服低速前进瞄准黑带，实时盯紧五路红外；黑带滑出画面底端盲区时
+         自动慢速盲补最多 blind_mm，直到红外连续 confirm_ticks 拍合法压线；
+      3. 停稳并按 handover 交还下位机低速稳线。
+
+    参数：
+        direction：优先扫描侧，"left" / "right" / "auto"（先左后右）。
+        max_deg：相对起始朝向单侧最大扫描角度（度，默认 110°，上限 135° 防逆行）。
+        search_w：扫描与对中微调的角速度幅值（rad/s）。
+        approach_v：视觉引导前进压线的线速度（m/s）。
+        max_approach_mm：引导前进的最大安全距离（mm）。
+        blind_mm：黑带滑出画面底沿盲区后允许继续直行找红外的最大距离（mm）。
+        min_conf：黑带检测最低置信度门限（0~1）。
+        bits：视为成功压线的红外通道，默认五路任一 (0, 1, 2, 3, 4)。
+        confirm_ticks：红外压线连续确认拍数（每拍 20ms，默认 2 拍 = 40ms）。
+        max_active：红外允许同时亮起的最大通道数（默认 3，过滤大片黑块）。
+        stabilize_sec：压线交接后低速循迹稳线时长（秒）。
+        stabilize_speed_mm_s：稳线阶段下位机循迹速度（mm/s）。
+        handover：压线后是否交还下位机 track()（默认 True）。
+        timeout：整次找线总超时（秒）。
+    返回：
+        bool：True 表示已重新压回黑线，False 表示超时或扇区内未找到线（会安全停车）。
+    """
+    dir_norm = str(direction or "auto").strip().lower()
+    if dir_norm not in ("left", "right", "auto"):
+        raise ValueError(f"direction 必须是 'left' / 'right' / 'auto'，收到 {direction!r}")
+
+    # 限制最大单侧扫角，避免转满 180° 锁到身后刚走过的黑线导致逆行
+    limit_deg = max(15.0, min(135.0, float(max_deg)))
+    w_scan = max(0.35, min(0.90, abs(float(search_w))))
+    v_go = max(0.04, min(0.15, abs(float(approach_v))))
+    need_ticks = max(1, int(confirm_ticks))
+    deadline = time.monotonic() + max(1.0, float(timeout))
+
+    # 若脚下红外已经合法压线，无需动相机，直接交接稳线
+    if _ir_hit(ir(), bits=bits, max_active=max_active):
+        if handover:
+            track(speed_mm_s=float(stabilize_speed_mm_s))
+            if float(stabilize_sec) > 0.0:
+                wait(float(stabilize_sec))
+        return True
+
+    _c().go(0.0, 0.0)
+    prev_line_on = _set_line_detect(True)
+    handed_over = False
+    try:
+        # 记录起始编码器，整次扫描都相对起点限制在 [-limit_deg, +limit_deg]
+        enc_origin = enc()
+        targets = (-limit_deg, +limit_deg) if dir_norm == "right" else (+limit_deg, -limit_deg)
+
+        for attempt in range(2):
+            if time.monotonic() >= deadline:
+                break
+
+            # ---- 阶段 1：先原地看一帧，没看到再限角脉冲扫描 -----------------
+            band, ir_ok = _wait_fresh_band(min_conf, seen=2, wait_sec=0.28, bits=bits, max_active=max_active)
+            if ir_ok:
+                break
+
+            if band is None:
+                dir_cn = "右侧" if targets[0] < 0 else "左侧"
+                note(f"视觉找线：优先向{dir_cn}限角扫描（±{limit_deg:.0f}°）")
+                for tgt_deg in targets:
+                    while time.monotonic() < deadline:
+                        alive()
+                        if _ir_hit(ir(), bits=bits, max_active=max_active):
+                            ir_ok = True
+                            break
+                        cur_deg = turned_deg(enc_origin)
+                        diff = tgt_deg - cur_deg
+                        if abs(diff) <= 4.0:
+                            break
+                        step_sign = 1.0 if diff > 0.0 else -1.0
+                        # 脉冲慢转 0.22s，再停稳抓清晰帧防止运动模糊
+                        pulse_end = min(deadline, time.monotonic() + 0.22)
+                        while time.monotonic() < pulse_end:
+                            alive()
+                            if _ir_hit(ir(), bits=bits, max_active=max_active):
+                                ir_ok = True
+                                break
+                            cur_deg = turned_deg(enc_origin)
+                            if (step_sign > 0 and cur_deg >= tgt_deg) or (step_sign < 0 and cur_deg <= tgt_deg):
+                                break
+                            _c().go(0.0, step_sign * w_scan)
+                            time.sleep(0.02)
+                        _c().go(0.0, 0.0)
+                        if ir_ok:
+                            break
+                        band, ir_ok = _wait_fresh_band(
+                            min_conf, seen=2, wait_sec=0.22, bits=bits, max_active=max_active,
+                        )
+                        if ir_ok or band is not None:
+                            break
+                    if ir_ok or band is not None:
+                        break
+
+            if ir_ok:
+                break
+            if band is None:
+                note("视觉找线：限角扇区内未检出有效黑线")
+                _c().halt()
+                return False
+
+            # ---- 阶段 1.5：原地微调把黑带中心对准画面中央 -------------------
+            note(f"视觉找线：看到黑线（偏 {band['offset']:+.2f}），原地对中")
+            for _ in range(8):
+                if time.monotonic() >= deadline:
+                    break
+                off = float(band["offset"])
+                if abs(off) <= 0.14:
+                    break
+                cur_deg = turned_deg(enc_origin)
+                # offset > 0 黑线在右，需右转 (sign < 0)
+                adj_sign = -1.0 if off > 0.0 else 1.0
+                if (adj_sign > 0 and cur_deg >= limit_deg + 15.0) or (
+                    adj_sign < 0 and cur_deg <= -(limit_deg + 15.0)
+                ):
+                    break
+                pulse_t = max(0.08, min(0.18, abs(off) * 0.22))
+                pulse_end = min(deadline, time.monotonic() + pulse_t)
+                while time.monotonic() < pulse_end:
+                    alive()
+                    if _ir_hit(ir(), bits=bits, max_active=max_active):
+                        ir_ok = True
+                        break
+                    _c().go(0.0, adj_sign * min(w_scan, 0.45))
+                    time.sleep(0.02)
+                _c().go(0.0, 0.0)
+                if ir_ok:
+                    break
+                new_band, ir_ok = _wait_fresh_band(
+                    min_conf, seen=1, wait_sec=0.20, bits=bits, max_active=max_active,
+                )
+                if ir_ok:
+                    break
+                if new_band is not None:
+                    band = new_band
+
+            if ir_ok:
+                break
+
+            # ---- 阶段 2：视觉伺服低速前进，直到脚下红外压线 -----------------
+            note("视觉找线：引导前进等待红外压线")
+            enc_go0 = enc()
+            hit_streak = 0
+            lost_at: float | None = None
+            blind_enc0: tuple[int, int] | None = None
+            last_y_bot = float(band.get("y_bottom", 0.0))
+            last_off = float(band.get("offset", 0.0))
+            need_rescan = False
+
+            while time.monotonic() < deadline:
+                alive()
+                if _ir_hit(ir(), bits=bits, max_active=max_active):
+                    hit_streak += 1
+                    if hit_streak >= need_ticks:
+                        ir_ok = True
+                        break
+                else:
+                    hit_streak = 0
+
+                moved = moved_mm(enc_go0)
+                if moved >= float(max_approach_mm):
+                    note(f"视觉找线：前进 {moved:.0f}mm 仍未压线")
+                    break
+
+                cur_band = line_band(min_conf=min_conf)
+                if cur_band is not None:
+                    lost_at = None
+                    blind_enc0 = None
+                    last_off = float(cur_band["offset"])
+                    last_y_bot = float(cur_band.get("y_bottom", last_y_bot))
+                    # 偏差很大时先原地摆正，避免斜着冲过黑线
+                    if abs(last_off) > 0.48:
+                        _c().go(0.0, _steer(last_off, 1.2, 0.55))
+                    else:
+                        v_cmd = v_go * max(0.55, 1.0 - 0.6 * abs(last_off))
+                        _c().go(v_cmd, _steer(last_off, 1.4, 0.65))
+                else:
+                    now = time.monotonic()
+                    if last_y_bot >= 0.58:
+                        # 黑带已经贴近画面下沿并进入车头近距盲区：保持方向慢补一小段
+                        if blind_enc0 is None:
+                            blind_enc0 = enc()
+                        if moved_mm(blind_enc0) >= float(blind_mm):
+                            note("视觉找线：盲补完成仍未压线")
+                            need_rescan = True
+                            break
+                        _c().go(max(0.05, v_go * 0.8), _steer(last_off, 0.5, 0.25))
+                    else:
+                        _c().go(0.0, 0.0)
+                        if lost_at is None:
+                            lost_at = now
+                        elif now - lost_at >= 0.40:
+                            need_rescan = True
+                            break
+                time.sleep(0.02)
+
+            _c().go(0.0, 0.0)
+            if ir_ok:
+                break
+            if not need_rescan or attempt >= 1:
+                return False
+
+        # ---- 阶段 3：已压线，交还下位机低速稳线 -----------------------------
+        _c().go(0.0, 0.0)
+        if not ir_ok:
+            return False
+        note("视觉找线：红外已压线，交回循迹稳线")
+        if handover:
+            track(speed_mm_s=float(stabilize_speed_mm_s))
+            if float(stabilize_sec) > 0.0:
+                wait(float(stabilize_sec))
+            handed_over = True
+        return True
+    finally:
+        if not handed_over:
+            _c().halt()
+        if prev_line_on is not None:
+            _set_line_detect(prev_line_on)
+
+
+def track_guarded(
+    speed_mm_s: float | None = None,
+    lost_sec: float = 0.7,
+    max_deg: float = 105.0,
+    max_retries: int = 2,
+    duration: float | None = None,
+    stop_after: bool = False,
+) -> bool:
+    """带「脱线超时自动相机找线」保护的下位机循迹循环。
+
+    正常巡航完全交由 STM32 下位机循迹模块执行；上位机仅按 50Hz 监测五路红外：
+    若连续 ``lost_sec`` 秒全白脱线，立即刹车（阻止下位机低速寻线继续往前乱冲），
+    并按脱线前最后一次红外的偏出侧调用 :func:`rejoin_line` 限角找回黑线再恢复循迹。
+
+    注意：严禁在 D 区入口等「刻意等五路红外全脱线」的阶段使用本函数。
+
+    参数：
+        speed_mm_s：下位机循迹速度（mm/s）；None 表示沿用默认速度。
+        lost_sec：连续红外全白触发视觉找线的时间阈值（秒，默认 0.7s）。
+        max_deg：单侧最大扫描角度（度，默认 105°，防 180° 掉头逆行）。
+        max_retries：连续找线失败达到此次数后安全停车退出（默认 2）。
+        duration：最长运行时长（秒）；None 表示持续运行直到被外部停止/摇杆打断。
+        stop_after：按 duration 正常结束时是否停车（默认 False 方便衔接下一段）。
+    返回：
+        bool：True 表示按 duration 正常完成，False 表示脱线恢复连续失败而安全停车。
+    """
+    lost_limit = max(0.20, float(lost_sec))
+    retry_limit = max(1, int(max_retries))
+    stab_speed = 80.0 if speed_mm_s is None else min(80.0, max(30.0, float(speed_mm_s)))
+
+    track(speed_mm_s=speed_mm_s)
+    t_start = time.monotonic()
+    lost_at: float | None = None
+    last_dir = "auto"
+    fail_streak = 0
+    note("保护循迹运行中（脱线自动相机找线）")
+
+    while True:
+        alive()
+        now = time.monotonic()
+        if duration is not None and (now - t_start) >= float(duration):
+            if stop_after:
+                stop()
+            return True
+
+        mask = ir()
+        if mask != 0:
+            lost_at = None
+            fail_streak = 0
+            bias = _ir_bias_direction(mask)
+            if bias != "auto":
+                last_dir = bias
+        else:
+            if lost_at is None:
+                lost_at = now
+            elif (now - lost_at) >= lost_limit:
+                # 先立即刹车，防止下位机 LINE_FOLLOW_SEARCHING 继续往前带偏
+                stop()
+                dir_cn = {"left": "左侧", "right": "右侧", "auto": "两侧"}[last_dir]
+                note(f"循迹脱线超 {lost_limit:.1f}s，刹车并向{dir_cn}相机找线")
+                ok = rejoin_line(
+                    direction=last_dir,
+                    max_deg=float(max_deg),
+                    stabilize_sec=0.5,
+                    stabilize_speed_mm_s=stab_speed,
+                    handover=True,
+                )
+                if ok:
+                    fail_streak = 0
+                    lost_at = None
+                    track(speed_mm_s=speed_mm_s)
+                    note("保护循迹：已找回黑线，恢复循迹")
+                else:
+                    fail_streak += 1
+                    lost_at = time.monotonic()
+                    if fail_streak >= retry_limit:
+                        stop()
+                        note(f"保护循迹：连续 {fail_streak} 次未找回黑线，已停车")
+                        return False
+                    # 未达上限前继续停稳再试一次反方向
+                    last_dir = "right" if last_dir == "left" else ("left" if last_dir == "right" else "auto")
+        time.sleep(0.02)
 
 
 def corner(direction: str | None = None, min_conf: float = 0.0) -> dict | None:
@@ -2159,7 +2825,7 @@ def on_line(bits: tuple[int, ...] = LINE_BITS, need_all: bool = False) -> bool:
 
 __all__ = [
     "Stopped", "Aborted", "alive", "note", "log",
-    "go", "stop", "track", "wait",
+    "go", "stop", "track", "track_until_turn", "wait",
     "enc", "moved_mm", "go_mm", "turned_deg",
     "yaw_deg", "yaw_ready", "reset_yaw", "turn_sensor",
     "turn_left", "turn_right", "turn_until_line",
@@ -2168,7 +2834,7 @@ __all__ = [
     "lift_ready", "lift_to", "lift_wait",
     "snapshot", "blocks", "find_block", "wait_block", "wait_material", "rings",
     "qr", "reset_qr", "wait_qr",
-    "line", "corner", "wait_corner",
+    "line_band", "rejoin_line", "track_guarded", "corner", "wait_corner",
     "CORNER_TRACK_SPEED_MM_S", "CORNER_TRIGGER_DIST_MM", "CORNER_TRIGGER_MIN_Y",
     "CORNER_AXLE_OFFSET_MM", "CORNER_LATENCY_COMP_MM", "CORNER_FALLBACK_FORWARD_MM",
     "seek_corner", "advance_to_corner", "turn_corner",

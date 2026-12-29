@@ -529,6 +529,29 @@ class RingDetector:
                 rings_out, numbered = pair_result
                 if numbered:
                     rings_out.sort(key=lambda r: r.cx)
+                    # 若已可靠认出 #1 和 #3（例如 #2 的数字被场地拼接黑缝连到圆环而漏检），
+                    # 在两环中点做无色度/无遮挡的径向环带验证，真环未被物料挡住时补全 #2。
+                    if (
+                        len(rings_out) == 2
+                        and rings_out[0].number == 1
+                        and rings_out[1].number == 3
+                    ):
+                        mid_ring = self._recover_middle_ring(
+                            gray, bgr, rings_out[0], rings_out[1], short
+                        )
+                        if mid_ring is not None:
+                            triple_rings = [rings_out[0], mid_ring, rings_out[1]]
+                            spacing = _spacing_of(triple_rings)
+                            smoothed = self._smooth_triple(triple_rings, spacing, now)
+                            debug["mode"] = "digit_pair_mid"
+                            debug["held"] = False
+                            debug["timings"]["fallback"] = 0.0
+                            debug["grouping"] = {
+                                "source": "digit_pair_mid",
+                                "spacing": float(spacing),
+                                "count": 3,
+                            }
+                            return smoothed
                     debug["mode"] = "digit_pair"
                     debug["timings"]["fallback"] = 0.0
                     return rings_out
@@ -666,7 +689,7 @@ class RingDetector:
         enhanced = self._clahe.apply(work)
         blur = cv2.GaussianBlur(enhanced, (3, 3), 0)
         block = self._digit_block_size(height, width)
-        binary = cv2.adaptiveThreshold(
+        raw_binary = cv2.adaptiveThreshold(
             blur,
             255,
             cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
@@ -674,12 +697,39 @@ class RingDetector:
             block,
             self.digit_thresh_c,
         )
-        binary = cv2.morphologyEx(
-            binary,
+        closed_binary = cv2.morphologyEx(
+            raw_binary,
             cv2.MORPH_CLOSE,
             np.asarray([[0, 1, 0], [1, 1, 1], [0, 1, 0]], np.uint8),
         )
+        digits = self._extract_digits_from_binary(work, bgr, closed_binary, scale)
+        # 场地拼接黑缝穿过数字（如 C 区 2 号环）时，MORPH_CLOSE 容易把数字与接缝/圆环
+        # 粘成一个大连通域而漏检。仅当闭运算已找到 1~2 个候选但未凑齐三点时，用未闭运算
+        # 的 raw_binary 补扫一次，零噪声开销且不损失远距弱笔画召回。
+        if 1 <= len(digits) <= 4 and self._pick_digit_triple(digits) is None:
+            raw_digits = self._extract_digits_from_binary(work, bgr, raw_binary, scale)
+            if raw_digits:
+                digits = self._merge_digits(digits + raw_digits)
+        return digits
 
+    def _extract_digits_from_binary(
+        self,
+        work: np.ndarray,
+        bgr: np.ndarray | None,
+        binary: np.ndarray,
+        scale: float,
+    ) -> list[_Digit]:
+        """从二值连通域提取白纸低色度数字锚点。
+
+        参数：
+            work：缩放后的灰度工作图。
+            bgr：原分辨率 BGR 彩图（可为 None）。
+            binary：前景为 255 的二值图。
+            scale：work 相对原图的缩放比例。
+        返回：
+            list[_Digit]：按置信度降序排列的数字候选列表。
+        """
+        height, width = work.shape[:2]
         count, labels, stats, _ = cv2.connectedComponentsWithStats(
             binary, connectivity=8
         )
@@ -987,6 +1037,119 @@ class RingDetector:
             score=float(ring.score),
         )
 
+    def _recover_middle_ring(
+        self,
+        gray: np.ndarray,
+        bgr: np.ndarray | None,
+        ring_one: Ring,
+        ring_three: Ring,
+        short: float,
+    ) -> Ring | None:
+        """已知可靠 #1/#3 时，在中点用低色度+白纸占比+径向同心环验证补全 #2。
+
+        适用场景：场地拼接黑缝穿过 #2 数字导致连通域与圆环粘连而漏检数字，但同心圆环
+        本身完整且未被物料遮挡。若 #2 上放有绿/深蓝/浅蓝圆柱物料或被黑布遮挡，会被
+        中心色度检查和白纸亮度占比检查拦截，不会误报。
+
+        参数：
+            gray：原分辨率灰度图。
+            bgr：原分辨率 BGR 彩图（可为 None）。
+            ring_one：已验证的 1 号环。
+            ring_three：已验证的 3 号环。
+            short：画面短边像素数。
+        返回：
+            Ring | None：验证通过时返回补全的 2 号环，否则返回 None。
+        """
+        # mx / my：#1 与 #3 连线的几何中点（预期 #2 圆心）
+        mx = 0.5 * (float(ring_one.cx) + float(ring_three.cx))
+        my = 0.5 * (float(ring_one.cy) + float(ring_three.cy))
+        spacing = 0.5 * float(
+            np.hypot(ring_three.cx - ring_one.cx, ring_three.cy - ring_one.cy)
+        )
+        expected_radius = spacing * RING_RADIUS_PER_SPACING
+        if expected_radius < 6.0:
+            return None
+
+        # 先做低开销中心圆盘遮挡检查（<0.1ms）：绿/蓝物料会触发高色度，黑布遮挡会触发
+        # 低白纸占比，直接拦截，避免对被物料遮挡的 2 号环白跑径向搜索。
+        height, width = gray.shape[:2]
+        core_r = max(4, int(round(0.45 * expected_radius)))
+        mx0 = max(0, int(round(mx)) - core_r)
+        mx1 = min(width, int(round(mx)) + core_r + 1)
+        my0 = max(0, int(round(my)) - core_r)
+        my1 = min(height, int(round(my)) + core_r + 1)
+        gray_mid = gray[my0:my1, mx0:mx1]
+        if gray_mid.size < 16 or float(np.mean(gray_mid >= _DIGIT_PAPER_MIN)) < 0.45:
+            return None
+        if bgr is not None:
+            bgr_mid = bgr[my0:my1, mx0:mx1]
+            chroma_mid = (
+                np.max(bgr_mid, axis=2).astype(np.int16)
+                - np.min(bgr_mid, axis=2).astype(np.int16)
+            )
+            if (
+                float(np.median(chroma_mid)) > 28.0
+                or float(np.percentile(chroma_mid, 90.0)) > 45.0
+            ):
+                return None
+
+        r_min = max(4.0, 0.28 * expected_radius)
+        r_max = min(self.ring_search_frac * short, 1.65 * expected_radius)
+        cx, cy, ev = self._locate_rings(
+            gray,
+            mx,
+            my,
+            r_min,
+            r_max,
+            half=max(4.0, 0.15 * expected_radius),
+            force=True,
+        )
+        if ev is None:
+            return None
+        if (
+            ev.good_dirs < max(12, _PARTIAL_MIN_DIRS)
+            or ev.quads < _PARTIAL_MIN_QUADS
+            or ev.opp_pairs < 4
+            or ev.depth_median < _PARTIAL_MIN_DEPTH
+            or ev.paper_ratio < _PARTIAL_MIN_PAPER_RATIO
+            or ev.contrast < self.min_contrast
+        ):
+            return None
+        if not (0.55 * expected_radius <= ev.radius <= 1.35 * expected_radius):
+            return None
+        if float(np.hypot(cx - mx, cy - my)) > 0.35 * expected_radius:
+            return None
+
+        # 对细化后的圆心再复核一次中心遮挡，防止搜索偏移后落到物料边缘
+        x0 = max(0, int(round(cx)) - core_r)
+        x1 = min(width, int(round(cx)) + core_r + 1)
+        y0 = max(0, int(round(cy)) - core_r)
+        y1 = min(height, int(round(cy)) + core_r + 1)
+        gray_patch = gray[y0:y1, x0:x1]
+        if gray_patch.size < 16 or float(np.mean(gray_patch >= _DIGIT_PAPER_MIN)) < 0.45:
+            return None
+        if bgr is not None:
+            bgr_patch = bgr[y0:y1, x0:x1]
+            chroma = (
+                np.max(bgr_patch, axis=2).astype(np.int16)
+                - np.min(bgr_patch, axis=2).astype(np.int16)
+            )
+            if float(np.median(chroma)) > 28.0 or float(np.percentile(chroma, 90.0)) > 45.0:
+                return None
+
+        radius = float(ev.radius)
+        if not (0.65 * expected_radius <= radius <= 1.25 * expected_radius):
+            radius = float(expected_radius)
+        score = min(float(ring_one.score), float(ring_three.score))
+        return Ring(
+            number=2,
+            cx=float(cx),
+            cy=float(cy),
+            radius=radius,
+            circles=max(1, int(round(ev.valleys))),
+            score=score,
+        )
+
     # ---------------------------------------------------------------- 数字 -> 环
     def _digit_ring(
         self,
@@ -1086,7 +1249,9 @@ class RingDetector:
         for ring in rings:
             previous = self._ema.get(ring.number)
             if previous is not None:
-                jump = max(0.9 * float(ring.radius), 0.35 * float(spacing))
+                # 仅在静止微抖（<=10px 或 0.25 半径）时做 EMA 平滑；
+                # 车身转动/前进引起较大位移时立刻跟上，防止控制闭环因相位滞后过冲打摆。
+                jump = max(10.0, 0.25 * float(ring.radius))
                 distance = float(np.hypot(ring.cx - previous[0], ring.cy - previous[1]))
                 if distance <= jump:
                     cx = alpha * ring.cx + (1.0 - alpha) * previous[0]

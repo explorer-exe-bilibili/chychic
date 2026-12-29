@@ -53,6 +53,8 @@ _state = {
     "t": 0.0,
     "estop": False,
     "lf": False,
+    #: 手动「基础循迹」模式下脱线超时是否自动停车并用相机限角找线
+    "lf_recover": False,
 }
 _lock = threading.Lock()
 
@@ -81,6 +83,10 @@ QR_EVERY = 10
 VISION_ACTIVE_FPS = 20.0
 VISION_IDLE_FPS = 5.0
 
+#: UVC 摄像头断流自动重连阈值与重试冷却时间（秒）：USB 闪断重枚举后自动恢复。
+VISION_REOPEN_TIMEOUT = 4.0
+VISION_REOPEN_COOLDOWN = 3.0
+
 #: 网页 /video MJPEG 推流帧率上限（Hz），与视觉检测线程完全解耦。
 VIDEO_STREAM_FPS = 10.0
 
@@ -101,6 +107,8 @@ _vision = {
     "rows": 0,
     #: 直角拐角检测结果（vision.line.CornerDetection），随 "line" 开关一起更新。
     "corner": None,
+    #: 抗干扰单黑胶带检测结果（vision.line.LineBand），随 "line" 开关一起更新。
+    "line_band": None,
     "blocks": [],
     "rings": [],
     #: 严格模式过滤后的圆环/双边线，只给网页显示和视频标注用；
@@ -151,22 +159,28 @@ def _clear_qr() -> None:
 
 
 def _faults_payload(mcu: "MCU | None") -> dict:
-    """提取下位机状态字中的关键故障/告警标志（低电压/堵转/看门狗/急停）。
+    """提取下位机状态字中的关键故障/告警标志（低电压/堵转/看门狗/急停/编码器）。
+
+    注意：STM32 固件 app_comm.c 中 ST_ENCODER（bit 0 = 1）表示编码器正常启用，
+    因此仅在下位机在线且 ST_ENCODER 为 0 时才标记 encoder_err=True。
 
     参数：
         mcu：MCU 控制器实例，可为 None。
     返回：
-        dict：包含 low_volt / stall / watchdog / estop / encoder_err / status。
+        dict：包含 low_volt / stall / watchdog / estop / encoder_ok / encoder_err / status。
     """
     st = mcu.state if mcu is not None else None
+    online = bool(mcu is not None and mcu.is_online() and st is not None)
     bits = int(st.status) if st is not None else 0
+    encoder_ok = bool(bits & p.ST_ENCODER)
     return {
         "status": bits,
         "low_volt": bool(bits & p.ST_LOW_VOLT),
         "stall": bool(bits & p.ST_STALL),
         "watchdog": bool(bits & p.ST_WATCHDOG),
         "estop": bool(bits & p.ST_ESTOP),
-        "encoder_err": bool(bits & p.ST_ENCODER),
+        "encoder_ok": encoder_ok,
+        "encoder_err": bool(online and not encoder_ok),
     }
 
 
@@ -669,6 +683,8 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
         pass
 
     last_seq = -1
+    last_frame_t = time.monotonic()
+    last_reopen_t = 0.0
     qr_text = ""
     frame_no = 0
     ring_hold: dict[int, tuple] = {}
@@ -691,9 +707,32 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                 qr_text = ""
             frame, seq = cam.read()
             if frame is None or seq == last_seq:
+                if (
+                    hasattr(cam, "reopen")
+                    and (t_frame - last_frame_t) >= VISION_REOPEN_TIMEOUT
+                    and (t_frame - last_reopen_t) >= VISION_REOPEN_COOLDOWN
+                ):
+                    last_reopen_t = t_frame
+                    print(
+                        f"  [warn] 相机连续 {t_frame - last_frame_t:.1f}s 无新帧，尝试自动重连…",
+                        flush=True,
+                    )
+                    try:
+                        cam.reopen()
+                        last_seq = -1
+                        last_frame_t = time.monotonic()
+                        with _vision_lock:
+                            _vision["err"] = ""
+                        print("  [info] 相机自动重连成功", flush=True)
+                    except Exception as reopen_exc:  # noqa: BLE001
+                        msg = f"相机重连失败：{reopen_exc}"
+                        print(f"  [warn] {msg}", flush=True)
+                        with _vision_lock:
+                            _vision["err"] = msg
                 stop_evt.wait(0.01)
                 continue
             last_seq = seq
+            last_frame_t = t_frame
             frame_no += 1
             # 每帧只读一次检测开关快照和视频客户端状态：网页切开关，下一帧就生效。
             cfg = detect_config.snapshot()
@@ -720,6 +759,8 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                 if ok:
                     buf.tofile(str(save_dir / f"frame_{frame_no:06d}.jpg"))
             det = line_det.detect(frame) if cfg["line"] else None
+            # LineDetector.detect() 已统一走抗干扰黑带检测，避免重复跑一遍全分辨率阈值
+            band_det = det if (det is not None and hasattr(det, "y_bottom")) else None
             corner_det = (
                 line_det.detect_corner(frame)
                 if cfg["line"] and hasattr(line_det, "detect_corner")
@@ -774,6 +815,7 @@ def _vision_worker(cam, line_det, block_det, ring_det, tag_det, qr_reader,
                     curve=det.curve if det else 0.0,
                     rows=int(det.rows) if det else 0,
                     corner=corner_det,
+                    line_band=band_det,
                     lanes=lanes_all,
                     lanes_display=lanes_display,
                     finish=finish_det,
@@ -824,8 +866,9 @@ def _calib_overview() -> dict:
     """
     over: dict = {}
     try:
-        # 先按启动时的规则应用 params.json，保证显示的就是运行时真正在用的值
-        over = params.load_override() or {}
+        # 顺手处理参数文件变更（若主循环还没轮到），再只读 JSON 做来源标注
+        _reload_params(mcu=_mission_link.mcu if _mission_link is not None else None)
+        over = params.read_override() or {}
     except Exception:  # noqa: BLE001
         over = {}
 
@@ -882,16 +925,50 @@ def _calib_overview() -> dict:
     }
 
 
+def _gyro_turn_enabled() -> bool:
+    """判断当前是否启用了手机陀螺仪转向。
+
+    参数：
+        无。
+    返回：
+        bool：params.TURN_SENSOR 非 "encoder" 时返回 True，否则返回 False。
+    """
+    mode = str(getattr(params, "TURN_SENSOR", "encoder")).strip().lower()
+    return mode != "encoder"
+
+
+def _set_gyro_turn(enabled: bool) -> str:
+    """切换转向传感器模式（WebUI 陀螺仪开关调用）。
+
+    参数：
+        enabled：True 切为 "gyro"（优先陀螺仪，离线自动退回编码器）；
+                 False 切为 "encoder"（强制使用编码器）。
+    返回：
+        str：切换后的 params.TURN_SENSOR 字符串值。
+    """
+    global _turn_sensor_runtime
+    mode = "gyro" if enabled else "encoder"
+    params.TURN_SENSOR = mode
+    _turn_sensor_runtime = mode
+    return mode
+
+
 def _imu_payload() -> dict | None:
-    """手机 IMU 的航向摘要（给网页显示）。没 IMU 就是 None。"""
+    """手机 IMU 的航向摘要（给网页显示）。没 IMU 就是 None。
+
+    返回：
+        dict | None：含 yaw/age/ready/bias_dps/sign/use_gyro；从未收到 IMU 帧时 age 为 None。
+    """
     if _yaw is None:
         return None
+    age = _yaw.age()
     return {
         "yaw": round(_yaw.yaw_deg(), 1),
-        "age": round(_yaw.age(), 2),
+        "age": None if age >= 1e6 else round(age, 2),
         "ready": _yaw.ready(),
         "bias_dps": round(__import__("math").degrees(_yaw.bias), 2),
         "sign": 1 if _yaw.sign > 0 else -1,
+        "use_gyro": _gyro_turn_enabled(),
     }
 
 
@@ -960,6 +1037,18 @@ MISSION_FILE = Path(__file__).with_name("mission.py")
 #: api.py 的 mtime，变了就热加载 + 重新 bind
 _api_mtime: float | None = None
 
+#: params.py / params.json 的 mtime 快照；None 表示还没建立基准
+_params_stamp: tuple[int | None, int | None] | None = None
+#: 每次参数重载成功加一；主循环据此重发升降标定
+_params_generation = 0
+#: 参数重载的串行锁（主循环、HTTP 线程都可能触发）
+_params_check_lock = threading.RLock()
+#: 最近一次参数重载失败原因（空=正常）
+_params_reload_error = ""
+#: WebUI 陀螺仪开关是运行时状态：如果 params 文件没改 TURN_SENSOR，重载后保留它
+_turn_sensor_runtime: str | None = None
+_turn_sensor_file: str = "encoder"
+
 
 def _reload_api(force: bool = False) -> tuple[bool, str]:
     """api.py 改过就热加载，然后重新绑上控制器。返回 (是否可用, 提示语)。
@@ -1008,6 +1097,95 @@ def _reload_api(force: bool = False) -> tuple[bool, str]:
     _api_mtime = mtime
     print("  [剧本] api.py 已热加载", flush=True)
     return True, "api.py 已重新加载"
+
+
+def _params_stamp_now() -> tuple[int | None, int | None]:
+    """返回 params.py / params.json 的纳秒 mtime；缺文件用 None。"""
+    py_file = getattr(params, "__file__", None)
+    if not py_file:
+        return (None, None)
+    py = Path(py_file)
+
+    def mtime(p: Path) -> int | None:
+        try:
+            return p.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    return (mtime(py), mtime(py.with_name("params.json")))
+
+
+def _remember_params_stamp() -> None:
+    """启动时记下参数文件基准，避免把刚加载的文件再 reload 一次。"""
+    global _params_stamp, _turn_sensor_file
+    _params_stamp = _params_stamp_now()
+    _turn_sensor_file = str(getattr(params, "TURN_SENSOR", "encoder"))
+
+
+def _apply_reloaded_params(mcu=None) -> None:
+    """把新参数同步到启动时已经缓存旧值的运行时对象。
+
+    - MCU.wheel_base 是构造时传进去的旧轮距，必须改；
+    - api.py 顶层有 CORNER_* 等按 params 算出的常量，由 _reload_params 重建 API；
+    - 升降标定只下发一次，重置标记让新值重新下发；
+    - WebUI 的陀螺仪开关是运行时选择：只要文件里的 TURN_SENSOR 没变就保留。
+    """
+    global _params_generation, _turn_sensor_runtime, _turn_sensor_file
+    file_mode = str(getattr(params, "TURN_SENSOR", "encoder"))
+    if _turn_sensor_runtime is not None and file_mode == _turn_sensor_file:
+        params.TURN_SENSOR = _turn_sensor_runtime
+    elif file_mode != _turn_sensor_file:
+        _turn_sensor_runtime = None
+    _turn_sensor_file = file_mode
+    if mcu is not None:
+        try:
+            mcu.wheel_base = float(params.WHEEL_BASE)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [参数] 同步 MCU.wheel_base 失败：{exc}", flush=True)
+    link = _mission_link
+    if link is not None:
+        link._lift_cfg = False
+    _params_generation += 1
+
+
+def _reload_params(force: bool = False, mcu=None) -> tuple[bool, str]:
+    """params.py / params.json 变了就热重载，并把新值同步到 MCU / API。
+
+    主循环每 0.5s 查一次 mtime；mission 启动和 /mission/reload 也走这里。
+    出错时 params.reload() 保留旧值，这里记下这次失败（不每拍重试，等文件再变）。
+    """
+    global _params_stamp, _params_reload_error
+    with _params_check_lock:
+        stamp = _params_stamp_now()
+        if not force:
+            if _params_stamp is None:
+                _params_stamp = stamp
+                return True, ""
+            if stamp == _params_stamp:
+                return True, ""
+        try:
+            result = params.reload()
+        except Exception as exc:  # noqa: BLE001
+            _params_stamp = stamp
+            _params_reload_error = f"params 没加载上（继续用旧值）：{type(exc).__name__}: {exc}"
+            print("  [参数] " + _params_reload_error, flush=True)
+            return False, _params_reload_error
+        _params_stamp = stamp
+        _params_reload_error = ""
+        changed = result.get("changed") or []
+        _apply_reloaded_params(mcu)
+        msg = "params 已热加载" + (f"：{', '.join(changed)}" if changed else "")
+        # api.py 顶层有由 params 生成的 CORNER_* 常量与默认参数，必须重建；
+        # 正在跑的剧本还持有旧 api 模块对象，下一次启动才会拿到新的。
+        if _mission_link is not None:
+            api_ok, api_msg = _reload_api(force=True)
+            if not api_ok:
+                _params_reload_error = api_msg
+                print("  [参数] " + api_msg, flush=True)
+                return False, api_msg
+            msg += "（api 已同步）"
+        print("  [参数] " + msg, flush=True)
+        return True, msg
 
 
 def _load_mission(name: str, check_only: bool = False):
@@ -1246,6 +1424,20 @@ class MissionLink:
                 "width_frac": float(finish_obj.width_frac),
                 "far_dist": None if f_dist is None else round(float(f_dist)),
             }
+        band_obj = snap.get("line_band")
+        band_dict = None
+        if band_obj is not None:
+            band_dict = {
+                "offset": float(band_obj.offset),
+                "far_offset": float(band_obj.far_offset),
+                "y_bottom": float(band_obj.y_bottom),
+                "y_top": float(band_obj.y_top),
+                "span_y": float(band_obj.span_y),
+                "width_frac": float(band_obj.width_frac),
+                "angle_deg": float(band_obj.angle_deg),
+                "conf": float(band_obj.confidence),
+                "rows": int(band_obj.rows),
+            }
         return {
             "blocks": blocks,
             "rings": rings,
@@ -1262,6 +1454,7 @@ class MissionLink:
             "qr": snap.get("qr", ""),
             "line": snap["line"],
             "conf": snap["conf"],
+            "line_band": band_dict,
             "lanes": _lane_dict(snap.get("lanes")),
             "finish": finish_dict,
             "corner": corner_dict,
@@ -1296,7 +1489,11 @@ class MissionLink:
 
     # -- 起停 -----------------------------------------------------------
     def start(self, name: str) -> tuple[bool, str]:
-        # 先看看 api.py 有没有改过（改了就热加载），再重新编译剧本
+        # 参数文件改过也在这里热加载（会顺带重建 api），再重新编译剧本
+        ok, msg = _reload_params(mcu=self.mcu)
+        if not ok:
+            return False, msg
+        # 再看看 api.py 有没有单独改过（改了就热加载），再重新编译剧本
         ok, msg = _reload_api()
         if not ok:
             return False, msg
@@ -1316,6 +1513,39 @@ class MissionLink:
         )
         self._thread.start()
         return True, f"{func.__name__}() 已启动"
+
+    def start_guarded_lf(self) -> tuple[bool, str]:
+        """启动带「脱线自动相机找线」保护的手动基础循迹线程。
+
+        返回：
+            (ok, msg)：启动是否成功与提示文案。
+        """
+        ok, msg = _reload_params(mcu=self.mcu)
+        if not ok:
+            return False, msg
+        ok, msg = _reload_api()
+        if not ok:
+            return False, msg
+        api_mod = sys.modules.get("api")
+        if api_mod is None or not hasattr(api_mod, "track_guarded"):
+            return False, "api.track_guarded 不可用"
+        self.stop("")
+        self._stop_reason = ""
+        self._sent_lf_speed = None
+        self._alive.set()
+        with _mission_lock:
+            _mission.update(
+                name="lf_guard",
+                active=True,
+                note="保护循迹已启动（脱线自动相机找线）",
+                t0=time.monotonic(),
+            )
+        func = lambda: api_mod.track_guarded(lost_sec=0.7, max_deg=105.0, max_retries=2)
+        self._thread = threading.Thread(
+            target=self._run, args=(func,), name="mission-lf-guard", daemon=True
+        )
+        self._thread.start()
+        return True, "保护循迹已启动（脱线自动相机找线）"
 
     def _run(self, func) -> None:
         # 异常类从不参与热加载，所以这里 except 的身份永远有效
@@ -1752,6 +1982,8 @@ class Handler(BaseHTTPRequestHandler):
                 "mission": _mission_payload(),
                 "vision": _vision_payload(),
                 "imu": _imu_payload(),
+                "use_gyro": _gyro_turn_enabled(),
+                "lf_recover": bool(_state.get("lf_recover", False)),
             }
             self._send(200, json.dumps(data).encode(), "application/json")
         elif self.path.split("?")[0] == "/calib/overview":
@@ -1983,6 +2215,18 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
+        if u.path == "/imu/gyro":
+            # 网页上的「使用陀螺仪转向」勾选框：默认关闭（编码器），勾选后切到 gyro
+            raw = q.get("on", ["0"])[0].strip().lower()
+            on = raw in ("1", "true", "on", "yes")
+            mode = _set_gyro_turn(on)
+            self._send(
+                200,
+                json.dumps({"ok": True, "use_gyro": on, "turn_sensor": mode}).encode(),
+                "application/json",
+            )
+            return
+
         if u.path == "/limits":
             # 运行中改限幅：服务端仍然是最权威的一道夹子
             try:
@@ -2061,12 +2305,19 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self._send(500, json.dumps({"ok": False, "msg": str(exc)}).encode(), "application/json")
                 return
-            self._send(200, json.dumps({"ok": True, "path": path, "data": old}).encode(), "application/json")
+            # 立即热加载刚写的 params.json，让 MCU/API 同步；失败给出原因但仍保留文件
+            ok, msg = _reload_params(force=True, mcu=self.mcu)
+            self._send(200, json.dumps({"ok": ok, "path": path, "data": old, "reload": msg},
+                                       ensure_ascii=False).encode(), "application/json")
             return
 
         if u.path == "/mission/reload":
-            # 前端「重新加载」按钮：强制热加载 api.py，并试编译一遍 mission.py
-            ok, msg = _reload_api(force=True)
+            # 前端「重新加载」按钮：强制热加载 params + api，并试编译一遍 mission.py
+            ok, msg = _reload_params(force=True, mcu=self.mcu)
+            api_msg = msg
+            if ok and _mission_link is None:
+                # 极端情况（还没建 MissionLink）：params 重载没有顺带刷新 api
+                ok, api_msg = _reload_api(force=True)
             err = ""
             try:
                 _load_mission("a", check_only=True)
@@ -2074,7 +2325,7 @@ class Handler(BaseHTTPRequestHandler):
                 err = str(exc)
             self._send(
                 200,
-                json.dumps({"ok": ok and not err, "api": msg, "error": err},
+                json.dumps({"ok": ok and not err, "params": msg, "api": api_msg, "error": err},
                            ensure_ascii=False).encode(),
                 "application/json",
             )
@@ -2107,20 +2358,62 @@ class Handler(BaseHTTPRequestHandler):
                 "application/json",
             )
             return
+        if u.path == "/lf/recover":
+            # 手动基础循迹的「脱线相机找线」开关：运行时切换也会无缝更新当前循迹模式
+            parsed = _parse_onoff(q.get("on", [""])[0])
+            if parsed is None:
+                self._send(400, json.dumps({"ok": False, "msg": "参数 on 需要 0 或 1"}).encode(),
+                           "application/json")
+                return
+            with _lock:
+                _state["lf_recover"] = bool(parsed)
+                lf_running = bool(_state.get("lf", False))
+            if parsed and lf_running and _mission_link is not None:
+                with _lock:
+                    _state["lf"] = False
+                ok, msg = _mission_link.start_guarded_lf()
+                self._send(200, json.dumps({"ok": ok, "lf_recover": True, "msg": msg}).encode(),
+                           "application/json")
+                return
+            if not parsed and _mission_link is not None and _mission_link.active():
+                if _mission_payload().get("name") == "lf_guard":
+                    _mission_stop("切回普通循迹")
+                    if self.mcu:
+                        self.mcu.start_line_follow()
+                        with _lock:
+                            _state["lf"] = True
+            self._send(200, json.dumps({"ok": True, "lf_recover": bool(parsed)}).encode(),
+                       "application/json")
+            return
+
         if u.path == "/lf/start":
-            # 基础循迹：把控制权交给下位机循迹模块（原来的「基础」区）
+            # 基础循迹：未开「脱线找线」直接交下位机；开启时走 api.track_guarded 保护线程
             if not self.mcu:
                 self._send(200, json.dumps({"ok": False, "msg": "没有链路"}).encode(), "application/json")
                 return
+            with _lock:
+                want_recover = bool(_state.get("lf_recover", False))
+            if want_recover and _mission_link is not None:
+                with _lock:
+                    _state["lf"] = False
+                ok, msg = _mission_link.start_guarded_lf()
+                self._send(200, json.dumps({"ok": ok, "lf_recover": True, "msg": msg}).encode(),
+                           "application/json")
+                return
+            if _mission_link is not None and _mission_link.active():
+                _mission_stop("切入基础循迹")
             self.mcu.start_line_follow()
             with _lock:
                 _state["lf"] = True
-            self._send(200, json.dumps({"ok": True}).encode(), "application/json")
+            self._send(200, json.dumps({"ok": True, "lf_recover": False}).encode(), "application/json")
             return
 
         if u.path == "/lf/stop":
             with _lock:
                 _state["lf"] = False
+            if _mission_link is not None and _mission_link.active():
+                if _mission_payload().get("name") == "lf_guard":
+                    _mission_stop("循迹停")
             if self.mcu:
                 self.mcu.stop()
             self._send(200, json.dumps({"ok": True}).encode(), "application/json")
@@ -2312,6 +2605,7 @@ def main() -> int:
         raise SystemExit(f"--cam-size 格式不对：{args.cam_size}（应该像 1280x720）")
 
     params.load_override()
+    _remember_params_stamp()
     # 轮距只影响上位机换算转角；差一倍的话 turn_left(90) 会转成 45/180
     if not (0.17 <= params.WHEEL_BASE <= 0.35):
         print(f"  [warn] WHEEL_BASE={params.WHEEL_BASE:.4f} m 看起来不对"
@@ -2366,7 +2660,10 @@ def main() -> int:
             # 去畸变不在这里建：要等第一帧拿到真实分辨率（见 _build_undistorter）
             threading.Thread(
                 target=_vision_worker,
-                args=(cam, LineDetector(), BlockDetector(), RingDetector(),
+                # 网页显示层已有 _hold_numbered_rings(0.5s) 防闪；检测器本身关闭 hold_seconds
+                # 避免转动时把 0.25s 前的旧三环坐标喂给 align_three 造成过冲打摆。
+                args=(cam, LineDetector(), BlockDetector(),
+                      RingDetector(hold_seconds=0.0, smooth_alpha=0.85),
                       TagDetector(), QRReader(), args.undistort, vision_stop,
                       args.save_frames, args.save_every),
                 name="vision",
@@ -2389,12 +2686,19 @@ def main() -> int:
     t_loop = time.monotonic()
     last_lf_speed: float | None = None
     lift_cfg_sent = False
+    lift_cfg_gen = -1
+    params_check_at = 0.0
     errors = 0
     while True:
         try:
             now = time.monotonic()
             dt = max(1e-3, now - t_loop)
             t_loop = now
+
+            # params.py / params.json 改了自动热重载（0.5s 检查一次）
+            if now >= params_check_at:
+                params_check_at = now + 0.5
+                _reload_params(mcu=mcu)
 
             with _lock:
                 fresh = (now - _state["t"]) < CMD_TIMEOUT
@@ -2418,9 +2722,11 @@ def main() -> int:
 
             # 升降标定：链路上线就下发一次，别等到进区/进剧本才发。
             # 固件要求先 config 才允许 set_zero / move，否则回「未标定」。
-            if not lift_cfg_sent and params.LIFT_COUNTS_PER_MM > 0 and mcu.is_online():
+            if ((not lift_cfg_sent or lift_cfg_gen != _params_generation)
+                    and params.LIFT_COUNTS_PER_MM > 0 and mcu.is_online()):
                 mcu.lift_config(params.LIFT_COUNTS_PER_MM, params.LIFT_MAX_MM)
                 lift_cfg_sent = True
+                lift_cfg_gen = _params_generation
 
             if latched:
                 # 急停锁定中：只发零速，不碰模式，MCU 停在 ESTOP。
