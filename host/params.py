@@ -116,12 +116,12 @@ CORNER_LATENCY_COMP_MM = 15.0
 CORNER_FALLBACK_FORWARD_MM = 320.0
 
 #：A 区推块时的线速度（m/s）
-A_V = 0.30
+A_V = 0.10
 #：A 区推块时的角速度（rad/s）
-A_W = 0.45
+A_W = 0.3
 
 #: A→B 过渡段：绕过右下 90° 圆弧弯的触发净转角（度，留余量防打滑漂移）
-AB_TURN_DEG = 50.0
+AB_TURN_DEG = 55.0
 #: A→B 过渡段：判定过弯前的最小行驶里程（mm），防起步或回正残留晃动误触
 AB_MIN_MM = 250.0
 #: A→B 过渡段：过弯兜底最大行驶里程（mm），防极端打滑死等冲过 B 区

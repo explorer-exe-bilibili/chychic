@@ -645,7 +645,8 @@ def arc_back_until_line(min_deg: float = 90.0, max_deg: float = 100.0, sign: flo
                         bits: tuple[int, ...] = LINE_BITS,
                         need_all: bool = False,
                         confirm_ticks: int = 1,
-                        max_active: int = 5) -> float:
+                        max_active: int = 5,
+                        track_speed_mm_s: float = 50.0) -> float:
     """回正圆弧 + 一看到线就收手：转够 ``min_deg`` 度后，巡线模块报「看到黑线」
     就立刻停，然后把控制权交给循迹模块。
 
@@ -706,7 +707,7 @@ def arc_back_until_line(min_deg: float = 90.0, max_deg: float = 100.0, sign: flo
         time.sleep(0.02)
     _c().go(0.0, 0.0)
     if handover:
-        track()
+        track(speed_mm_s=track_speed_mm_s)
     return got
 
 

@@ -170,10 +170,11 @@ def start_a() -> None:
             note(f"A 区：回正（推了 {got:.0f}°）")
             back = arc_back_until_line(
                 min_deg=55.0, max_deg=max(90.0, got),
-                sign=sign, v=-v, w=w, bits=back_bits,
+                sign=sign, v=-v, w=w, bits=back_bits,track_speed_mm_s=20.0
             )
             note(f"A 区：第 {idx} 块回正 {back:.0f}° 压线，交给循迹")
             wait(0.8)  # 让循迹模块把车拉回线中央
+            track(speed_mm_s=80)  # 交给下位机循迹，沿黑线开到下一个方块
 
         track()        # 交给下位机循迹，离开 A 区并确保车身在右侧直道拉正
         wait(0.8)      # 让循迹模块把车拉回线中央
